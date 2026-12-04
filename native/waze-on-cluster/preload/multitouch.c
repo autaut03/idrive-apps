@@ -22,6 +22,7 @@ enum {
     TOUCH_DEVICE_INDEX = 1,
     GESTURE_RELEASE = 1,
     GESTURE_MAX = 2,
+    MAX_FRAME_CONTACTS = 32,
 };
 
 _Static_assert(sizeof(struct contact) == 12, "unexpected iDrive contact layout");
@@ -131,6 +132,13 @@ static struct slot *slot_for(const struct contact *contact)
     return free_slot;
 }
 
+static void update_slot(struct slot *slot, const struct contact *contact, uint16_t origin_x, uint16_t origin_y)
+{
+    slot->x = coordinate(contact->x, origin_x, width);
+    slot->y = coordinate(contact->y, origin_y, height);
+    slot->active = contact->gesture != GESTURE_RELEASE;
+}
+
 void mt_report(void *target, const struct touch_event *event)
 {
     if (!target || !event) {
@@ -143,7 +151,7 @@ void mt_report(void *target, const struct touch_event *event)
     size_t count = bytes / sizeof(struct contact);
     uint8_t *sink = target;
 
-    if (end < begin || bytes % sizeof(struct contact) || count > 32 || (count && !begin)) {
+    if (end < begin || bytes % sizeof(struct contact) || count > MAX_FRAME_CONTACTS || (count && !begin)) {
         return;
     }
 
@@ -159,6 +167,8 @@ void mt_report(void *target, const struct touch_event *event)
     bool released = false;
     uint16_t origin_x = get16(sink + SINK_ORIGIN_X);
     uint16_t origin_y = get16(sink + SINK_ORIGIN_Y);
+    const struct contact *deferred[MAX_FRAME_CONTACTS];
+    size_t deferred_count = 0;
 
     if (!count) {
         for (unsigned i = 0; i < CONTACTS; ++i) {
@@ -179,12 +189,20 @@ void mt_report(void *target, const struct touch_event *event)
         struct slot *slot = slot_for(contact);
 
         if (!slot) {
+            if (contact->gesture != GESTURE_RELEASE) {
+                deferred[deferred_count++] = contact;
+            } else {
+                for (size_t j = 0; j < deferred_count; ++j) {
+                    if (deferred[j] && deferred[j]->id == contact->id) {
+                        deferred[j] = NULL;
+                    }
+                }
+            }
+
             continue;
         }
 
-        slot->x = coordinate(contact->x, origin_x, width);
-        slot->y = coordinate(contact->y, origin_y, height);
-        slot->active = contact->gesture != GESTURE_RELEASE;
+        update_slot(slot, contact, origin_x, origin_y);
         released |= !slot->active;
     }
 
@@ -194,6 +212,19 @@ void mt_report(void *target, const struct touch_event *event)
         for (unsigned i = 0; i < CONTACTS; ++i) {
             if (slots[i].valid && !slots[i].active) {
                 slots[i].valid = false;
+            }
+        }
+
+        /* A new contact in this frame can reuse a slot only after its release was emitted. */
+        for (size_t i = 0; i < deferred_count; ++i) {
+            if (!deferred[i]) {
+                continue;
+            }
+
+            struct slot *slot = slot_for(deferred[i]);
+
+            if (slot) {
+                update_slot(slot, deferred[i], origin_x, origin_y);
             }
         }
 

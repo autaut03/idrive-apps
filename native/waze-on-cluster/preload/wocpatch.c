@@ -613,8 +613,8 @@ static uint8_t *prepare_multitouch(struct scratch *s, const struct image *img, s
     return NULL;
 }
 
-static int apply_carplay_plan(struct scratch *s, const struct image *img, const char *path) {
-    if (!consume_multitouch_trial(path)) {
+static int apply_multitouch_trial(struct scratch *s, const struct image *img, bool trial) {
+    if (!trial) {
         return apply(s);
     }
 
@@ -785,7 +785,9 @@ __attribute__((constructor)) static void wocpatch_init(void) {
         if (l > 0) (void)!write(2, s->line, (size_t)(l < (int)sizeof s->line ? l : (int)sizeof s->line - 1));
     } else if (build_id(&img, &id, &idlen) == 0 && idlen == s->plan.build_id_len &&
                memcmp(id, s->plan.build_id, idlen) == 0) {
-        if (place(s, &img) < 0 || apply_carplay_plan(s, &img, path) < 0) {
+        bool trial = consume_multitouch_trial(path);
+
+        if (place(s, &img) < 0 || apply_multitouch_trial(s, &img, trial) < 0) {
             report(s, 0);
         } else {
             memcpy(active, s->plan.redirects, sizeof active);

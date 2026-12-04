@@ -41,23 +41,22 @@ a video pipeline:
 
 ### Install and remove
 
-#### Experimental CarPlay multitouch trial
+#### CarPlay multitouch development status
 
-The trial requires a proven Maps on cluster patch and the factory CarPlay
-binary supported by the [original multitouch patch](https://github.com/MareXcodemaster/idrive7-carplay-multitouch).
-With this build installed, run the trial as root while parked.
+**Hold vehicle testing.** The trial needs a factory-report fallback when
+descriptor registration declines multitouch. Recovery also needs to count
+trial crashes separately from Maps on cluster crashes.
 
-```sh
-/usr/bin/node /var/opt/waze-on-cluster/current/patchd.js multitouch-trial
-```
+The root-only `patchd.js multitouch-trial` command checks the factory file
+against the exact hash supported by the [original multitouch patch](https://github.com/MareXcodemaster/idrive7-carplay-multitouch)
+and requires a proven Maps on cluster patch. The preload consumes the trial
+once it reads a plan for the matching build, before validating edit placement.
+The command cleans up unconsumed tickets and the preload rejects expired ones.
 
-The command uses the existing guarded CarPlay restart. It checks the exact
-factory hash and the current Maps plan, then lets the preload try both sets
-of edits together. If the multitouch edits cannot be applied, the preload
-tries the Maps edits alone. The trial is consumed on the first attempt and
-the following CarPlay start uses the regular Maps configuration. To test,
-connect the iPhone directly and check pinch-to-zoom, ordinary taps and the
-map on the cluster. Direct iPhone gesture support needs vehicle verification.
+The fixture checks overlap at the bytes written by both hooks. The factory
+file and active Maps plan are needed to check the full report routine. After
+that check, the vehicle trial needs to verify pinch-to-zoom, ordinary taps
+and cluster map output with a directly connected iPhone.
 
 #### Store installation
 

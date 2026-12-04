@@ -93,6 +93,38 @@ int main(void)
     fixture_touch(sink, &event);
     assert(report_count == 4 && reports[3][1] == 1 && reports[3][7] == 0);
 
+    event.end = contacts + 2;
+    fixture_touch(sink, &event);
+    assert(report_count == 5 && reports[4][1] == 1 && reports[4][7] == 1);
+
+    struct contact turnover[] = {
+        {.id = 8, .x = 150, .y = 120},
+        {.id = 4, .x = 90, .y = 120, .gesture = 1},
+    };
+
+    event.begin = turnover;
+    event.end = event.capacity = turnover + 2;
+    fixture_touch(sink, &event);
+    assert(report_count == 7 && reports[5][1] == 0 && reports[5][7] == 1);
+    assert(reports[6][1] == 1 && reports[6][2] == 50 && reports[6][7] == 1);
+
+    turnover[0].gesture = 1;
+    turnover[1] = (struct contact){.id = 9, .x = 160, .y = 120};
+    fixture_touch(sink, &event);
+    assert(report_count == 9 && reports[7][1] == 0 && reports[7][7] == 1);
+    assert(reports[8][1] == 1 && reports[8][2] == 60 && reports[8][7] == 1);
+
+    struct contact cancelled[] = {
+        {.id = 10, .x = 170, .y = 120},
+        {.id = 10, .x = 170, .y = 120, .gesture = 1},
+        {.id = 9, .x = 160, .y = 120, .gesture = 1},
+    };
+
+    event.begin = cancelled;
+    event.end = event.capacity = cancelled + 3;
+    fixture_touch(sink, &event);
+    assert(report_count == 10 && reports[9][1] == 0 && reports[9][7] == 1);
+
     printf("multitouch map=%d\n", fixture_map());
 
     return 0;

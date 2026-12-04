@@ -63,7 +63,7 @@ def use_plan(address, stock, replacement):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def run(identity, expected, executable=target):
+def run(identity, expected, executable=target, maps_applied=True):
     result.write_text('')
     env = os.environ.copy()
     env.update(LD_PRELOAD=str(out / 'libwocpatch-multitouch.so'), WOC_PATCH_PLAN=str(plan),
@@ -72,7 +72,8 @@ def run(identity, expected, executable=target):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
     assert child.stdout.strip() == expected, (expected, child.stdout, child.stderr)
     status = json.loads(result.read_text())
-    assert status['edits'] == ['map'] and status['applied']
+    assert status['edits'] == (['map'] if maps_applied else [])
+    assert status['applied'] == maps_applied
     assert status.get('multitouch', False) == expected.startswith('multitouch')
 
 
@@ -115,6 +116,13 @@ identity = use_plan(touch[0], 0x90, 0x98)
 marker = marker_dir / identity
 marker.touch()
 run(identity, 'stock map=7')
+assert not marker.exists()
+
+# A build-matching plan with an invalid edit still consumes the trial.
+identity = use_plan(0xffffffff, 0x7f, 0)
+marker = marker_dir / identity
+marker.touch()
+run(identity, 'stock map=7', maps_applied=False)
 assert not marker.exists()
 assert target.read_bytes() == original
 print('PASS Maps-only fallback, overlap, plan identity, expiry and one-start multitouch trial')
