@@ -1,0 +1,99 @@
+#include "multitouch.h"
+
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+extern void fixture_touch(void *, const struct touch_event *);
+extern register_hid_fn fixture_register;
+extern int fixture_map(void);
+
+static unsigned stock_touches;
+static uint8_t registered[133];
+static size_t registered_size;
+static uint8_t reports[12][12];
+static size_t report_count;
+
+void fixture_stock_touch(void *sink, const struct touch_event *event)
+{
+    assert(sink && event);
+    ++stock_touches;
+}
+
+void fixture_stock_register(void *control, const void *name, uint32_t country,
+                            const struct descriptor_vector *descriptor, uint32_t vid, uint32_t pid,
+                            const void *device_name, uint32_t index)
+{
+    assert(control && name && device_name && country == 42 && vid == 3 && pid == 4);
+    assert(index == 1 || index == 2);
+    assert(descriptor->end == descriptor->capacity);
+    registered_size = (size_t)(descriptor->end - descriptor->begin);
+    assert(registered_size <= sizeof registered);
+    memcpy(registered, descriptor->begin, registered_size);
+}
+
+static int send_report(void *connection, uint32_t device, const uint8_t *report, size_t size)
+{
+    assert(connection && device == 1 && size == 12);
+    assert(report_count < sizeof reports / sizeof reports[0]);
+    memcpy(reports[report_count++], report, size);
+
+    return 0;
+}
+
+int main(void)
+{
+    uint8_t descriptor[62] = {[0x27] = 0xe8, [0x28] = 0x03, [0x34] = 0xf4, [0x35] = 0x01};
+    struct descriptor_vector original = {descriptor, descriptor + sizeof descriptor, descriptor + sizeof descriptor};
+    uint8_t sink[0x50] = {[0x40] = 100, [0x42] = 20};
+    struct contact contacts[] = {
+        {.id = 4, .x = 90, .y = 120, .gesture = 0},
+        {.id = 7, .x = 1500, .y = 600, .gesture = 0},
+    };
+    struct touch_event event = {.begin = contacts, .end = contacts + 2, .capacity = contacts + 2};
+    typedef int (*send_fn)(void *, uint32_t, const uint8_t *, size_t);
+    send_fn vtable[0xc0 / sizeof(send_fn) + 1] = {[0xc0 / sizeof(send_fn)] = send_report};
+    void *connection = vtable;
+    void *connection_ptr = &connection;
+
+    memcpy(sink + 0x18, &connection_ptr, sizeof connection_ptr);
+    fixture_register(sink, "name", 42, &original, 3, 4, "device", 2);
+    assert(registered_size == sizeof descriptor);
+    fixture_register(sink, "name", 42, &original, 3, 4, "device", 1);
+    fixture_touch(sink, &event);
+
+    if (stock_touches) {
+        assert(registered_size == sizeof descriptor && report_count == 0);
+        printf("stock map=%d\n", fixture_map());
+
+        return 0;
+    }
+
+    static const uint8_t expected[] = {1, 1, 0, 0, 100, 0, 2, 1, 0xe8, 3, 0xf4, 1};
+
+    assert(registered_size == sizeof registered);
+    assert(registered[47] == 0xe8 && registered[48] == 3);
+    assert(registered[60] == 0xf4 && registered[61] == 1);
+    assert(registered[110] == 0xe8 && registered[123] == 0xf4);
+    assert(report_count == 1 && !memcmp(reports[0], expected, sizeof expected));
+    assert(sink[0x4a] == 1 && sink[0x2c] == 1);
+    assert(!memcmp(sink + 0x20, contacts, sizeof contacts[0]));
+    fixture_touch(sink, &event);
+    assert(report_count == 1);
+    contacts[0].gesture = 1;
+    fixture_touch(sink, &event);
+    assert(report_count == 2 && reports[1][1] == 0 && reports[1][7] == 1);
+    assert(sink[0x4a] == 1);
+    event.end = event.begin;
+    fixture_touch(sink, &event);
+    assert(report_count == 3 && reports[2][1] == 0 && reports[2][7] == 0);
+    assert(sink[0x4a] == 0);
+    contacts[0].gesture = 0;
+    event.end = contacts + 1;
+    fixture_touch(sink, &event);
+    assert(report_count == 4 && reports[3][1] == 1 && reports[3][7] == 0);
+
+    printf("multitouch map=%d\n", fixture_map());
+
+    return 0;
+}

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Add an opt-in, one-start CarPlay multitouch trial on the supported factory build.
+
 ## 0.14.28
 
 Android Auto started again after a crash keeps touch and iDrive controller input.

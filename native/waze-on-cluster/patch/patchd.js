@@ -2114,11 +2114,11 @@ function activate(t, action, noRestart, done, planText, keepPending, run) {
 /* t's memory once the started process is past the library's constructor:
  * for an apply, until its result names the new main PID (at most
  * RESTART_TRIES polls); a revert's start runs no library. */
-function afterStart(t, action, cb, tries, planText) {
+function afterStart(t, action, cb, tries, planText, requireResult) {
     memOf(t, function (pid, mem) {
         var r = inmem.result(t.name);
-        if (action === 'apply' && mem !== 'patched' && !(r && r.pid === pid) && (tries || 0) < RESTART_TRIES) {
-            setTimeout(function () { afterStart(t, action, cb, (tries || 0) + 1, planText); }, RESTART_POLL_MS);
+        if (action === 'apply' && (requireResult || mem !== 'patched') && !(r && r.pid === pid) && (tries || 0) < RESTART_TRIES) {
+            setTimeout(function () { afterStart(t, action, cb, (tries || 0) + 1, planText, requireResult); }, RESTART_POLL_MS);
             return;
         }
         cb(pid, mem);
@@ -2930,5 +2930,74 @@ function main() {
     process.on('SIGINT', quit);
 }
 
+/* Experimental root command for a single parked CarPlay trial. Reuse the
+ * service's restart guard and the same lock as the normal patch actions. */
+function multitouchTrial() {
+    var marker;
+
+    function finish(err) {
+        if (marker) {
+            unlinkQuiet(marker);
+        }
+
+        lock.release();
+
+        if (err) {
+            process.stderr.write('multitouch trial: ' + err.message + '\n');
+            process.exitCode = 1;
+
+            return;
+        }
+
+        process.stdout.write('CarPlay started with the multitouch trial and Maps on cluster\n');
+    }
+
+    if (!process.getuid || process.getuid() !== 0) {
+        finish(new Error('run the trial as root'));
+
+        return;
+    }
+
+    lock.acquire(OP_LOCK_WAIT_MS, function (got) {
+        if (!got || readPending(CP)) {
+            finish(new Error('another CarPlay change is running or awaiting restart'));
+
+            return;
+        }
+
+        restartBlocked(CP, function (blocked) {
+            if (blocked) {
+                finish(new Error(blocked));
+
+                return;
+            }
+
+            try {
+                marker = inmem.armMultitouchTrial();
+            } catch (e) {
+                finish(e);
+
+                return;
+            }
+
+            restartUnit(CP, function (err) {
+                if (err) {
+                    finish(err);
+
+                    return;
+                }
+
+                afterStart(CP, 'apply', function (pid, mem) {
+                    var result = inmem.result(CP.name);
+                    var ok = mem === 'patched' && result && result.pid === pid && result.multitouch === true;
+
+                    finish(ok ? null : new Error('the restarted CarPlay did not confirm both patches'));
+                }, 0, undefined, true);
+            });
+        });
+    });
+}
+
 if (process.argv[2] === 'activate' || process.argv[2] === 'deactivate') oneShot(process.argv[2]);
+else if (process.argv[2] === 'multitouch-trial') multitouchTrial();
 else main();

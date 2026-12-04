@@ -67,13 +67,19 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <link.h>
+#include <limits.h>
+#include <stdbool.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+
+#include "multitouch.h"
 
 #define PLAN_MAX (32 * 1024)
 #define EDITS_MAX 32
@@ -132,6 +138,7 @@ struct scratch {
     char status_buf[4096];
     char out[2048];
     char line[512];
+    bool multitouch;
 };
 
 static void __attribute__((format(printf, 2, 3))) because(struct scratch *s, const char *fmt, ...) {
@@ -459,6 +466,182 @@ static int apply(struct scratch *s) {
     return 0;
 }
 
+/* A one-start trial belongs to the exact Maps plan armed by patchd. The
+ * runtime directory is volatile and unlink arbitrates concurrent starts. */
+static bool consume_multitouch_trial(const char *plan_path) {
+    static const char name[] = "/carplay.plan";
+    const char *leaf = strrchr(plan_path, '/');
+    const char *id = getenv("WOC_PATCH_ID");
+
+    if (!leaf || strcmp(leaf, name) || !id || strlen(id) != 64 ||
+        strspn(id, "0123456789abcdef") != 64) {
+        return false;
+    }
+
+    char marker[PATH_MAX];
+    struct stat status;
+    int parent = (int)(leaf - plan_path);
+    int length = snprintf(marker, sizeof marker, "%.*s/carplay.multitouch/%s", parent, plan_path, id);
+    time_t now = time(NULL);
+#ifdef WOC_MULTITOUCH_TEST_PROFILE
+    uid_t owner = geteuid();
+#else
+    uid_t owner = 0;
+#endif
+
+    if (length < 0 || (size_t)length >= sizeof marker || lstat(marker, &status) ||
+        !S_ISREG(status.st_mode) || status.st_uid != owner || status.st_size != 0 ||
+        now < status.st_mtime || now - status.st_mtime > 90) {
+        return false;
+    }
+
+    return unlink(marker) == 0;
+}
+
+#ifdef WOC_MULTITOUCH_TEST_PROFILE
+#include WOC_MULTITOUCH_TEST_PROFILE
+#else
+static const uintptr_t touch_offset = 0x9f9a0;
+static const uintptr_t register_offset = 0x20d0c9;
+static const uint8_t touch_stock[] = {0x41, 0x56, 0x41, 0x55, 0x41};
+static const uint8_t register_stock[] = {0xe8, 0x62, 0x9d, 0x01, 0x00};
+#endif
+
+static const ElfW(Phdr) *executable_segment(const struct image *img, uintptr_t offset) {
+    for (int i = 0; i < img->phnum; ++i) {
+        const ElfW(Phdr) *seg = &img->phdr[i];
+
+        if (seg->p_type == PT_LOAD && seg->p_flags == (PF_R | PF_X) &&
+            seg->p_filesz >= 5 && offset >= seg->p_offset && offset - seg->p_offset <= seg->p_filesz - 5) {
+            return seg;
+        }
+    }
+
+    return NULL;
+}
+
+static bool branch_to(struct edit *edit, uintptr_t destination, uint8_t opcode) {
+    int64_t distance = (int64_t)destination - (int64_t)((uintptr_t)edit->at + 5);
+
+    if (distance < INT32_MIN || distance > INT32_MAX) {
+        return false;
+    }
+
+    int32_t displacement = (int32_t)distance;
+
+    edit->patched[0] = opcode;
+    memcpy(edit->patched + 1, &displacement, sizeof displacement);
+
+    return true;
+}
+
+static void write_multitouch_stub(uint8_t *out, uintptr_t destination) {
+    static const uint8_t indirect_jump[] = {0xff, 0x25, 0, 0, 0, 0};
+
+    memcpy(out, indirect_jump, sizeof indirect_jump);
+    memcpy(out + sizeof indirect_jump, &destination, sizeof destination);
+}
+
+static uint8_t *multitouch_stubs(struct edit *touch, struct edit *reg, size_t page) {
+    uintptr_t base = (uintptr_t)touch->at & ~(uintptr_t)(page - 1);
+
+    for (uintptr_t distance = 1u << 24; distance < 1u << 30; distance += 1u << 24) {
+        uint8_t *stubs = mmap((void *)(base + distance), page, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+        if (stubs == MAP_FAILED) {
+            continue;
+        }
+
+        if (branch_to(touch, (uintptr_t)stubs, 0xe9) && branch_to(reg, (uintptr_t)stubs + 14, 0xe8)) {
+            write_multitouch_stub(stubs, (uintptr_t)mt_report);
+            write_multitouch_stub(stubs + 14, (uintptr_t)mt_register);
+
+            if (!mprotect(stubs, page, PROT_READ | PROT_EXEC)) {
+                return stubs;
+            }
+        }
+
+        munmap(stubs, page);
+    }
+
+    return NULL;
+}
+
+/* Reuse the Maps edit placement and transaction, holding both builds to
+ * their own stock bytes and checking overlap before any page is changed. */
+static uint8_t *prepare_multitouch(struct scratch *s, const struct image *img, size_t page) {
+    int maps_edits = s->plan.n;
+    const ElfW(Phdr) *touch_seg = executable_segment(img, touch_offset);
+    const ElfW(Phdr) *reg_seg = executable_segment(img, register_offset);
+
+    if (!touch_seg || !reg_seg || maps_edits > EDITS_MAX - 2 || page < 32 || (page & (page - 1))) {
+        return NULL;
+    }
+
+    struct edit *touch = &s->plan.edits[maps_edits];
+    struct edit *reg = touch + 1;
+
+    *touch = (struct edit){.name = "multitouch-report", .vaddr = touch_seg->p_vaddr + touch_offset - touch_seg->p_offset, .len = 5};
+    *reg = (struct edit){.name = "multitouch-register", .vaddr = reg_seg->p_vaddr + register_offset - reg_seg->p_offset, .len = 5};
+    memcpy(touch->stock, touch_stock, sizeof touch_stock);
+    memcpy(reg->stock, register_stock, sizeof register_stock);
+    s->plan.n += 2;
+
+    if (place(s, img) < 0 || memcmp(touch->at, touch_stock, sizeof touch_stock) ||
+        memcmp(reg->at, register_stock, sizeof register_stock)) {
+        return NULL;
+    }
+
+    int32_t stock_displacement;
+
+    memcpy(&stock_displacement, register_stock + 1, sizeof stock_displacement);
+
+    uintptr_t factory = reg->vaddr + 5 + stock_displacement;
+
+    for (int i = 0; i < img->phnum; ++i) {
+        const ElfW(Phdr) *seg = &img->phdr[i];
+
+        if (seg->p_type == PT_LOAD && seg->p_flags == (PF_R | PF_X) &&
+            factory >= seg->p_vaddr && factory - seg->p_vaddr < seg->p_filesz) {
+            mt_set_register((register_hid_fn *)(img->base + factory));
+
+            return multitouch_stubs(touch, reg, page);
+        }
+    }
+
+    return NULL;
+}
+
+static int apply_carplay_plan(struct scratch *s, const struct image *img, const char *path) {
+    if (!consume_multitouch_trial(path)) {
+        return apply(s);
+    }
+
+    int maps_edits = s->plan.n;
+    long page = sysconf(_SC_PAGESIZE);
+    uint8_t *stubs = page > 0 ? prepare_multitouch(s, img, (size_t)page) : NULL;
+    int result = stubs ? apply(s) : -1;
+
+    s->plan.n = maps_edits;
+
+    if (result == 0) {
+        s->multitouch = true;
+
+        return 0;
+    }
+
+    if (stubs) {
+        munmap(stubs, (size_t)page);
+    }
+
+    static const char msg[] = "wocpatch: multitouch trial refused; trying the Maps patch on its own\n";
+
+    (void)!write(2, msg, sizeof msg - 1);
+
+    return apply(s);
+}
+
 static void report(struct scratch *s, int applied) {
     char names[160];
     thread_names(names, sizeof names);
@@ -472,7 +655,7 @@ static void report(struct scratch *s, int applied) {
         if (*c == '"' || *c == '\\') s->out[len++] = '\\';
         s->out[len++] = (unsigned char)*c < 0x20 ? ' ' : *c;
     }
-    len = appendf(s->out, sizeof s->out, len, "\"}\n");
+    len = appendf(s->out, sizeof s->out, len, "\"%s}\n", s->multitouch ? ",\"multitouch\":true" : "");
     const char *path = getenv("WOC_PATCH_RESULT");
     if (path) {
         int fd = open(path, O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW);
@@ -602,7 +785,7 @@ __attribute__((constructor)) static void wocpatch_init(void) {
         if (l > 0) (void)!write(2, s->line, (size_t)(l < (int)sizeof s->line ? l : (int)sizeof s->line - 1));
     } else if (build_id(&img, &id, &idlen) == 0 && idlen == s->plan.build_id_len &&
                memcmp(id, s->plan.build_id, idlen) == 0) {
-        if (place(s, &img) < 0 || apply(s) < 0) {
+        if (place(s, &img) < 0 || apply_carplay_plan(s, &img, path) < 0) {
             report(s, 0);
         } else {
             memcpy(active, s->plan.redirects, sizeof active);

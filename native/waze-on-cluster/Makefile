@@ -265,10 +265,12 @@ PRELOAD_FLAGS = -std=gnu99 -Os -msse4.2 -mpopcnt -mtune=intel -Wall -Wextra -Wer
 PRELOAD_LINK = -shared -Wl,-z,now -Wl,-z,relro -Wl,--no-undefined -Wl,--gc-sections
 # dlsym (the redirects' next open functions) is in libdl on glibc 2.27
 PRELOAD_LIBS = -ldl
+PRELOAD_SRC = preload/wocpatch.c preload/multitouch.c
+PRELOAD_DEPS = $(PRELOAD_SRC) preload/multitouch.h
 
-$(T)/libwocpatch.so: preload/wocpatch.c
+$(T)/libwocpatch.so: $(PRELOAD_DEPS)
 	@mkdir -p $(@D)
-	gcc $(PRELOAD_FLAGS) -g0 $(PRELOAD_LINK) -o $@ $< $(PRELOAD_LIBS)
+	gcc $(PRELOAD_FLAGS) -g0 $(PRELOAD_LINK) -o $@ $(PRELOAD_SRC) $(PRELOAD_LIBS)
 	strip --strip-unneeded $@
 
 # The library against a test program, in the unit's toolchain image.
@@ -277,20 +279,31 @@ test-preload:
 	docker run --rm --platform linux/amd64 --user "$$(id -u):$$(id -g)" -v "$(CURDIR):/w" -v "$(abspath $(CR)):/cr" -w /w $(IMAGE) \
 		make -s BUILD=$(BUILD)/x86 CR=/cr test-preload-in-docker
 
-test-preload-in-docker: $(BUILD)/preload/libwocpatch.so $(BUILD)/preload/libwocpatch-crash.so
+test-preload-in-docker: $(BUILD)/preload/libwocpatch.so $(BUILD)/preload/libwocpatch-crash.so $(BUILD)/preload/libwocpatch-multitouch.so
 	gcc -std=gnu99 -O2 -fPIE -pie -Wl,--build-id -o $(BUILD)/preload/target preload/test/target.c
 	gcc -std=gnu99 -O2 -fPIC -shared -o $(BUILD)/preload/libthread.so preload/test/thread.c -lpthread
 	g++ -O2 -fPIE -pie -Wl,--build-id -o $(BUILD)/preload/ifstream preload/test/ifstream.cpp
 	sh preload/test/preload_test.sh $(abspath $(BUILD)/preload/libwocpatch.so) $(abspath $(BUILD)/preload/target) $(abspath $(BUILD)/preload/work)
+	$(PYTHON) preload/test/multitouch_test.py test $(BUILD)/preload
 
 # A test build that aborts once it has applied: an armed start that crashes.
-$(BUILD)/preload/libwocpatch-crash.so: preload/wocpatch.c
+$(BUILD)/preload/libwocpatch-crash.so: $(PRELOAD_DEPS)
 	@mkdir -p $(@D)
-	gcc $(PRELOAD_FLAGS) -DWOC_TEST_CRASH $(PRELOAD_LINK) -o $@ $< $(PRELOAD_LIBS)
+	gcc $(PRELOAD_FLAGS) -DWOC_TEST_CRASH $(PRELOAD_LINK) -o $@ $(PRELOAD_SRC) $(PRELOAD_LIBS)
 
-$(BUILD)/preload/libwocpatch.so: preload/wocpatch.c
+$(BUILD)/preload/libwocpatch.so: $(PRELOAD_DEPS)
 	@mkdir -p $(@D)
-	gcc $(PRELOAD_FLAGS) $(PRELOAD_LINK) -o $@ $< $(PRELOAD_LIBS)
+	gcc $(PRELOAD_FLAGS) $(PRELOAD_LINK) -o $@ $(PRELOAD_SRC) $(PRELOAD_LIBS)
+
+$(BUILD)/preload/multitouch-target: preload/test/multitouch_target.c preload/test/multitouch_targets.S preload/multitouch.h
+	@mkdir -p $(@D)
+	gcc -std=gnu99 -Wall -Wextra -Werror -O2 -fPIE -pie -Wl,--build-id=sha1 -Ipreload -o $@ $(filter %.c %.S,$^)
+
+$(BUILD)/preload/multitouch_profile.h: $(BUILD)/preload/multitouch-target preload/test/multitouch_test.py
+	$(PYTHON) preload/test/multitouch_test.py profile $(@D)
+
+$(BUILD)/preload/libwocpatch-multitouch.so: $(PRELOAD_DEPS) $(BUILD)/preload/multitouch_profile.h
+	gcc $(PRELOAD_FLAGS) $(PRELOAD_LINK) -I$(@D) -DWOC_MULTITOUCH_TEST_PROFILE='"multitouch_profile.h"' -o $@ $(PRELOAD_SRC) $(PRELOAD_LIBS)
 
 # Link-only stubs exporting the unit libraries' symbols. Each carries the real
 # SONAME, so the binary records the right DT_NEEDED.

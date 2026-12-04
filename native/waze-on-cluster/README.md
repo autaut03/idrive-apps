@@ -41,6 +41,26 @@ a video pipeline:
 
 ### Install and remove
 
+#### Experimental CarPlay multitouch trial
+
+The trial requires a proven Maps on cluster patch and the factory CarPlay
+binary supported by the [original multitouch patch](https://github.com/MareXcodemaster/idrive7-carplay-multitouch).
+With this build installed, run the trial as root while parked.
+
+```sh
+/usr/bin/node /var/opt/waze-on-cluster/current/patchd.js multitouch-trial
+```
+
+The command uses the existing guarded CarPlay restart. It checks the exact
+factory hash and the current Maps plan, then lets the preload try both sets
+of edits together. If the multitouch edits cannot be applied, the preload
+tries the Maps edits alone. The trial is consumed on the first attempt and
+the following CarPlay start uses the regular Maps configuration. To test,
+connect the iPhone directly and check pinch-to-zoom, ordinary taps and the
+map on the cluster. Direct iPhone gesture support needs vehicle verification.
+
+#### Store installation
+
 The Store installs it with the app `robertn_waze_cluster`; it requires
 `cluster-render` and `mgu-deploy` (`component.json`, `"requires"`).
 

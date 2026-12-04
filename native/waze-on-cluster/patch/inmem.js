@@ -411,6 +411,72 @@ function arm(name, opts) {
     }
 }
 
+/* A local trial runs once alongside an already proven Maps patch. Pin the
+ * ticket to the armed plan's identity and check the whole factory file. */
+function armMultitouchTrial() {
+    var name = 'carplay', rec = current(name);
+
+    if (!process.getuid || process.getuid() !== 0) {
+        throw new Error('the multitouch trial requires root');
+    }
+
+    if (!rec || !rec.proven || rec.trial || !armed(name, rec)) {
+        throw new Error('the Maps on cluster patch must already be armed and proven');
+    }
+
+    var stock = fs.readFileSync(TARGETS[name].target);
+
+    if (stock.length !== 3484912 || sha256(stock) !== 'ddb33e33161387c6479c391684b3d019b0de54ecfcee8d6877eca94aa62f3e50') {
+        throw new Error('unsupported factory CarPlay binary for multitouch');
+    }
+
+    var props = unitProps(TARGETS[name].unit), ids = props && uidOf(props.user);
+
+    if (!ids || !Number.isInteger(ids.uid) || !Number.isInteger(ids.gid)) {
+        throw new Error('cannot identify the CarPlay service user');
+    }
+
+    var run = fs.lstatSync(RUN_DIR);
+
+    if (!run.isDirectory() || run.uid !== 0 || (run.mode & 0o022)) {
+        throw new Error('unsafe preload runtime directory');
+    }
+
+    var directory = path.join(RUN_DIR, 'carplay.multitouch');
+
+    try {
+        fs.mkdirSync(directory, 0o700);
+    } catch (e) {
+        if (e.code !== 'EEXIST') {
+            throw e;
+        }
+    }
+
+    var stat = fs.lstatSync(directory);
+
+    if (!stat.isDirectory() || (stat.uid !== 0 && stat.uid !== ids.uid) || (stat.mode & 0o077)) {
+        throw new Error('unsafe multitouch trial directory');
+    }
+
+    fs.chownSync(directory, ids.uid, ids.gid);
+
+    var marker = path.join(directory, patchId(rec));
+
+    // Replace a ticket left by an interrupted request, while holding the same
+    // lock as the patch and recovery tools. Only the service can consume it.
+    try {
+        fs.unlinkSync(marker);
+    } catch (e) {
+        if (e.code !== 'ENOENT') {
+            throw e;
+        }
+    }
+
+    fs.closeSync(fs.openSync(marker, 'wx', 0o400));
+
+    return marker;
+}
+
 /* The next start runs stock: the env file goes first. Never throws;
  * false when it could not be removed. */
 function disarm(name) {
@@ -529,6 +595,7 @@ function memState(name, pid, planText) {
 module.exports = {
     TARGETS: TARGETS, paths: paths, readRecord: readRecord, current: current, kind: kind, describes: describes, update: update,
     makePlan: makePlan, refusal: refusal, refusalConflict: refusalConflict, armError: armError, adopt: adopt, planFailed: planFailed, buildOf: buildOf, disable: disable, remove: remove, arm: arm, armed: armed, disarm: disarm, result: result, memState: memState,
+    armMultitouchTrial: armMultitouchTrial,
     patchId: patchId, runningId: runningId, runsCurrent: runsCurrent, parsePlan: parsePlan, parseShow: parseShow,
     LIB: LIB, RUN_DIR: RUN_DIR,
 };
