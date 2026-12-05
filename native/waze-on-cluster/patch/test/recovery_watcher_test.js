@@ -327,27 +327,32 @@ test('a proven patch: the first crash starts carplay again, the second in the sa
 test('a CarPlay multitouch trial crash restarts with Maps and preserves its prior crash count', async (w) => {
     const trial = 'a'.repeat(32);
     const receipts = w.p('run', 'carplay.multitouch');
+    const probes = () => w.calls().filter((c) => /^show carplay\.service .*InvocationID/.test(c)).length;
+
+    async function restarted(run, pid, count, timeout) {
+        await until(() => w.started().length === count, timeout, 'CarPlay to be started');
+
+        const before = probes();
+
+        w.runs('carplay', run, pid);
+        await until(() => probes() > before, 6500, 'the new run to be probed');
+        await sleep(200);
+    }
 
     w.inmem({ proven: true, trial: false });
     w.runs('carplay', 'run-1', 4001);
-    w.onStart('carplay', trial, 4002);
     w.start();
     await w.probed();
     await sleep(200);
     w.ends('carplay', 'run-1', 4001, 'crash');
-    await until(() => fs.existsSync(w.p('proc', '4002')), 9000, 'the trial process');
-    await until(() => w.calls().filter((c) => /^show carplay\.service .*InvocationID/.test(c)).length >= 3, 5000, 'the trial run probed');
-    await sleep(200);
+    await restarted(trial, 4002, 1, 9000);
     assert.strictEqual(w.state('carplay').arm.crashes, 1);
 
     fs.mkdirSync(receipts);
     fs.writeFileSync(path.join(receipts, 'run-' + trial), '');
-    w.onStart('carplay', 'run-3', 4003);
     w.ends('carplay', trial, 4002, 'crash');
     await until(() => w.out.includes('carplay multitouch trial ended'), 5000, 'the trial crash');
-    await until(() => fs.existsSync(w.p('proc', '4003')), 19000, 'the Maps restart');
-    await until(() => w.calls().filter((c) => /^show carplay\.service .*InvocationID/.test(c)).length >= 5, 5000, 'the Maps restart probed');
-    await sleep(200);
+    await restarted('run-3', 4003, 2, 19000);
     assert(w.armed() && w.record().enabled === true, 'the Maps patch stays enabled');
     assert.strictEqual(w.state('carplay').arm.crashes, 1);
 
