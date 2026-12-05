@@ -476,20 +476,6 @@ function armMultitouchTrial() {
     return marker;
 }
 
-function isMultitouchRun(run) {
-    if (!/^[0-9a-f]{32}$/.test(run) || /^0+$/.test(run)) {
-        return false;
-    }
-
-    try {
-        var stat = fs.lstatSync(path.join(MULTITOUCH_DIR, 'run-' + run));
-
-        return stat.isFile() && stat.uid === (process.getuid && process.getuid()) && stat.size === 0;
-    } catch (e) {
-        return false;
-    }
-}
-
 /* The next start runs stock: the env file goes first. Never throws;
  * false when it could not be removed. */
 function disarm(name) {
@@ -608,7 +594,7 @@ function memState(name, pid, planText) {
 module.exports = {
     TARGETS: TARGETS, paths: paths, readRecord: readRecord, current: current, kind: kind, describes: describes, update: update,
     makePlan: makePlan, refusal: refusal, refusalConflict: refusalConflict, armError: armError, adopt: adopt, planFailed: planFailed, buildOf: buildOf, disable: disable, remove: remove, arm: arm, armed: armed, disarm: disarm, result: result, memState: memState,
-    armMultitouchTrial: armMultitouchTrial, isMultitouchRun: isMultitouchRun,
+    armMultitouchTrial: armMultitouchTrial,
     patchId: patchId, runningId: runningId, runsCurrent: runsCurrent, parsePlan: parsePlan, parseShow: parseShow,
     LIB: LIB, RUN_DIR: RUN_DIR,
 };

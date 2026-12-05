@@ -13,13 +13,19 @@ the install hooks.
 ## Supported head units
 
 Every head-unit variant is supported: HIGH, MID and HIGH F. The tool
-refuses only a head unit whose variant it cannot
+refuses a head unit whose variant it cannot
 read, from the bootloader's `hwvariant=` on `/proc/cmdline`, which every
 user can read, so every part decides the same way: none or only empty
 ones, two that disagree, or a command line it cannot read (`head unit:
 unknown variant is not supported (...)`). `head_unit.js` holds
 the rule for the patchers, patchd and boot recovery, cluster-render's
-`src/head_unit.cpp` the same rule for the two native services.
+`src/head_unit.cpp` the same rule for the two native services. The tool
+runs on iDrive 7 only, and also refuses head-unit software without
+vsomeip 3 (no `libvsomeip3.so.3` in `/usr/lib` or `/lib`: 2019 software
+has only vsomeip 2), which `cluster-render-idrive7` and the Android Auto
+relays link (`head unit: software without vsomeip 3 is not supported
+(...)`); cluster-render refuses the same on both generations, its iDrive 8
+service loading the library through RAMSES 27.
 
 The first install on a HIGH F unit applies a patch again where an earlier
 release's boot recovery removed it on HIGH F (the file is exactly the
@@ -94,16 +100,26 @@ reads as stock).
 **The cluster coding.** The patch is made for cars coded
 `KI_KOMBI_VARIANT` 7 (`high_4_1`), the value Edit 1 remaps and the cluster
 whose map slot, safe area and crop this tool's geometry was measured on
-("The coding gate stays at 7" below). `carplay_patch.js` reads the coding as the
-Android Auto patcher does (`aapd_patch.js` `readCoding`, "Builds and the
-coding" below) and `status` prints it (`coding: KI_KOMBI_VARIANT n`, or
-`unreadable (...)`). The plan refuses every other value, whatever the
-flags: 9 and 10 (`ic_box_high`, `ic_box_mid`), whose clusters CarPlay and
-Android Auto stream the map to themselves, as `built in on this cluster
-(KI_KOMBI_VARIANT n: CarPlay and Android Auto stream the cluster map
-themselves)`; 0 as `not supported on this car (KI_KOMBI_VARIANT 0: no
-cluster display is coded)`; any other as `not supported on this cluster
-(KI_KOMBI_VARIANT n; the map is made for KI_KOMBI_VARIANT 7)`. `patchd`
+("The coding gate stays at 7" below). Both patchers read the coding as
+the firmware publishes it (`coding.js`): its Runtime Variant Provider
+(`runvariantp.service`, before `basic.target`) reads
+`KOMBI_HUD.KI_KOMBI_VARIANT` with the firmware's own coding layout and
+names it by the one file in `/run/variant/kombi`: `high_4_1` (7),
+`ic_box_high` (9), `ic_box_mid` (10), `nicht_aktiv` (0), `high_35up` (1),
+`mid_35up_apix` (2), and so on. No offset into the coding image is read,
+so a CAFD whose layout differs reads the same. `status` prints it
+(`coding: kombi <name>`, or `unreadable (...)`). The plan refuses every
+other cluster: `ic_box_high` and `ic_box_mid`, which CarPlay and Android
+Auto stream the map to themselves, as `built in on this cluster (kombi
+<name>: CarPlay and Android Auto stream the cluster map themselves)`;
+`nicht_aktiv` as `not supported on this car (kombi nicht_aktiv: no cluster
+display is coded)`; any other as `not supported on this cluster (kombi
+<name>; the map is made for high_4_1)`. The provider rewrites the folder when the
+car is recoded, so any reading but `high_4_1` is read again a second later,
+until two reads in a row agree (three tries), before a plan is refused or
+turned off; a folder that keeps changing reads as unreadable. A folder
+holding anything but one name of letters, digits and underscores reads as
+`kombi unexpected`, another cluster. `patchd`
 reports the same conflict for both patches, an install and the Patch
 buttons plan nothing, an install puts an earlier patch of ours back as
 it ships (on 9 and 10 the cluster's own map then takes over), and the app
@@ -690,7 +706,7 @@ shows.
 | the pristine build (any build whose sites are found and verify), no backup of ours | plans the patch in memory and arms carplay's next start (pending), on trial until it ran healthy on this car ("Boot recovery") | nothing |
 | a patch of ours (an earlier release's), with our verified backup or, without one, on a build `SHIPPED` knows | puts the file back as it ships, drops our backup, then plans and arms as above; nothing pending where the running carplay holds the plan's bytes | puts the file back, drops our backup |
 | a patch of ours plus another tool's change elsewhere (`foreign: yes`) | nothing: a conflict, the file and its backup left as they are, nothing armed | puts our edits back, keeps theirs, drops our backup |
-| a car coded otherwise than `KI_KOMBI_VARIANT` 7 (a coding that cannot be read is planned as 7) | puts a patch of ours back as it ships and drops an enabled plan in memory; plans nothing: a conflict (`built in on this cluster (KI_KOMBI_VARIANT 9 or 10: …)`, `not supported on this car (KI_KOMBI_VARIANT 0: no cluster display is coded)`, `not supported on this cluster (KI_KOMBI_VARIANT n; …)`) | as on any car |
+| a car coded otherwise than `high_4_1` (`KI_KOMBI_VARIANT` 7; a coding that cannot be read is planned as 7) | puts a patch of ours back as it ships and drops an enabled plan in memory; plans nothing: a conflict (`built in on this cluster (kombi ic_box_high or ic_box_mid: …)`, `not supported on this car (kombi nicht_aktiv: no cluster display is coded)`, `not supported on this cluster (kombi <name>; …)`) | as on any car |
 | another build by its build-id beside our backup (a car software update replaced carplay after an earlier release patched it) | drops the backup of the build no longer there, leaves carplay as it is, then plans and arms as for the pristine build | drops our backup |
 | another build beside our backup that its build-id does not tell (the same build-id, another size, or no build-id) | nothing: a conflict (`carplay is another build than our backup`) | nothing |
 | the original with our backup (CarPlay's Remove patch button was used, or boot recovery removed the patch), or a patch in memory turned off (Remove patch: whatever carplay is, a firmware update's included; boot recovery: the carplay it turned off, another one is planned again on trial) | nothing: the map stays off; the first install on HIGH F applies it again ("Supported head units"), except where boot recovery removed the patch | drops our backup |
@@ -980,8 +996,9 @@ a crash of an armed start turns the patch off at once, `by: "recovery"`,
 `why: "crash"`, and the watcher starts aapd again, stock). A patch of ours
 found in aapd or aapd.conf at its boot step is put back before aapd starts
 and planned there and then. A plan still to make is made at the boot step
-(`waze-on-cluster-aa-boot.service`, after `codingshm.service`) once the
-cluster coding reads, and otherwise by the watcher.
+(`waze-on-cluster-aa-boot.service`, after `runvariantp.service`, the
+firmware's provider of `/run/variant/kombi`) once the cluster coding
+reads, and otherwise by the watcher.
 
 ## Reversibility
 
@@ -1204,17 +1221,18 @@ helper is found there.
 aapd maps the raw `KI_KOMBI_VARIANT` through
 `codingToInternal(const CodingKOMBI_HUD::eKI_KOMBI_VARIANT&, KombiVariant&)`
 (`0x4f8840`): 9 → 0, 10 → 1, 1–8 and 11 → 2, 0 → 3. The gate edit admits
-class 2 whole, so the plan refuses unless the raw value is 7, the coding the
-patch is made for. It reads it as aapd and carplay do: `CodingKOMBI_HUD`
-is `CodingBase(0x75a, 150)` of the coding image (`0x4f9e5b`; carplay
-`0x23ad70`) and the variant `getBits(0, 0x7e, 1)` of it (`0x4f9c88`), so
-byte `0x2c + 0x75a` of `/dev/shm/rawcodingdata` (4144 bytes, header flags
-at `0x28` reading `0x09`, valid coding), bits 1–6. A coding that cannot be
-read is planned as 7, on trial. `patchd` reports 9 and 10 as `built in on
-this cluster (…)`, 0 as `not supported on this car (KI_KOMBI_VARIANT 0: no
-cluster display is coded)` and any other value as `not supported on this
-cluster (KI_KOMBI_VARIANT n; the map is made for KI_KOMBI_VARIANT 7)`, as
-CarPlay's ("The cluster coding").
+class 2 whole, so the plan refuses unless the car is coded `high_4_1` (7),
+the coding the patch is made for, as the firmware's provider publishes it
+("The cluster coding"). aapd and carplay read the value from the coding
+image at an offset built into each firmware (`CodingKOMBI_HUD` is
+`CodingBase(0x75a, 150)` in aapd 22.39.3 and carplay 22.28.3); other
+firmware and CAFDs place the block elsewhere, so the patchers read the
+provider's name instead. A coding that cannot be read is planned as 7, on
+trial. `patchd` reports `ic_box_high` and `ic_box_mid` as `built in on this
+cluster (…)`, `nicht_aktiv` as `not supported on this car (kombi
+nicht_aktiv: no cluster display is coded)` and any other as `not supported
+on this cluster (kombi <name>; the map is made for high_4_1)`, as CarPlay's
+("The cluster coding").
 
 ### The edits
 
@@ -1623,7 +1641,7 @@ Android Auto has the same recovery, with a counter of its own, and the
 sections below apply to aapd as to CarPlay, with `aapd.service`,
 `/var/opt/waze-on-cluster/aa-boot-recovery.json`, the shutdown record
 `shutdown-aapd` and the boot step `waze-on-cluster-aa-boot.service`
-(`recovery.js boot aapd`, `Before=aapd.service`). For the patch in memory
+(`woc-recovery boot aapd`, `Before=aapd.service`). For the patch in memory
 the restore turns it off as carplay's ("In memory"); for an earlier
 release's patch in the files it puts back aapd and aapd.conf. A SIGKILL of aapd ends it failed with `Result=signal`,
 `ExecMainCode=2`, `ExecMainStatus=9`; that is no crash, and the watcher
@@ -1730,7 +1748,7 @@ and a failing patch is not tried again:
   `/var/opt/mgu-deploy/restart-requested` (mgu-store deploy/README.md,
   "Safe mode"); boot recovery reads both.
 
-**The boot step** (`recovery.js boot`, `waze-on-cluster-boot.service`, a
+**The boot step** (`woc-recovery boot carplay`, `waze-on-cluster-boot.service`, a
 oneshot wanted by `multi-user.target`, `Before=carplay.service`, which
 `late.target` starts after `multi-user.target`). It reads the state, the
 previous start's shutdown record, `restart-requested`, the other service's
@@ -1739,7 +1757,16 @@ binary and, with no shutdown record, a `stat` of the two restart records
 and the boot's start time, and recmgr's newest crash key: when it arms a
 start, and when it counts a start whose CarPlay ran healthy and that ended
 with no record (below). It reads nothing else, and the binary only to
-restore it.
+restore it. The step is native (Rust, `../daemon/`), `recovery.js`'s
+`boot` rule for rule. A boot that needs more than counting, arming or
+turning the patch in memory off it hands whole to `recovery.js boot`
+before it reads anything else: a head unit that refuses our parts, a file
+that lacks its user's access, our backup beside the service's files,
+restart records to keep, a plan to make or adopt, or a cluster coding not
+published, other than high_4_1 or other than the plan was made for. Where
+`current/` holds no `woc-recovery` that runs and knows the step
+(`woc-recovery --check boot`; a rollback to an earlier release keeps the
+newer unit), the unit runs `recovery.js boot`.
 
 A start counts as failed only on evidence of a crash. The evidence is the
 restart record recmgr or crashhandler writes when it asks for a head-unit
@@ -1945,8 +1972,17 @@ patch again. A restore on a head unit that refuses our parts is recorded
 `by: "refused"`, not as `recovered`, and the app says `Not supported on
 this head unit` there.
 
-**The watcher** (`recovery.js`, `waze-on-cluster-recovery.service`, after
-the boot step) follows CarPlay by run (systemd's `InvocationID`). While a
+**The watcher** (`waze-on-cluster-recovery.service`, after the boot step)
+is native, `woc-recovery` (Rust, `../daemon/`): `recovery.js`'s watcher rule
+for rule, on the same files and locks. Its boot decision for each service
+as it starts (the same as the boot step's, plus a plan still to make and the
+cluster coding's check) and a restore of a patch written to a file run as
+`recovery.js` (`watcher-start`, `restore`), in a Node process that ends
+once they are done; a patch in memory it turns off itself. Where `current/`
+holds no `woc-recovery` that runs and knows the watcher (`woc-recovery
+--check watch`; a rollback to an earlier release keeps the newer unit), the
+unit runs `recovery.js`'s own watcher. It follows CarPlay by run
+(systemd's `InvocationID`). While a
 run is active it checks every second that its main PID is in `/proc` and
 asks systemd every 60 s, or at once when the PID is gone; while CarPlay is
 down it asks every 5 s. A run that ended `failed` (a `Result` other than
@@ -2022,5 +2058,8 @@ tool in the Store, or over SSH with `woc-patch.sh` as above.
 `CARPLAY_BIN` (carplay 22.28.3, the SHA above), `CARPLAY_BINS` (other
 carplay builds, separated by `:`), `AAPD_BIN` (aapd 22.39.3),
 `AAPD_CONF` and `AAPD_BINS` (other aapd builds, separated by `:`).
-`TEST_ONLY=<part of a name>` runs only the `recovery_test.js` tests it
-names.
+`TEST_ONLY=<part of a name>` runs only the `recovery_test.js` and
+`recovery_watcher_test.js` tests it names. The tests that run the watcher as
+a process run the native one, built for the host (`WOC_WATCHER`);
+`recovery_watcher_test.js` runs each of its cases on both watchers and
+requires the same files, starts and log from each.
