@@ -19,7 +19,8 @@ def fixture_sites():
     with target.open('rb') as binary:
         image = ELFFile(binary)
         symbols = image.get_section_by_name('.symtab')
-        names = ('fixture_touch', 'fixture_register_call', 'fixture_map_immediate')
+        names = ('fixture_touch', 'fixture_register_call', 'fixture_map_immediate',
+                 'fixture_stock_touch', 'fixture_touch_alternate')
         sites = []
 
         for name in names:
@@ -34,7 +35,7 @@ def fixture_sites():
         return sites
 
 
-touch, register, maps = fixture_sites()
+touch, register, maps, stock_touch, alternate_touch = fixture_sites()
 
 if sys.argv[1] == 'profile':
     output = []
@@ -43,6 +44,8 @@ if sys.argv[1] == 'profile':
         output.append('static const uintptr_t {}_offset = {:#x};'.format(name, offset))
         output.append('static const uint8_t {}_stock[] = {{{}}};'.format(name, ', '.join(hex(byte) for byte in stock)))
 
+    output.append('static const uintptr_t touch_ranges[][2] = {{{{{:#x}, {:#x}}}}};'.format(
+        stock_touch[0], stock_touch[0] + 1))
     (out / 'multitouch_profile.h').write_text('\n'.join(output) + '\n')
     sys.exit(0)
 
@@ -54,6 +57,8 @@ result = out / 'carplay.result'
 original = target.read_bytes()
 marker_dir = out / 'carplay.multitouch'
 marker_dir.mkdir(exist_ok=True)
+invocation = 'f' * 32
+receipt = marker_dir / ('run-' + invocation)
 
 
 def use_plan(address, stock, replacement):
@@ -63,11 +68,11 @@ def use_plan(address, stock, replacement):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def run(identity, expected, executable=target, maps_applied=True):
+def run(identity, expected, executable=target, maps_applied=True, invocation_id=invocation):
     result.write_text('')
     env = os.environ.copy()
     env.update(LD_PRELOAD=str(out / 'libwocpatch-multitouch.so'), WOC_PATCH_PLAN=str(plan),
-               WOC_PATCH_RESULT=str(result), WOC_PATCH_ID=identity)
+               WOC_PATCH_RESULT=str(result), WOC_PATCH_ID=identity, INVOCATION_ID=invocation_id)
     child = subprocess.run([str(executable)], env=env, universal_newlines=True,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
     assert child.stdout.strip() == expected, (expected, child.stdout, child.stderr)
@@ -79,10 +84,13 @@ def run(identity, expected, executable=target, maps_applied=True):
 
 identity = use_plan(maps[0], 7, 8)
 marker = marker_dir / identity
-if marker.exists():
-    marker.unlink()
+for path in (marker, receipt):
+    if path.exists():
+        path.unlink()
 run(identity, 'stock map=8')
 marker.touch()
+run(identity, 'stock map=8', invocation_id='')
+assert marker.exists()
 run('1' * 64, 'stock map=8')
 assert marker.exists()
 stale = time.time() - 120
@@ -92,6 +100,7 @@ assert marker.exists()
 marker.touch()
 run(identity, 'multitouch map=8')
 assert not marker.exists()
+assert receipt.exists()
 run(identity, 'stock map=8')
 
 # A changed plan can coexist if it touches a different region.
@@ -103,20 +112,21 @@ assert not marker.exists()
 
 # A stock-byte mismatch disables the trial while the Maps edit still works.
 changed = bytearray(original)
-changed[touch[1]] = 0x98
+changed[touch[1] + 1:touch[1] + 5] = (alternate_touch[0] - touch[0] - 5).to_bytes(4, 'little', signed=True)
 copy = out / 'multitouch-changed'
 copy.write_bytes(changed)
 copy.chmod(0o755)
 marker.touch()
 run(identity, 'stock map=9', copy)
-assert not marker.exists()
+assert not marker.exists() and not receipt.exists()
 
-# Refuse an overlapping edit while honoring the existing Maps plan.
-identity = use_plan(touch[0], 0x90, 0x98)
-marker = marker_dir / identity
-marker.touch()
-run(identity, 'stock map=7')
-assert not marker.exists()
+# Refuse an overlap with the branch or the preserved factory routine.
+for address, _, stock in (touch, stock_touch):
+    identity = use_plan(address, stock[0], stock[0])
+    marker = marker_dir / identity
+    marker.touch()
+    run(identity, 'stock map=7')
+    assert not marker.exists() and not receipt.exists()
 
 # A build-matching plan with an invalid edit still consumes the trial.
 identity = use_plan(0xffffffff, 0x7f, 0)

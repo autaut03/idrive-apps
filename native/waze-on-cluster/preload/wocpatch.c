@@ -466,15 +466,17 @@ static int apply(struct scratch *s) {
     return 0;
 }
 
-/* A one-start trial belongs to the exact Maps plan armed by patchd. The
- * runtime directory is volatile and unlink arbitrates concurrent starts. */
-static bool consume_multitouch_trial(const char *plan_path) {
+/* Move the ticket to the invocation that consumed it. Recovery can see it
+ * even if CarPlay dies before writing the startup result. */
+static bool consume_multitouch_trial(const char *plan_path, char receipt[PATH_MAX]) {
     static const char name[] = "/carplay.plan";
     const char *leaf = strrchr(plan_path, '/');
     const char *id = getenv("WOC_PATCH_ID");
+    const char *run = getenv("INVOCATION_ID");
 
     if (!leaf || strcmp(leaf, name) || !id || strlen(id) != 64 ||
-        strspn(id, "0123456789abcdef") != 64) {
+        strspn(id, "0123456789abcdef") != 64 || !run || strlen(run) != 32 ||
+        strspn(run, "0123456789abcdef") != 32 || strspn(run, "0") == 32) {
         return false;
     }
 
@@ -482,6 +484,7 @@ static bool consume_multitouch_trial(const char *plan_path) {
     struct stat status;
     int parent = (int)(leaf - plan_path);
     int length = snprintf(marker, sizeof marker, "%.*s/carplay.multitouch/%s", parent, plan_path, id);
+    int receipt_length = snprintf(receipt, PATH_MAX, "%.*s/carplay.multitouch/run-%s", parent, plan_path, run);
     time_t now = time(NULL);
 #ifdef WOC_MULTITOUCH_TEST_PROFILE
     uid_t owner = geteuid();
@@ -490,21 +493,27 @@ static bool consume_multitouch_trial(const char *plan_path) {
 #endif
 
     if (length < 0 || (size_t)length >= sizeof marker || lstat(marker, &status) ||
+        receipt_length < 0 || receipt_length >= PATH_MAX ||
         !S_ISREG(status.st_mode) || status.st_uid != owner || status.st_size != 0 ||
         now < status.st_mtime || now - status.st_mtime > 90) {
         return false;
     }
 
-    return unlink(marker) == 0;
+    return rename(marker, receipt) == 0;
 }
 
 #ifdef WOC_MULTITOUCH_TEST_PROFILE
 #include WOC_MULTITOUCH_TEST_PROFILE
 #else
-static const uintptr_t touch_offset = 0x9f9a0;
+static const uintptr_t touch_offset = 0xa003f;
 static const uintptr_t register_offset = 0x20d0c9;
-static const uint8_t touch_stock[] = {0x41, 0x56, 0x41, 0x55, 0x41};
+static const uint8_t touch_stock[] = {0xe9, 0x5c, 0xf9, 0xff, 0xff};
 static const uint8_t register_stock[] = {0xe8, 0x62, 0x9d, 0x01, 0x00};
+/* Audited report and registration routines, plus the descriptor template. */
+static const uintptr_t touch_ranges[][2] = {
+    {0x9ea60, 0x9ee56}, {0x9ee60, 0x9ef6a}, {0x9f9a0, 0xa0062}, {0x1fe4e0, 0x1fe513},
+    {0x20cf80, 0x20d1a5}, {0x226e30, 0x22704b}, {0x2a4e20, 0x2a4e5e},
+};
 #endif
 
 static const ElfW(Phdr) *executable_segment(const struct image *img, uintptr_t offset) {
@@ -579,6 +588,16 @@ static uint8_t *prepare_multitouch(struct scratch *s, const struct image *img, s
         return NULL;
     }
 
+    for (int i = 0; i < maps_edits; ++i) {
+        const struct edit *edit = &s->plan.edits[i];
+
+        for (size_t j = 0; j < sizeof touch_ranges / sizeof touch_ranges[0]; ++j) {
+            if (edit->vaddr < touch_ranges[j][1] && touch_ranges[j][0] < edit->vaddr + edit->len) {
+                return NULL;
+            }
+        }
+    }
+
     struct edit *touch = &s->plan.edits[maps_edits];
     struct edit *reg = touch + 1;
 
@@ -593,24 +612,32 @@ static uint8_t *prepare_multitouch(struct scratch *s, const struct image *img, s
         return NULL;
     }
 
-    int32_t stock_displacement;
+    int32_t report_displacement, register_displacement;
 
-    memcpy(&stock_displacement, register_stock + 1, sizeof stock_displacement);
+    memcpy(&report_displacement, touch_stock + 1, sizeof report_displacement);
+    memcpy(&register_displacement, register_stock + 1, sizeof register_displacement);
 
-    uintptr_t factory = reg->vaddr + 5 + stock_displacement;
+    uintptr_t factory_report = touch->vaddr + 5 + report_displacement;
+    uintptr_t factory_register = reg->vaddr + 5 + register_displacement;
+    bool report_mapped = false, register_mapped = false;
 
     for (int i = 0; i < img->phnum; ++i) {
         const ElfW(Phdr) *seg = &img->phdr[i];
 
-        if (seg->p_type == PT_LOAD && seg->p_flags == (PF_R | PF_X) &&
-            factory >= seg->p_vaddr && factory - seg->p_vaddr < seg->p_filesz) {
-            mt_set_register((register_hid_fn *)(img->base + factory));
-
-            return multitouch_stubs(touch, reg, page);
+        if (seg->p_type == PT_LOAD && seg->p_flags == (PF_R | PF_X)) {
+            report_mapped |= factory_report >= seg->p_vaddr && factory_report - seg->p_vaddr < seg->p_filesz;
+            register_mapped |= factory_register >= seg->p_vaddr && factory_register - seg->p_vaddr < seg->p_filesz;
         }
     }
 
-    return NULL;
+    if (!report_mapped || !register_mapped) {
+        return NULL;
+    }
+
+    mt_set_factory((touch_report_fn *)(img->base + factory_report),
+                   (register_hid_fn *)(img->base + factory_register));
+
+    return multitouch_stubs(touch, reg, page);
 }
 
 static int apply_multitouch_trial(struct scratch *s, const struct image *img, bool trial) {
@@ -785,9 +812,20 @@ __attribute__((constructor)) static void wocpatch_init(void) {
         if (l > 0) (void)!write(2, s->line, (size_t)(l < (int)sizeof s->line ? l : (int)sizeof s->line - 1));
     } else if (build_id(&img, &id, &idlen) == 0 && idlen == s->plan.build_id_len &&
                memcmp(id, s->plan.build_id, idlen) == 0) {
-        bool trial = consume_multitouch_trial(path);
+        char receipt[PATH_MAX];
+        bool trial = consume_multitouch_trial(path, receipt);
 
-        if (place(s, &img) < 0 || apply_multitouch_trial(s, &img, trial) < 0) {
+        int applied_result = place(s, &img);
+
+        if (applied_result == 0) {
+            applied_result = apply_multitouch_trial(s, &img, trial);
+        }
+
+        if (trial && !s->multitouch) {
+            unlink(receipt);
+        }
+
+        if (applied_result < 0) {
             report(s, 0);
         } else {
             memcpy(active, s->plan.redirects, sizeof active);

@@ -3,6 +3,7 @@
 /* Adapted from MareXcodemaster's patch/multitouch.c (MIT). */
 #include "multitouch.h"
 
+#include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <string.h>
@@ -23,6 +24,7 @@ enum {
     GESTURE_RELEASE = 1,
     GESTURE_MAX = 2,
     MAX_FRAME_CONTACTS = 32,
+    MAX_TRIAL_RECEIVERS = 8,
 };
 
 _Static_assert(sizeof(struct contact) == 12, "unexpected iDrive contact layout");
@@ -36,16 +38,23 @@ struct slot {
     uint16_t x, y;
 };
 
-static register_hid_fn *register_hid;
-static struct slot slots[CONTACTS];
-static void *owner;
-static uint16_t width = 1920;
-static uint16_t height = 720;
-static uint8_t previous[REPORT_BYTES];
-static bool previous_valid;
+struct receiver {
+    void *connection;
+    void *sink;
+    uint16_t width, height;
+    struct slot slots[CONTACTS];
+    uint8_t previous[REPORT_BYTES];
+    bool previous_valid;
+};
 
-void mt_set_register(register_hid_fn *registration)
+static touch_report_fn *factory_report;
+static register_hid_fn *register_hid;
+static struct receiver receivers[MAX_TRIAL_RECEIVERS];
+static pthread_mutex_t touch_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void mt_set_factory(touch_report_fn *report, register_hid_fn *registration)
 {
+    factory_report = report;
     register_hid = registration;
 }
 
@@ -71,13 +80,12 @@ static uint16_t get16(const uint8_t *in)
     return (uint16_t)(in[0] | in[1] << 8);
 }
 
-static void emit(uint8_t *sink)
+static void emit(struct receiver *receiver)
 {
     uint8_t report[REPORT_BYTES];
-    void *connection;
 
     for (unsigned i = 0; i < CONTACTS; ++i) {
-        const struct slot *slot = &slots[i];
+        const struct slot *slot = &receiver->slots[i];
         uint8_t *out = report + i * SLOT_BYTES;
 
         out[0] = (uint8_t)(i + 1);
@@ -86,27 +94,21 @@ static void emit(uint8_t *sink)
         put16(out + 4, slot->y);
     }
 
-    if (previous_valid && memcmp(previous, report, sizeof report) == 0) {
-        return;
-    }
-
-    memcpy(&connection, sink + SINK_CONNECTION, sizeof connection);
-
-    if (!connection) {
+    if (receiver->previous_valid && memcmp(receiver->previous, report, sizeof report) == 0) {
         return;
     }
 
     const uint8_t *vtable;
     send_report_fn *send;
 
-    memcpy(&vtable, connection, sizeof vtable);
+    memcpy(&vtable, receiver->connection, sizeof vtable);
     memcpy(&send, vtable + SEND_REPORT_VTABLE_OFFSET, sizeof send);
-    send(connection, TOUCH_DEVICE_INDEX, report, sizeof report);
-    memcpy(previous, report, sizeof report);
-    previous_valid = true;
+    send(receiver->connection, TOUCH_DEVICE_INDEX, report, sizeof report);
+    memcpy(receiver->previous, report, sizeof report);
+    receiver->previous_valid = true;
 }
 
-static struct slot *slot_for(const struct contact *contact)
+static struct slot *slot_for(struct slot slots[CONTACTS], const struct contact *contact)
 {
     struct slot *free_slot = NULL;
 
@@ -132,36 +134,30 @@ static struct slot *slot_for(const struct contact *contact)
     return free_slot;
 }
 
-static void update_slot(struct slot *slot, const struct contact *contact, uint16_t origin_x, uint16_t origin_y)
+static void update_slot(struct receiver *receiver, struct slot *slot, const struct contact *contact,
+                        uint16_t origin_x, uint16_t origin_y)
 {
-    slot->x = coordinate(contact->x, origin_x, width);
-    slot->y = coordinate(contact->y, origin_y, height);
+    slot->x = coordinate(contact->x, origin_x, receiver->width);
+    slot->y = coordinate(contact->y, origin_y, receiver->height);
     slot->active = contact->gesture != GESTURE_RELEASE;
 }
 
-void mt_report(void *target, const struct touch_event *event)
+static void report_contacts(struct receiver *receiver, uint8_t *sink, const struct touch_event *event)
 {
-    if (!target || !event) {
-        return;
-    }
-
     uintptr_t begin = (uintptr_t)event->begin;
     uintptr_t end = (uintptr_t)event->end;
     size_t bytes = end - begin;
     size_t count = bytes / sizeof(struct contact);
-    uint8_t *sink = target;
+    struct slot *slots = receiver->slots;
 
     if (end < begin || bytes % sizeof(struct contact) || count > MAX_FRAME_CONTACTS || (count && !begin)) {
         return;
     }
 
-    if (owner != sink) {
-        owner = sink;
-        previous_valid = false;
-
-        for (unsigned i = 0; i < CONTACTS; ++i) {
-            slots[i].valid = false;
-        }
+    if (receiver->sink != sink) {
+        receiver->sink = sink;
+        receiver->previous_valid = false;
+        memset(slots, 0, sizeof receiver->slots);
     }
 
     bool released = false;
@@ -186,7 +182,7 @@ void mt_report(void *target, const struct touch_event *event)
             continue;
         }
 
-        struct slot *slot = slot_for(contact);
+        struct slot *slot = slot_for(slots, contact);
 
         if (!slot) {
             if (contact->gesture != GESTURE_RELEASE) {
@@ -202,11 +198,11 @@ void mt_report(void *target, const struct touch_event *event)
             continue;
         }
 
-        update_slot(slot, contact, origin_x, origin_y);
+        update_slot(receiver, slot, contact, origin_x, origin_y);
         released |= !slot->active;
     }
 
-    emit(sink);
+    emit(receiver);
 
     if (released) {
         for (unsigned i = 0; i < CONTACTS; ++i) {
@@ -221,14 +217,14 @@ void mt_report(void *target, const struct touch_event *event)
                 continue;
             }
 
-            struct slot *slot = slot_for(deferred[i]);
+            struct slot *slot = slot_for(slots, deferred[i]);
 
             if (slot) {
-                update_slot(slot, deferred[i], origin_x, origin_y);
+                update_slot(receiver, slot, deferred[i], origin_x, origin_y);
             }
         }
 
-        emit(sink);
+        emit(receiver);
     }
 
     bool active = false;
@@ -245,6 +241,43 @@ void mt_report(void *target, const struct touch_event *event)
     }
 }
 
+static struct receiver *receiver_for(void *connection, bool create)
+{
+    struct receiver *available = NULL;
+
+    for (size_t i = 0; i < MAX_TRIAL_RECEIVERS; ++i) {
+        if (receivers[i].connection == connection) {
+            return &receivers[i];
+        }
+
+        if (create && !receivers[i].connection && !available) {
+            available = &receivers[i];
+        }
+    }
+
+    return available;
+}
+
+void mt_report(void *sink, const struct touch_event *event)
+{
+    void *connection;
+
+    memcpy(&connection, (uint8_t *)sink + SINK_CONNECTION, sizeof connection);
+    pthread_mutex_lock(&touch_lock);
+
+    struct receiver *receiver = connection ? receiver_for(connection, false) : NULL;
+
+    if (receiver && event) {
+        report_contacts(receiver, sink, event);
+    }
+
+    pthread_mutex_unlock(&touch_lock);
+
+    if (!receiver) {
+        factory_report(sink, event);
+    }
+}
+
 /* The AI-box-tested upstream HID layout uses two fixed transducer slots. */
 static const uint8_t finger[] = {
     0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, 0x05, 0x0d, 0x09, 0x38, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
@@ -257,19 +290,37 @@ void mt_register(void *control, const void *name, uint32_t country,
                  const struct descriptor_vector *original, uint32_t vid, uint32_t pid,
                  const void *device_name, uint32_t index)
 {
-    if (index != TOUCH_DEVICE_INDEX || !original || !original->begin ||
-        (uintptr_t)original->end - (uintptr_t)original->begin != FACTORY_DESCRIPTOR_BYTES) {
+    if (index != TOUCH_DEVICE_INDEX || !control) {
         register_hid(control, name, country, original, vid, pid, device_name, index);
 
         return;
     }
 
     static const uint8_t header[] = {0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01};
+    const uint8_t *input = original ? original->begin : NULL;
+    bool supported = input && (uintptr_t)original->end - (uintptr_t)input == FACTORY_DESCRIPTOR_BYTES &&
+                     !memcmp(input, header, sizeof header) && input[0x26] == 0x26 && input[0x33] == 0x26;
+    uint16_t width = supported ? get16(input + 0x27) : 0;
+    uint16_t height = supported ? get16(input + 0x34) : 0;
+
+    pthread_mutex_lock(&touch_lock);
+
+    struct receiver *receiver = receiver_for(control, width && height);
+
+    if (!receiver || !width || !height) {
+        if (receiver) {
+            memset(receiver, 0, sizeof *receiver);
+        }
+
+        register_hid(control, name, country, original, vid, pid, device_name, index);
+        pthread_mutex_unlock(&touch_lock);
+
+        return;
+    }
+
     uint8_t descriptor[sizeof header + CONTACTS * sizeof finger + 1];
     uint8_t *out = descriptor + sizeof header;
 
-    width = get16(original->begin + 0x27);
-    height = get16(original->begin + 0x34);
     memcpy(descriptor, header, sizeof header);
 
     for (unsigned i = 0; i < CONTACTS; ++i) {
@@ -285,4 +336,6 @@ void mt_register(void *control, const void *name, uint32_t country,
 
     /* The upstream caller observed that factory registration copies the vector synchronously. */
     register_hid(control, name, country, &replacement, vid, pid, device_name, index);
+    *receiver = (struct receiver){.connection = control, .width = width, .height = height};
+    pthread_mutex_unlock(&touch_lock);
 }

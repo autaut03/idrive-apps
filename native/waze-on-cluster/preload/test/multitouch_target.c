@@ -43,7 +43,9 @@ static int send_report(void *connection, uint32_t device, const uint8_t *report,
 
 int main(void)
 {
-    uint8_t descriptor[62] = {[0x27] = 0xe8, [0x28] = 0x03, [0x34] = 0xf4, [0x35] = 0x01};
+    uint8_t descriptor[62] = {0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,
+                             [0x26] = 0x26, [0x27] = 0xe8, [0x28] = 0x03,
+                             [0x33] = 0x26, [0x34] = 0xf4, [0x35] = 0x01};
     struct descriptor_vector original = {descriptor, descriptor + sizeof descriptor, descriptor + sizeof descriptor};
     uint8_t sink[0x50] = {[0x40] = 100, [0x42] = 20};
     struct contact contacts[] = {
@@ -57,9 +59,12 @@ int main(void)
     void *connection_ptr = &connection;
 
     memcpy(sink + 0x18, &connection_ptr, sizeof connection_ptr);
-    fixture_register(sink, "name", 42, &original, 3, 4, "device", 2);
+    fixture_touch(sink, &event);
+    assert(stock_touches == 1 && report_count == 0);
+    stock_touches = 0;
+    fixture_register(connection_ptr, "name", 42, &original, 3, 4, "device", 2);
     assert(registered_size == sizeof descriptor);
-    fixture_register(sink, "name", 42, &original, 3, 4, "device", 1);
+    fixture_register(connection_ptr, "name", 42, &original, 3, 4, "device", 1);
     fixture_touch(sink, &event);
 
     if (stock_touches) {
@@ -124,6 +129,21 @@ int main(void)
     event.end = event.capacity = cancelled + 3;
     fixture_touch(sink, &event);
     assert(report_count == 10 && reports[9][1] == 0 && reports[9][7] == 1);
+
+    uint8_t other_sink[sizeof sink];
+    void *other_connection = vtable;
+    void *other_ptr = &other_connection;
+
+    memcpy(other_sink, sink, sizeof sink);
+    memcpy(other_sink + 0x18, &other_ptr, sizeof other_ptr);
+    fixture_touch(other_sink, &event);
+    assert(stock_touches == 1 && report_count == 10);
+
+    original.end = original.capacity = descriptor + sizeof descriptor - 1;
+    fixture_register(connection_ptr, "name", 42, &original, 3, 4, "device", 1);
+    assert(registered_size == sizeof descriptor - 1);
+    fixture_touch(sink, &event);
+    assert(stock_touches == 2 && report_count == 10);
 
     printf("multitouch map=%d\n", fixture_map());
 

@@ -1294,11 +1294,18 @@ var AA = { name: 'aapd', unit: 'aapd.service', target: AAPD, patcher: AA_PATCHER
  * restartBlocked found nothing, so never for aapd. */
 var RESTART_POLL_MS = parseInt(process.env.WOC_RESTART_POLL_MS, 10) || 250;
 var RESTART_TRIES = 40;
-function restartUnit(t, cb) {
+function restartUnit(t, cb, requireInvocationId) {
     cp.execFile('systemctl', ['show', t.unit, '-p', 'MainPID', '-p', 'InvocationID', '-p', 'ExecMainStartTimestampMonotonic'],
         { timeout: 15000 }, function (err, out) {
         if (err) { cb(new Error(t.name + ' restart: reading MainPID failed: ' + err.message)); return; }
         var run = parseShow((out || '') + ''), pid = run.pid;
+
+        if (requireInvocationId && (!/^[0-9a-f]{32}$/.test(run.run) || /^0+$/.test(run.run))) {
+            cb(new Error('CarPlay does not report a systemd invocation ID for trial recovery'));
+
+            return;
+        }
+
         if (!(pid > 0)) { cb(new Error(t.name + ' restart: ' + t.unit + ' has no main PID (MainPID=' + pid + '); not restarted')); return; }
         log('restarting ' + t.name + ': SIGKILL main PID ' + pid + ', then systemctl start');
         /* The boot-recovery watcher takes the end of this run for patchd's
@@ -2993,7 +3000,7 @@ function multitouchTrial() {
 
                     finish(ok ? null : new Error('the restarted CarPlay did not confirm both patches'));
                 }, 0, undefined, true);
-            });
+            }, true);
         });
     });
 }

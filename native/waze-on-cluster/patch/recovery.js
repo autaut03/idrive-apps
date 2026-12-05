@@ -1454,6 +1454,14 @@ Recovery.prototype._onCrash = function (info, cb) {
         return true;
     }
     this._log(t.name + ' (run ' + info.run + ') ended: ' + info.result);
+
+    if (t.name === 'carplay' && inmem.isMultitouchRun(info.run)) {
+        this._log('carplay multitouch trial ended: restarting with the Maps patch alone');
+        next();
+
+        return;
+    }
+
     /* The run patchd's pending marker was written under ran the file that
      * change replaced: its crash tells nothing of the file on disk, which
      * the start runs, so nothing is counted or restored. */

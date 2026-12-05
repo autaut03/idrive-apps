@@ -264,7 +264,7 @@ target-in-docker: $(T)/waze-on-cluster $(T)/woc-aa-relays $(T)/libwocpatch.so
 PRELOAD_FLAGS = -std=gnu99 -Os -msse4.2 -mpopcnt -mtune=intel -Wall -Wextra -Werror -fPIC -fvisibility=hidden -D_FORTIFY_SOURCE=2 -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables
 PRELOAD_LINK = -shared -Wl,-z,now -Wl,-z,relro -Wl,--no-undefined -Wl,--gc-sections
 # dlsym (the redirects' next open functions) is in libdl on glibc 2.27
-PRELOAD_LIBS = -ldl
+PRELOAD_LIBS = -ldl -pthread
 PRELOAD_SRC = preload/wocpatch.c preload/multitouch.c
 PRELOAD_DEPS = $(PRELOAD_SRC) preload/multitouch.h
 

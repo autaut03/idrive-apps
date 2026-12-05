@@ -43,20 +43,19 @@ a video pipeline:
 
 #### CarPlay multitouch development status
 
-**Hold vehicle testing.** The trial needs a factory-report fallback when
-descriptor registration declines multitouch. Recovery also needs to count
-trial crashes separately from Maps on cluster crashes.
-
 The root-only `patchd.js multitouch-trial` command checks the factory file
 against the exact hash supported by the [original multitouch patch](https://github.com/MareXcodemaster/idrive7-carplay-multitouch)
-and requires a proven Maps on cluster patch. The preload consumes the trial
-once it reads a plan for the matching build, before validating edit placement.
-The command cleans up unconsumed tickets and the preload rejects expired ones.
+and requires a proven Maps on cluster patch and a systemd invocation ID.
+The preload checks for Maps edits in the touch and registration routines and
+uses the factory reporter whenever the receiver keeps its factory descriptor.
 
-The fixture checks overlap at the bytes written by both hooks. The factory
-file and active Maps plan are needed to check the full report routine. After
-that check, the vehicle trial needs to verify pinch-to-zoom, ordinary taps
-and cluster map output with a directly connected iPhone.
+A single CarPlay invocation claims the trial. Its receipt lets the watcher
+restart CarPlay with Maps alone after an in-boot trial crash and preserve
+the previous Maps crash count. A full head-unit reboot clears the receipt
+and follows the existing boot recovery rules.
+
+Vehicle validation still needs to confirm startup, pinch-to-zoom, ordinary
+taps and cluster map output with a directly connected iPhone.
 
 #### Store installation
 

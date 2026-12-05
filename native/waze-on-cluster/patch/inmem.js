@@ -56,6 +56,7 @@ var LIB = process.env.WOC_PRELOAD_LIB || path.join(__dirname, 'libwocpatch.so');
 var PROC = process.env.WOC_PROC || '/proc';
 var SYSTEMCTL = process.env.WOC_SYSTEMCTL || 'systemctl';
 var PASSWD = process.env.WOC_PASSWD || '/etc/passwd';
+var MULTITOUCH_DIR = path.join(RUN_DIR, 'carplay.multitouch');
 
 /* Each target: its unit, its program, the patcher that plans it, the files
  * besides the program a plan is made from (inputs), and the copies the
@@ -442,25 +443,23 @@ function armMultitouchTrial() {
         throw new Error('unsafe preload runtime directory');
     }
 
-    var directory = path.join(RUN_DIR, 'carplay.multitouch');
-
     try {
-        fs.mkdirSync(directory, 0o700);
+        fs.mkdirSync(MULTITOUCH_DIR, 0o700);
     } catch (e) {
         if (e.code !== 'EEXIST') {
             throw e;
         }
     }
 
-    var stat = fs.lstatSync(directory);
+    var stat = fs.lstatSync(MULTITOUCH_DIR);
 
     if (!stat.isDirectory() || (stat.uid !== 0 && stat.uid !== ids.uid) || (stat.mode & 0o077)) {
         throw new Error('unsafe multitouch trial directory');
     }
 
-    fs.chownSync(directory, ids.uid, ids.gid);
+    fs.chownSync(MULTITOUCH_DIR, ids.uid, ids.gid);
 
-    var marker = path.join(directory, patchId(rec));
+    var marker = path.join(MULTITOUCH_DIR, patchId(rec));
 
     // Replace a ticket left by an interrupted request, while holding the same
     // lock as the patch and recovery tools. Only the service can consume it.
@@ -475,6 +474,20 @@ function armMultitouchTrial() {
     fs.closeSync(fs.openSync(marker, 'wx', 0o400));
 
     return marker;
+}
+
+function isMultitouchRun(run) {
+    if (!/^[0-9a-f]{32}$/.test(run) || /^0+$/.test(run)) {
+        return false;
+    }
+
+    try {
+        var stat = fs.lstatSync(path.join(MULTITOUCH_DIR, 'run-' + run));
+
+        return stat.isFile() && stat.uid === (process.getuid && process.getuid()) && stat.size === 0;
+    } catch (e) {
+        return false;
+    }
 }
 
 /* The next start runs stock: the env file goes first. Never throws;
@@ -595,7 +608,7 @@ function memState(name, pid, planText) {
 module.exports = {
     TARGETS: TARGETS, paths: paths, readRecord: readRecord, current: current, kind: kind, describes: describes, update: update,
     makePlan: makePlan, refusal: refusal, refusalConflict: refusalConflict, armError: armError, adopt: adopt, planFailed: planFailed, buildOf: buildOf, disable: disable, remove: remove, arm: arm, armed: armed, disarm: disarm, result: result, memState: memState,
-    armMultitouchTrial: armMultitouchTrial,
+    armMultitouchTrial: armMultitouchTrial, isMultitouchRun: isMultitouchRun,
     patchId: patchId, runningId: runningId, runsCurrent: runsCurrent, parsePlan: parsePlan, parseShow: parseShow,
     LIB: LIB, RUN_DIR: RUN_DIR,
 };

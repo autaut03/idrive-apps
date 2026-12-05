@@ -1885,6 +1885,42 @@ test('recmgr loaded carplay: an in-boot crash loop is restored and carplay start
     assert(fs.readFileSync(w.T.carplay.target).equals(w.bin.carplay.original) && !armedNow(), 'carplay\'s file never written, the next start not armed');
 });
 
+test('a CarPlay multitouch trial crash preserves an existing Maps crash count and the Maps patch', async () => {
+    const w = makeWorld({ recmgr: true });
+
+    w.install('carplay', 'proven');
+
+    const { watcher } = await bootUp(w, 'A');
+
+    w.svc.carplay.crashes();
+    w.now.advance(5000);
+    assert.strictEqual((await tick(watcher)).fails, 1);
+    w.now.advance(5000);
+    assert.strictEqual((await tick(watcher)).action, 'started');
+
+    const run = 'a'.repeat(32);
+    const directory = path.join(RUN_DIR, 'carplay.multitouch');
+
+    fs.mkdirSync(directory);
+    fs.writeFileSync(path.join(directory, 'run-' + run), '');
+    w.svc.carplay.run = run;
+    w.svc.carplay.crashes();
+    w.now.advance(5000);
+
+    const afterTrial = await tick(watcher);
+
+    assert.strictEqual(afterTrial.action, 'crash');
+    assert.strictEqual(afterTrial.restore, undefined);
+    assert.strictEqual(w.state('carplay').arm.crashes, 1);
+    assert.strictEqual(w.holds('carplay'), 'patched');
+    w.now.advance(15000);
+    assert.strictEqual((await tick(watcher)).action, 'started');
+    await tick(watcher);
+    w.svc.carplay.crashes();
+    w.now.advance(5000);
+    assert.strictEqual((await tick(watcher)).restore, 'restored');
+});
+
 test('an unproven patch is restored at its first in-boot crash', async () => {
     const w = makeWorld({ recmgr: true });
     w.install('carplay', 'unproven');

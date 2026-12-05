@@ -2,13 +2,13 @@
 .globl fixture_touch
 .type fixture_touch,@function
 fixture_touch:
-    nop
-    nop
-    nop
-    nop
-    nop
-    jmp fixture_stock_touch
+    .byte 0xe9
+    .long fixture_stock_touch - . - 4
 .size fixture_touch, .-fixture_touch
+
+.globl fixture_touch_alternate
+fixture_touch_alternate:
+    jmp fixture_stock_touch
 
 .p2align 12
 .globl fixture_register
