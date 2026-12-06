@@ -189,6 +189,29 @@ static void update_slot(struct receiver *receiver, struct slot *slot, const stru
     slot->active = contact->gesture != GESTURE_RELEASE;
 }
 
+static void release_missing(struct slot slots[CONTACTS], const struct contact *contacts, size_t count)
+{
+    /* BMW frames include stationary fingers, but can omit a finger at lift.
+     * Release an omitted contact at its last reported position. */
+    for (unsigned i = 0; i < CONTACTS; ++i) {
+        struct slot *slot = &slots[i];
+
+        if (!slot->valid || !slot->active) {
+            continue;
+        }
+
+        size_t index = 0;
+
+        while (index < count && contacts[index].id != slot->id) {
+            ++index;
+        }
+
+        if (index == count) {
+            slot->active = false;
+        }
+    }
+}
+
 static void report_contacts(struct receiver *receiver, uint8_t *sink, const struct touch_event *event)
 {
     uintptr_t begin = (uintptr_t)event->begin;
@@ -221,13 +244,7 @@ static void report_contacts(struct receiver *receiver, uint8_t *sink, const stru
     const struct contact *deferred[MAX_FRAME_CONTACTS];
     size_t deferred_count = 0;
 
-    if (!count) {
-        for (unsigned i = 0; i < CONTACTS; ++i) {
-            if (slots[i].valid) {
-                slots[i].active = false;
-            }
-        }
-    }
+    release_missing(slots, event->begin, count);
 
     for (size_t i = 0; i < count; ++i) {
         const struct contact *contact = &event->begin[i];

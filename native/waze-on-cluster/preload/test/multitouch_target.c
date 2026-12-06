@@ -179,10 +179,11 @@ int main(void)
     struct contact turnover[] = {
         {.id = 8, .x = 150, .y = 120},
         {.id = 4, .x = 90, .y = 120, .gesture = 1},
+        {.id = 7, .x = 1500, .y = 600, .gesture = 2},
     };
 
     event.begin = turnover;
-    event.end = event.capacity = turnover + 2;
+    event.end = event.capacity = turnover + 3;
     fixture_touch(sink, &event);
     assert(report_count == 7 && reports[5][1] == 0 && reports[5][7] == 1);
     assert(reports[6][1] == 1 && reports[6][2] == 50 && reports[6][7] == 1);
@@ -197,10 +198,11 @@ int main(void)
         {.id = 10, .x = 170, .y = 120},
         {.id = 10, .x = 170, .y = 120, .gesture = 1},
         {.id = 9, .x = 160, .y = 120, .gesture = 1},
+        {.id = 7, .x = 1500, .y = 600, .gesture = 2},
     };
 
     event.begin = cancelled;
-    event.end = event.capacity = cancelled + 3;
+    event.end = event.capacity = cancelled + 4;
     fixture_touch(sink, &event);
     assert(report_count == 10 && reports[9][1] == 0 && reports[9][7] == 1);
 
@@ -231,12 +233,45 @@ int main(void)
     assert(stock_touches == 1 && report_count == 12);
     reject_publication = false;
 
+    /* BMW can omit one finger from the frame that ends a pinch. */
+    struct contact pinch[] = {{.id = 1, .x = 110, .y = 120}, {.id = 2, .x = 150, .y = 140}};
+
+    report_count = 0;
+    event.begin = pinch;
+    event.end = event.capacity = pinch + 2;
+    fixture_touch(sink, &event);
+    assert(report_count == 1 && reports[0][1] == 1 && reports[0][7] == 1);
+    pinch[0].gesture = 1;
+    event.end = pinch + 1;
+    fixture_touch(sink, &event);
+    assert(report_count == 2 && reports[1][1] == 0 && reports[1][7] == 0);
+    assert(reports[1][8] == 50 && reports[1][10] == 120);
+    assert(sink[0x4a] == 0);
+
+    /* A finger still present on lift stays down. A later one-finger
+     * frame releases that old contact before the next gesture. */
+    pinch[0].gesture = 0;
+    event.end = pinch + 2;
+    fixture_touch(sink, &event);
+    assert(report_count == 3 && reports[2][1] == 1 && reports[2][7] == 1);
+    pinch[0].gesture = 1;
+    pinch[1].gesture = 2;
+    fixture_touch(sink, &event);
+    assert(report_count == 4 && reports[3][1] == 0 && reports[3][7] == 1);
+    pinch[0].gesture = 0;
+    event.end = pinch + 1;
+    fixture_touch(sink, &event);
+    assert(report_count == 5 && reports[4][1] == 1 && reports[4][7] == 0);
+    pinch[0].gesture = 1;
+    fixture_touch(sink, &event);
+    assert(report_count == 6 && reports[5][1] == 0 && reports[5][7] == 0);
+
     original.end = original.capacity = descriptor + sizeof descriptor - 1;
     fixture_register(&configuration, "name", 42, &original, 3, 4, "device", 1);
     assert(registered_size == sizeof descriptor - 1);
     assert(fixture_publish_update(&configuration, connection_ptr, fixture_stock_publish) == 0);
     fixture_touch(sink, &event);
-    assert(stock_touches == 2 && report_count == 12);
+    assert(stock_touches == 2 && report_count == 6);
 
     printf("multitouch map=%d\n", fixture_map());
 
