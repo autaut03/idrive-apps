@@ -29,7 +29,13 @@ enum {
     GESTURE_RELEASE = 1,
     GESTURE_MAX = 2,
     MAX_FRAME_CONTACTS = 32,
-    MAX_TRIAL_RECEIVERS = 8,
+    INFO_HID_DEVICES = 0x88,
+    INFO_HID_COUNT = 0x90,
+    HID_ENTRY_SIZE = 0x38,
+    HID_ENTRY_DESCRIPTOR = 0x10,
+    HID_ENTRY_DESCRIPTOR_SIZE = 0x18,
+    HID_ENTRY_INDEX = 0x30,
+    MAX_HID_DEVICES = 16,
 };
 
 _Static_assert(sizeof(struct contact) == 12, "unexpected iDrive contact layout");
@@ -54,7 +60,10 @@ struct receiver {
 
 static touch_report_fn *factory_report;
 static register_hid_fn *register_hid;
-static struct receiver receivers[MAX_TRIAL_RECEIVERS];
+static get_info_fn *get_info;
+/* ApplicationPrivate owns one CarPlay SDK connection in this build. */
+static struct receiver published_touch;
+static void *publishing;
 static pthread_mutex_t touch_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Trial callers hold touch_lock. Keep input diagnostics to one line per outcome. */
@@ -71,10 +80,11 @@ static void log_once(bool *logged, const char *message)
     errno = saved;
 }
 
-void mt_set_factory(touch_report_fn *report, register_hid_fn *registration)
+void mt_set_factory(touch_report_fn *report, register_hid_fn *registration, get_info_fn *info)
 {
     factory_report = report;
     register_hid = registration;
+    get_info = info;
 }
 
 static uint16_t coordinate(uint16_t raw, uint16_t origin, uint16_t maximum)
@@ -290,23 +300,6 @@ static void report_contacts(struct receiver *receiver, uint8_t *sink, const stru
     }
 }
 
-static struct receiver *receiver_for(void *connection, bool create)
-{
-    struct receiver *available = NULL;
-
-    for (size_t i = 0; i < MAX_TRIAL_RECEIVERS; ++i) {
-        if (receivers[i].connection == connection) {
-            return &receivers[i];
-        }
-
-        if (create && !receivers[i].connection && !available) {
-            available = &receivers[i];
-        }
-    }
-
-    return available;
-}
-
 void mt_report(void *sink, const struct touch_event *event)
 {
     void *connection;
@@ -315,22 +308,30 @@ void mt_report(void *sink, const struct touch_event *event)
     memcpy(&connection, (uint8_t *)sink + SINK_CONNECTION, sizeof connection);
     pthread_mutex_lock(&touch_lock);
 
-    struct receiver *receiver = connection ? receiver_for(connection, false) : NULL;
+    if (connection && connection == publishing) {
+        pthread_mutex_unlock(&touch_lock);
 
-    if (receiver && event) {
-        report_contacts(receiver, sink, event);
+        return;
     }
 
-    if (!receiver && event && event->begin != event->end) {
+    bool multitouch = connection && connection == published_touch.connection;
+
+    if (multitouch && event) {
+        report_contacts(&published_touch, sink, event);
+    }
+
+    if (!multitouch && event && event->begin != event->end) {
         log_once(&logged_factory, "wocpatch: multitouch reporter forwarded a touch frame to the factory reporter\n");
     }
 
     pthread_mutex_unlock(&touch_lock);
 
-    if (!receiver) {
+    if (!multitouch) {
         factory_report(sink, event);
     }
 }
+
+static const uint8_t touchscreen_header[] = {0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01};
 
 /* One logical finger. Set the 0..1 logical range before declaring the
  * transducer index, so neither slot inherits the preceding Y range. */
@@ -346,6 +347,103 @@ static const uint8_t finger[] = {
     0xc0,
 };
 
+enum { MULTITOUCH_DESCRIPTOR_BYTES = sizeof touchscreen_header + CONTACTS * sizeof finger + 1 };
+
+static void build_descriptor(uint8_t *descriptor, uint16_t width, uint16_t height)
+{
+    uint8_t *out = descriptor + sizeof touchscreen_header;
+
+    memcpy(descriptor, touchscreen_header, sizeof touchscreen_header);
+
+    for (unsigned i = 0; i < CONTACTS; ++i) {
+        memcpy(out, finger, sizeof finger);
+        put16(out + FINGER_X_MAX, width);
+        put16(out + FINGER_Y_MAX, height);
+        out += sizeof finger;
+    }
+
+    *out = 0xc0;
+}
+
+/* getCinemoCarPlayInfoPtr exposes the serialized HID entries. Match the
+ * touchscreen by device index and read the format actually given to the SDK. */
+static struct receiver advertised_touch(void *connection, const uint8_t *info)
+{
+    if (!connection || !info) {
+        return (struct receiver){0};
+    }
+
+    const uint8_t *devices;
+    size_t count;
+
+    memcpy(&devices, info + INFO_HID_DEVICES, sizeof devices);
+    memcpy(&count, info + INFO_HID_COUNT, sizeof count);
+
+    for (size_t i = 0; devices && count <= MAX_HID_DEVICES && i < count; ++i) {
+        const uint8_t *device = devices + i * HID_ENTRY_SIZE;
+        uint32_t index;
+
+        memcpy(&index, device + HID_ENTRY_INDEX, sizeof index);
+
+        if (index != TOUCH_DEVICE_INDEX) {
+            continue;
+        }
+
+        const uint8_t *descriptor;
+        size_t size;
+
+        memcpy(&descriptor, device + HID_ENTRY_DESCRIPTOR, sizeof descriptor);
+        memcpy(&size, device + HID_ENTRY_DESCRIPTOR_SIZE, sizeof size);
+
+        if (descriptor && size == MULTITOUCH_DESCRIPTOR_BYTES) {
+            const uint8_t *first = descriptor + sizeof touchscreen_header;
+            uint16_t width = get16(first + FINGER_X_MAX);
+            uint16_t height = get16(first + FINGER_Y_MAX);
+            uint8_t expected[MULTITOUCH_DESCRIPTOR_BYTES];
+
+            build_descriptor(expected, width, height);
+
+            if (width && height && !memcmp(descriptor, expected, sizeof expected)) {
+                return (struct receiver){.connection = connection, .width = width, .height = height};
+            }
+        }
+
+        break;
+    }
+
+    return (struct receiver){0};
+}
+
+int mt_publish(void *wrapper, void *connection, publish_info_fn *publish)
+{
+    const void *info = get_info(wrapper);
+    struct receiver touch = advertised_touch(connection, info);
+    static bool logged_published, logged_rejected;
+
+    pthread_mutex_lock(&touch_lock);
+    publishing = connection;
+    pthread_mutex_unlock(&touch_lock);
+
+    int status = publish(connection, info);
+
+    pthread_mutex_lock(&touch_lock);
+
+    if (status == 0) {
+        published_touch = touch;
+
+        if (touch.connection) {
+            log_once(&logged_published, "wocpatch: multitouch descriptor published to the touch-report connection\n");
+        }
+    } else if (touch.connection) {
+        log_once(&logged_rejected, "wocpatch: multitouch descriptor publication rejected by the local SDK\n");
+    }
+
+    publishing = NULL;
+    pthread_mutex_unlock(&touch_lock);
+
+    return status;
+}
+
 void mt_register(void *control, const void *name, uint32_t country,
                  const struct descriptor_vector *original, uint32_t vid, uint32_t pid,
                  const void *device_name, uint32_t index)
@@ -356,49 +454,29 @@ void mt_register(void *control, const void *name, uint32_t country,
         return;
     }
 
-    static const uint8_t header[] = {0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01};
     const uint8_t *input = original ? original->begin : NULL;
     bool supported = input && (uintptr_t)original->end - (uintptr_t)input == FACTORY_DESCRIPTOR_BYTES &&
-                     !memcmp(input, header, sizeof header) && input[0x26] == 0x26 && input[0x33] == 0x26;
+                     !memcmp(input, touchscreen_header, sizeof touchscreen_header) && input[0x26] == 0x26 && input[0x33] == 0x26;
     uint16_t width = supported ? get16(input + 0x27) : 0;
     uint16_t height = supported ? get16(input + 0x34) : 0;
     static bool logged_factory, logged_multitouch;
 
-    pthread_mutex_lock(&touch_lock);
-
-    struct receiver *receiver = receiver_for(control, width && height);
-
-    if (!receiver || !width || !height) {
-        if (receiver) {
-            memset(receiver, 0, sizeof *receiver);
-        }
-
+    if (!width || !height) {
         register_hid(control, name, country, original, vid, pid, device_name, index);
+        pthread_mutex_lock(&touch_lock);
         log_once(&logged_factory, "wocpatch: multitouch trial kept the factory touch descriptor\n");
         pthread_mutex_unlock(&touch_lock);
 
         return;
     }
 
-    uint8_t descriptor[sizeof header + CONTACTS * sizeof finger + 1];
-    uint8_t *out = descriptor + sizeof header;
+    uint8_t descriptor[MULTITOUCH_DESCRIPTOR_BYTES];
+    const struct descriptor_vector replacement = {descriptor, descriptor + sizeof descriptor, descriptor + sizeof descriptor};
 
-    memcpy(descriptor, header, sizeof header);
-
-    for (unsigned i = 0; i < CONTACTS; ++i) {
-        memcpy(out, finger, sizeof finger);
-        put16(out + FINGER_X_MAX, width);
-        put16(out + FINGER_Y_MAX, height);
-        out += sizeof finger;
-    }
-
-    *out = 0xc0;
-
-    const struct descriptor_vector replacement = {descriptor, out + 1, out + 1};
-
+    build_descriptor(descriptor, width, height);
     /* The upstream caller observed that factory registration copies the vector synchronously. */
     register_hid(control, name, country, &replacement, vid, pid, device_name, index);
-    *receiver = (struct receiver){.connection = control, .width = width, .height = height};
+    pthread_mutex_lock(&touch_lock);
     log_once(&logged_multitouch, "wocpatch: multitouch trial supplied the 129-byte two-contact HID descriptor\n");
     pthread_mutex_unlock(&touch_lock);
 }

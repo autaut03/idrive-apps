@@ -507,21 +507,30 @@ static bool consume_multitouch_trial(const char *plan_path, char receipt[PATH_MA
 #else
 static const uintptr_t touch_offset = 0xa003f;
 static const uintptr_t register_offset = 0x20d0c9;
+static const uintptr_t publish_start_offset = 0x87948;
+static const uintptr_t publish_update_offset = 0x85df5;
 static const uint8_t touch_stock[] = {0xe9, 0x5c, 0xf9, 0xff, 0xff};
 static const uint8_t register_stock[] = {0xe8, 0x62, 0x9d, 0x01, 0x00};
-/* Audited report and registration routines, plus the descriptor template. */
+static const uint8_t publish_start_stock[] = {
+    0xe8, 0x73, 0xea, 0x19, 0x00, 0x48, 0x89, 0xc6, 0x4c, 0x89, 0xe7, 0x41, 0xff, 0xd5,
+};
+static const uint8_t publish_update_stock[] = {
+    0xe8, 0xc6, 0x05, 0x1a, 0x00, 0x48, 0x89, 0xc6, 0x4c, 0x89, 0xe7, 0x41, 0xff, 0xd5,
+};
+/* Audited setup, report and registration routines, plus the descriptor template. */
 static const uintptr_t touch_ranges[][2] = {
-    {0x9ea60, 0x9ee56}, {0x9ee60, 0x9ef6a}, {0x9f9a0, 0xa0062}, {0x1fe4e0, 0x1fe513},
-    {0x20cf80, 0x20d1a5}, {0x226e30, 0x22704b}, {0x2a4e20, 0x2a4e5e},
+    {0x85ddf, 0x85e03}, {0x87932, 0x87956}, {0x9ea60, 0x9ee56}, {0x9ee60, 0x9ef6a},
+    {0x9f9a0, 0xa0062}, {0x1fe4e0, 0x1fe513}, {0x20cf80, 0x20d1a5},
+    {0x226300, 0x2263fb}, {0x226e30, 0x22704b}, {0x2a4e20, 0x2a4e5e},
 };
 #endif
 
-static const ElfW(Phdr) *executable_segment(const struct image *img, uintptr_t offset) {
+static const ElfW(Phdr) *executable_segment(const struct image *img, uintptr_t offset, size_t len) {
     for (int i = 0; i < img->phnum; ++i) {
         const ElfW(Phdr) *seg = &img->phdr[i];
 
         if (seg->p_type == PT_LOAD && seg->p_flags == (PF_R | PF_X) &&
-            seg->p_filesz >= 5 && offset >= seg->p_offset && offset - seg->p_offset <= seg->p_filesz - 5) {
+            seg->p_filesz >= len && offset >= seg->p_offset && offset - seg->p_offset <= seg->p_filesz - len) {
             return seg;
         }
     }
@@ -540,6 +549,7 @@ static bool branch_to(struct edit *edit, uintptr_t destination, uint8_t opcode) 
 
     edit->patched[0] = opcode;
     memcpy(edit->patched + 1, &displacement, sizeof displacement);
+    memset(edit->patched + 5, 0x90, edit->len - 5);
 
     return true;
 }
@@ -551,8 +561,13 @@ static void write_multitouch_stub(uint8_t *out, uintptr_t destination) {
     memcpy(out + sizeof indirect_jump, &destination, sizeof destination);
 }
 
-static uint8_t *multitouch_stubs(struct edit *touch, struct edit *reg, size_t page) {
-    uintptr_t base = (uintptr_t)touch->at & ~(uintptr_t)(page - 1);
+enum { MT_REPORT, MT_REGISTER, MT_PUBLISH_START, MT_PUBLISH_UPDATE, MT_HOOKS };
+
+static uint8_t *multitouch_stubs(struct edit *hooks, size_t page) {
+    /* The wrapper is already in rdi. Pass the connection (r12) in rsi
+     * and its SDK setter (r13) in rdx before tail-jumping to mt_publish. */
+    static const uint8_t publish_args[] = {0x4c, 0x89, 0xe6, 0x4c, 0x89, 0xea};
+    uintptr_t base = (uintptr_t)hooks[MT_REPORT].at & ~(uintptr_t)(page - 1);
 
     for (uintptr_t distance = 1u << 24; distance < 1u << 30; distance += 1u << 24) {
         uint8_t *stubs = mmap((void *)(base + distance), page, PROT_READ | PROT_WRITE,
@@ -562,9 +577,14 @@ static uint8_t *multitouch_stubs(struct edit *touch, struct edit *reg, size_t pa
             continue;
         }
 
-        if (branch_to(touch, (uintptr_t)stubs, 0xe9) && branch_to(reg, (uintptr_t)stubs + 14, 0xe8)) {
+        if (branch_to(&hooks[MT_REPORT], (uintptr_t)stubs, 0xe9) &&
+            branch_to(&hooks[MT_REGISTER], (uintptr_t)stubs + 14, 0xe8) &&
+            branch_to(&hooks[MT_PUBLISH_START], (uintptr_t)stubs + 28, 0xe8) &&
+            branch_to(&hooks[MT_PUBLISH_UPDATE], (uintptr_t)stubs + 28, 0xe8)) {
             write_multitouch_stub(stubs, (uintptr_t)mt_report);
             write_multitouch_stub(stubs + 14, (uintptr_t)mt_register);
+            memcpy(stubs + 28, publish_args, sizeof publish_args);
+            write_multitouch_stub(stubs + 28 + sizeof publish_args, (uintptr_t)mt_publish);
 
             if (!mprotect(stubs, page, PROT_READ | PROT_EXEC)) {
                 return stubs;
@@ -577,14 +597,42 @@ static uint8_t *multitouch_stubs(struct edit *touch, struct edit *reg, size_t pa
     return NULL;
 }
 
+static uintptr_t factory_branch(const struct image *img, const struct edit *hook) {
+    int32_t displacement;
+
+    memcpy(&displacement, hook->stock + 1, sizeof displacement);
+
+    uintptr_t target = hook->vaddr + 5 + displacement;
+
+    for (int i = 0; i < img->phnum; ++i) {
+        const ElfW(Phdr) *seg = &img->phdr[i];
+
+        if (seg->p_type == PT_LOAD && seg->p_flags == (PF_R | PF_X) &&
+            target >= seg->p_vaddr && target - seg->p_vaddr < seg->p_filesz) {
+            return img->base + target;
+        }
+    }
+
+    return 0;
+}
+
 /* Reuse the Maps edit placement and transaction, holding both builds to
  * their own stock bytes and checking overlap before any page is changed. */
 static uint8_t *prepare_multitouch(struct scratch *s, const struct image *img, size_t page) {
+    const struct {
+        const char *name;
+        uintptr_t offset;
+        const uint8_t *stock;
+        size_t len;
+    } sites[MT_HOOKS] = {
+        [MT_REPORT] = {"multitouch-report", touch_offset, touch_stock, sizeof touch_stock},
+        [MT_REGISTER] = {"multitouch-register", register_offset, register_stock, sizeof register_stock},
+        [MT_PUBLISH_START] = {"multitouch-publish-start", publish_start_offset, publish_start_stock, sizeof publish_start_stock},
+        [MT_PUBLISH_UPDATE] = {"multitouch-publish-update", publish_update_offset, publish_update_stock, sizeof publish_update_stock},
+    };
     int maps_edits = s->plan.n;
-    const ElfW(Phdr) *touch_seg = executable_segment(img, touch_offset);
-    const ElfW(Phdr) *reg_seg = executable_segment(img, register_offset);
 
-    if (!touch_seg || !reg_seg || maps_edits > EDITS_MAX - 2 || page < 32 || (page & (page - 1))) {
+    if (maps_edits > EDITS_MAX - MT_HOOKS || page < 48 || (page & (page - 1))) {
         return NULL;
     }
 
@@ -598,46 +646,44 @@ static uint8_t *prepare_multitouch(struct scratch *s, const struct image *img, s
         }
     }
 
-    struct edit *touch = &s->plan.edits[maps_edits];
-    struct edit *reg = touch + 1;
+    struct edit *hooks = &s->plan.edits[maps_edits];
+    uintptr_t factory[MT_HOOKS];
 
-    *touch = (struct edit){.name = "multitouch-report", .vaddr = touch_seg->p_vaddr + touch_offset - touch_seg->p_offset, .len = 5};
-    *reg = (struct edit){.name = "multitouch-register", .vaddr = reg_seg->p_vaddr + register_offset - reg_seg->p_offset, .len = 5};
-    memcpy(touch->stock, touch_stock, sizeof touch_stock);
-    memcpy(reg->stock, register_stock, sizeof register_stock);
-    s->plan.n += 2;
+    for (int i = 0; i < MT_HOOKS; ++i) {
+        const ElfW(Phdr) *seg = executable_segment(img, sites[i].offset, sites[i].len);
 
-    if (place(s, img) < 0 || memcmp(touch->at, touch_stock, sizeof touch_stock) ||
-        memcmp(reg->at, register_stock, sizeof register_stock)) {
-        return NULL;
-    }
+        if (!seg) {
+            return NULL;
+        }
 
-    int32_t report_displacement, register_displacement;
+        struct edit *hook = &hooks[i];
 
-    memcpy(&report_displacement, touch_stock + 1, sizeof report_displacement);
-    memcpy(&register_displacement, register_stock + 1, sizeof register_displacement);
+        *hook = (struct edit){.vaddr = seg->p_vaddr + sites[i].offset - seg->p_offset, .len = sites[i].len};
+        memcpy(hook->name, sites[i].name, strlen(sites[i].name) + 1);
+        memcpy(hook->stock, sites[i].stock, sites[i].len);
+        factory[i] = factory_branch(img, hook);
 
-    uintptr_t factory_report = touch->vaddr + 5 + report_displacement;
-    uintptr_t factory_register = reg->vaddr + 5 + register_displacement;
-    bool report_mapped = false, register_mapped = false;
-
-    for (int i = 0; i < img->phnum; ++i) {
-        const ElfW(Phdr) *seg = &img->phdr[i];
-
-        if (seg->p_type == PT_LOAD && seg->p_flags == (PF_R | PF_X)) {
-            report_mapped |= factory_report >= seg->p_vaddr && factory_report - seg->p_vaddr < seg->p_filesz;
-            register_mapped |= factory_register >= seg->p_vaddr && factory_register - seg->p_vaddr < seg->p_filesz;
+        if (!factory[i]) {
+            return NULL;
         }
     }
 
-    if (!report_mapped || !register_mapped) {
+    s->plan.n += MT_HOOKS;
+
+    if (factory[MT_PUBLISH_START] != factory[MT_PUBLISH_UPDATE] || place(s, img) < 0) {
         return NULL;
     }
 
-    mt_set_factory((touch_report_fn *)(img->base + factory_report),
-                   (register_hid_fn *)(img->base + factory_register));
+    for (int i = 0; i < MT_HOOKS; ++i) {
+        if (memcmp(hooks[i].at, hooks[i].stock, hooks[i].len)) {
+            return NULL;
+        }
+    }
 
-    return multitouch_stubs(touch, reg, page);
+    mt_set_factory((touch_report_fn *)factory[MT_REPORT], (register_hid_fn *)factory[MT_REGISTER],
+                   (get_info_fn *)factory[MT_PUBLISH_START]);
+
+    return multitouch_stubs(hooks, page);
 }
 
 static int apply_multitouch_trial(struct scratch *s, const struct image *img, bool trial) {

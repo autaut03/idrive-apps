@@ -46,8 +46,9 @@ a video pipeline:
 The root-only `patchd.js multitouch-trial` command checks the factory file
 against the exact hash supported by the [original multitouch patch](https://github.com/MareXcodemaster/idrive7-carplay-multitouch)
 and requires a proven Maps on cluster patch and a systemd invocation ID.
-The preload checks for Maps edits in the touch and registration routines and
-uses the factory reporter whenever the receiver keeps its factory descriptor.
+The preload checks for Maps edits in the touch setup and reporting routines.
+The reporter selects the format from the touchscreen descriptor published to
+that CarPlay SDK connection.
 
 While parked, run `patchd.js multitouch-trial --control` first to restart
 CarPlay with factory touch and Maps still active. Try a tap and swipe. Then
@@ -61,9 +62,9 @@ and follows the existing boot recovery rules.
 
 Vehicle validation still needs to confirm startup, pinch-to-zoom, ordinary
 taps and cluster map output with a directly connected iPhone. Each command
-prints the PID of the verified CarPlay process. The first descriptor
-registration, input frames and local SDK send results for the trial appear
-in `journalctl -b -u carplay.service` under `wocpatch: multitouch`.
+prints the PID of the verified CarPlay process. Descriptor registration,
+publication to the SDK connection, input frames and local SDK send results
+appear in `journalctl -b -u carplay.service` under `wocpatch: multitouch`.
 
 #### Store installation
 

@@ -24,6 +24,31 @@ fixture_register_call:
     ret
 .size fixture_register, .-fixture_register
 
+.macro publish_path name
+.globl fixture_publish_\name
+.type fixture_publish_\name,@function
+fixture_publish_\name:
+    push %r12
+    push %r13
+    sub $8, %rsp
+    mov %rsi, %r12
+    mov %rdx, %r13
+.globl fixture_publish_\name\()_call
+fixture_publish_\name\()_call:
+    call fixture_get_info
+    mov %rax, %rsi
+    mov %r12, %rdi
+    call *%r13
+    add $8, %rsp
+    pop %r13
+    pop %r12
+    ret
+.size fixture_publish_\name, .-fixture_publish_\name
+.endm
+
+publish_path start
+publish_path update
+
 .globl fixture_map
 .type fixture_map,@function
 fixture_map:

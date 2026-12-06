@@ -24,9 +24,12 @@ struct descriptor_vector {
 typedef void register_hid_fn(void *, const void *, uint32_t, const struct descriptor_vector *,
                              uint32_t, uint32_t, const void *, uint32_t);
 typedef void touch_report_fn(void *, const struct touch_event *);
+typedef const void *get_info_fn(void *);
+typedef int publish_info_fn(void *, const void *);
 
-void mt_set_factory(touch_report_fn *report, register_hid_fn *registration);
+void mt_set_factory(touch_report_fn *report, register_hid_fn *registration, get_info_fn *info);
 touch_report_fn mt_report;
 register_hid_fn mt_register;
+int mt_publish(void *wrapper, void *connection, publish_info_fn *publish);
 
 #endif

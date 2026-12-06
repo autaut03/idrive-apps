@@ -2,19 +2,50 @@
 
 #include <assert.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
 extern void fixture_touch(void *, const struct touch_event *);
 extern register_hid_fn fixture_register;
+extern int fixture_publish_start(void *, void *, publish_info_fn *);
+extern int fixture_publish_update(void *, void *, publish_info_fn *);
 extern int fixture_map(void);
 
+struct fixture_hid {
+    uint8_t reserved[0x10];
+    const uint8_t *descriptor;
+    size_t size;
+    uint8_t reserved2[0x10];
+    uint32_t index;
+    uint32_t padding;
+};
+
+struct fixture_info {
+    uint8_t reserved[0x88];
+    const struct fixture_hid *devices;
+    size_t count;
+};
+
+_Static_assert(offsetof(struct fixture_info, devices) == 0x88, "wrong fixture device table");
+_Static_assert(offsetof(struct fixture_info, count) == 0x90, "wrong fixture device count");
+_Static_assert(sizeof(struct fixture_hid) == 0x38, "wrong fixture device stride");
+_Static_assert(offsetof(struct fixture_hid, index) == 0x30, "wrong fixture device index");
+
 static unsigned stock_touches;
+static uint8_t other_descriptor[62];
 static uint8_t registered[129];
 static size_t registered_size;
 static uint8_t reports[16][12];
 static size_t report_count;
 static bool reject_next_report;
+static bool reject_publication;
+static void *expected_connection;
+static struct fixture_hid devices[] = {
+    {.index = 2, .descriptor = other_descriptor},
+    {.index = 1, .descriptor = registered},
+};
+static struct fixture_info configuration = {.devices = devices, .count = 2};
 
 void fixture_stock_touch(void *sink, const struct touch_event *event)
 {
@@ -26,12 +57,27 @@ void fixture_stock_register(void *control, const void *name, uint32_t country,
                             const struct descriptor_vector *descriptor, uint32_t vid, uint32_t pid,
                             const void *device_name, uint32_t index)
 {
-    assert(control && name && device_name && country == 42 && vid == 3 && pid == 4);
+    assert(control == &configuration && name && device_name && country == 42 && vid == 3 && pid == 4);
     assert(index == 1 || index == 2);
     assert(descriptor->end == descriptor->capacity);
     registered_size = (size_t)(descriptor->end - descriptor->begin);
-    assert(registered_size <= sizeof registered);
-    memcpy(registered, descriptor->begin, registered_size);
+    assert(registered_size <= (index == 1 ? sizeof registered : sizeof other_descriptor));
+    devices[2 - index].size = registered_size;
+    memcpy(index == 1 ? registered : other_descriptor, descriptor->begin, registered_size);
+}
+
+const void *fixture_get_info(void *wrapper)
+{
+    assert(wrapper == &configuration);
+
+    return wrapper;
+}
+
+static int fixture_stock_publish(void *connection, const void *info)
+{
+    assert(connection == expected_connection && info == &configuration);
+
+    return reject_publication ? -31 : 0;
 }
 
 static int send_report(void *connection, uint32_t device, const uint8_t *report, size_t size)
@@ -66,14 +112,19 @@ int main(void)
     void *connection = vtable;
     void *connection_ptr = &connection;
 
+    expected_connection = connection_ptr;
     memcpy(sink + 0x18, &connection_ptr, sizeof connection_ptr);
     fixture_touch(sink, &event);
     assert(stock_touches == 1 && report_count == 0);
     stock_touches = 0;
-    fixture_register(connection_ptr, "name", 42, &original, 3, 4, "device", 2);
+    fixture_register(&configuration, "name", 42, &original, 3, 4, "device", 2);
     assert(registered_size == sizeof descriptor);
-    fixture_register(connection_ptr, "name", 42, &original, 3, 4, "device", 1);
+    fixture_register(&configuration, "name", 42, &original, 3, 4, "device", 1);
     event.end = contacts + 1;
+    fixture_touch(sink, &event);
+    assert(stock_touches == 1 && report_count == 0);
+    stock_touches = 0;
+    assert(fixture_publish_start(&configuration, connection_ptr, fixture_stock_publish) == 0);
     fixture_touch(sink, &event);
 
     if (stock_touches) {
@@ -174,9 +225,16 @@ int main(void)
     fixture_touch(other_sink, &event);
     assert(stock_touches == 1 && report_count == 12);
 
+    reject_publication = true;
+    assert(fixture_publish_update(&configuration, connection_ptr, fixture_stock_publish) == -31);
+    fixture_touch(sink, &event);
+    assert(stock_touches == 1 && report_count == 12);
+    reject_publication = false;
+
     original.end = original.capacity = descriptor + sizeof descriptor - 1;
-    fixture_register(connection_ptr, "name", 42, &original, 3, 4, "device", 1);
+    fixture_register(&configuration, "name", 42, &original, 3, 4, "device", 1);
     assert(registered_size == sizeof descriptor - 1);
+    assert(fixture_publish_update(&configuration, connection_ptr, fixture_stock_publish) == 0);
     fixture_touch(sink, &event);
     assert(stock_touches == 2 && report_count == 12);
 

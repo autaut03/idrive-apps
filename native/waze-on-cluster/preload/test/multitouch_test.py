@@ -19,28 +19,30 @@ def fixture_sites():
     with target.open('rb') as binary:
         image = ELFFile(binary)
         symbols = image.get_section_by_name('.symtab')
-        names = ('fixture_touch', 'fixture_register_call', 'fixture_map_immediate',
-                 'fixture_stock_touch', 'fixture_touch_alternate')
+        locations = (('fixture_touch', 5), ('fixture_register_call', 5), ('fixture_map_immediate', 5),
+                     ('fixture_stock_touch', 5), ('fixture_touch_alternate', 5),
+                     ('fixture_publish_start_call', 14), ('fixture_publish_update_call', 14))
         sites = []
 
-        for name in names:
+        for name, length in locations:
             address = symbols.get_symbol_by_name(name)[0]['st_value']
             segment = next(segment for segment in image.iter_segments() if
                            segment['p_type'] == 'PT_LOAD' and
                            segment['p_vaddr'] <= address < segment['p_vaddr'] + segment['p_filesz'])
             offset = segment['p_offset'] + address - segment['p_vaddr']
             binary.seek(offset)
-            sites.append((address, offset, binary.read(5)))
+            sites.append((address, offset, binary.read(length)))
 
         return sites
 
 
-touch, register, maps, stock_touch, alternate_touch = fixture_sites()
+touch, register, maps, stock_touch, alternate_touch, publish_start, publish_update = fixture_sites()
 
 if sys.argv[1] == 'profile':
     output = []
 
-    for name, (_, offset, stock) in [('touch', touch), ('register', register)]:
+    for name, (_, offset, stock) in [('touch', touch), ('register', register),
+                                     ('publish_start', publish_start), ('publish_update', publish_update)]:
         output.append('static const uintptr_t {}_offset = {:#x};'.format(name, offset))
         output.append('static const uint8_t {}_stock[] = {{{}}};'.format(name, ', '.join(hex(byte) for byte in stock)))
 
@@ -81,7 +83,9 @@ def run(identity, expected, executable=target, maps_applied=True, invocation_id=
     assert status['applied'] == maps_applied
     trial = expected.startswith('multitouch')
     assert status.get('multitouch', False) == trial
-    for event in ('trial supplied the 129-byte two-contact HID descriptor', 'reporter received a touch frame',
+    for event in ('trial supplied the 129-byte two-contact HID descriptor',
+                  'descriptor published to the touch-report connection',
+                  'descriptor publication rejected by the local SDK', 'reporter received a touch frame',
                   'reporter received multiple contacts', 'report accepted by the local SDK',
                   'report rejected by the local SDK (0xffffffd6)'):
         assert child.stderr.count('wocpatch: multitouch ' + event) == int(trial), child.stderr
@@ -126,7 +130,7 @@ run(identity, 'stock map=9', copy)
 assert not marker.exists() and not receipt.exists()
 
 # Refuse an overlap with the branch or the preserved factory routine.
-for address, _, stock in (touch, stock_touch):
+for address, _, stock in (touch, stock_touch, publish_start, publish_update):
     identity = use_plan(address, stock[0], stock[0])
     marker = marker_dir / identity
     marker.touch()
