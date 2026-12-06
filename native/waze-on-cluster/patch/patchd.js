@@ -2964,7 +2964,7 @@ function multitouchTrial() {
             return;
         }
 
-        process.stdout.write('CarPlay started with the multitouch trial and Maps on cluster\n');
+        process.stdout.write('CarPlay restarted with the multitouch hooks active\n');
     }
 
     if (!process.getuid || process.getuid() !== 0) {

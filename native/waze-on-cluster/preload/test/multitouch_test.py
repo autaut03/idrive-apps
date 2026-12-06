@@ -79,7 +79,12 @@ def run(identity, expected, executable=target, maps_applied=True, invocation_id=
     status = json.loads(result.read_text())
     assert status['edits'] == (['map'] if maps_applied else [])
     assert status['applied'] == maps_applied
-    assert status.get('multitouch', False) == expected.startswith('multitouch')
+    trial = expected.startswith('multitouch')
+    assert status.get('multitouch', False) == trial
+    for event in ('trial supplied the two-contact HID descriptor', 'reporter received a touch frame',
+                  'reporter received multiple contacts', 'report accepted by the local SDK',
+                  'report rejected by the local SDK (0xffffffd6)'):
+        assert child.stderr.count('wocpatch: multitouch ' + event) == int(trial), child.stderr
 
 
 identity = use_plan(maps[0], 7, 8)

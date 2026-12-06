@@ -1,6 +1,7 @@
 #include "multitouch.h"
 
 #include <assert.h>
+#include <stdbool.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -11,8 +12,9 @@ extern int fixture_map(void);
 static unsigned stock_touches;
 static uint8_t registered[133];
 static size_t registered_size;
-static uint8_t reports[12][12];
+static uint8_t reports[16][12];
 static size_t report_count;
+static bool reject_next_report;
 
 void fixture_stock_touch(void *sink, const struct touch_event *event)
 {
@@ -37,6 +39,12 @@ static int send_report(void *connection, uint32_t device, const uint8_t *report,
     assert(connection && device == 1 && size == 12);
     assert(report_count < sizeof reports / sizeof reports[0]);
     memcpy(reports[report_count++], report, size);
+
+    if (reject_next_report) {
+        reject_next_report = false;
+
+        return -42;
+    }
 
     return 0;
 }
@@ -65,6 +73,7 @@ int main(void)
     fixture_register(connection_ptr, "name", 42, &original, 3, 4, "device", 2);
     assert(registered_size == sizeof descriptor);
     fixture_register(connection_ptr, "name", 42, &original, 3, 4, "device", 1);
+    event.end = contacts + 1;
     fixture_touch(sink, &event);
 
     if (stock_touches) {
@@ -74,7 +83,17 @@ int main(void)
         return 0;
     }
 
-    static const uint8_t expected[] = {1, 1, 0, 0, 100, 0, 2, 1, 0xe8, 3, 0xf4, 1};
+    static const uint8_t tap[] = {0, 1, 0, 0, 100, 0, 1, 0, 0, 0, 0, 0};
+    static const uint8_t expected[] = {0, 1, 0, 0, 100, 0, 1, 1, 0xe8, 3, 0xf4, 1};
+
+    assert(report_count == 1 && !memcmp(reports[0], tap, sizeof tap));
+    event.end = event.begin;
+    fixture_touch(sink, &event);
+    assert(report_count == 2 && reports[1][0] == 0 && reports[1][1] == 0 && reports[1][7] == 0);
+
+    report_count = 0;
+    event.end = contacts + 2;
+    fixture_touch(sink, &event);
 
     assert(registered_size == sizeof registered);
     assert(registered[47] == 0xe8 && registered[48] == 3);
@@ -130,6 +149,18 @@ int main(void)
     fixture_touch(sink, &event);
     assert(report_count == 10 && reports[9][1] == 0 && reports[9][7] == 1);
 
+    struct contact rejected_release = {.id = 7, .x = 1500, .y = 600, .gesture = 1};
+
+    event.begin = &rejected_release;
+    event.end = event.capacity = &rejected_release + 1;
+    reject_next_report = true;
+    fixture_touch(sink, &event);
+    assert(report_count == 11 && reports[10][7] == 0);
+    fixture_touch(sink, &event);
+    assert(report_count == 12 && !memcmp(reports[10], reports[11], sizeof reports[10]));
+    fixture_touch(sink, &event);
+    assert(report_count == 12);
+
     uint8_t other_sink[sizeof sink];
     void *other_connection = vtable;
     void *other_ptr = &other_connection;
@@ -137,13 +168,13 @@ int main(void)
     memcpy(other_sink, sink, sizeof sink);
     memcpy(other_sink + 0x18, &other_ptr, sizeof other_ptr);
     fixture_touch(other_sink, &event);
-    assert(stock_touches == 1 && report_count == 10);
+    assert(stock_touches == 1 && report_count == 12);
 
     original.end = original.capacity = descriptor + sizeof descriptor - 1;
     fixture_register(connection_ptr, "name", 42, &original, 3, 4, "device", 1);
     assert(registered_size == sizeof descriptor - 1);
     fixture_touch(sink, &event);
-    assert(stock_touches == 2 && report_count == 10);
+    assert(stock_touches == 2 && report_count == 12);
 
     printf("multitouch map=%d\n", fixture_map());
 

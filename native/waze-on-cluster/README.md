@@ -55,7 +55,10 @@ the previous Maps crash count. A full head-unit reboot clears the receipt
 and follows the existing boot recovery rules.
 
 Vehicle validation still needs to confirm startup, pinch-to-zoom, ordinary
-taps and cluster map output with a directly connected iPhone.
+taps and cluster map output with a directly connected iPhone. The command
+confirms hook installation. The first descriptor registration, input frames
+and local SDK send results appear in `journalctl -b -u carplay.service`
+under `wocpatch: multitouch`.
 
 #### Store installation
 

@@ -3,10 +3,13 @@
 /* Adapted from MareXcodemaster's patch/multitouch.c (MIT). */
 #include "multitouch.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stddef.h>
+#include <stdio.h>
 #include <string.h>
+#include <unistd.h>
 
 enum {
     CONTACTS = 2,
@@ -52,6 +55,20 @@ static register_hid_fn *register_hid;
 static struct receiver receivers[MAX_TRIAL_RECEIVERS];
 static pthread_mutex_t touch_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Trial callers hold touch_lock. Keep input diagnostics to one line per outcome. */
+static void log_once(bool *logged, const char *message)
+{
+    if (*logged) {
+        return;
+    }
+
+    int saved = errno;
+
+    *logged = true;
+    (void)!write(STDERR_FILENO, message, strlen(message));
+    errno = saved;
+}
+
 void mt_set_factory(touch_report_fn *report, register_hid_fn *registration)
 {
     factory_report = report;
@@ -80,7 +97,7 @@ static uint16_t get16(const uint8_t *in)
     return (uint16_t)(in[0] | in[1] << 8);
 }
 
-static void emit(struct receiver *receiver)
+static bool emit(struct receiver *receiver)
 {
     uint8_t report[REPORT_BYTES];
 
@@ -88,24 +105,42 @@ static void emit(struct receiver *receiver)
         const struct slot *slot = &receiver->slots[i];
         uint8_t *out = report + i * SLOT_BYTES;
 
-        out[0] = (uint8_t)(i + 1);
+        out[0] = (uint8_t)i;
         out[1] = slot->valid && slot->active;
         put16(out + 2, slot->x);
         put16(out + 4, slot->y);
     }
 
     if (receiver->previous_valid && memcmp(receiver->previous, report, sizeof report) == 0) {
-        return;
+        return true;
     }
 
     const uint8_t *vtable;
     send_report_fn *send;
+    static bool logged_success, logged_failure;
 
     memcpy(&vtable, receiver->connection, sizeof vtable);
     memcpy(&send, vtable + SEND_REPORT_VTABLE_OFFSET, sizeof send);
-    send(receiver->connection, TOUCH_DEVICE_INDEX, report, sizeof report);
+
+    int status = send(receiver->connection, TOUCH_DEVICE_INDEX, report, sizeof report);
+
+    if (status) {
+        if (!logged_failure) {
+            char message[96];
+
+            snprintf(message, sizeof message, "wocpatch: multitouch report rejected by the local SDK (0x%08x)\n",
+                     (unsigned)status);
+            log_once(&logged_failure, message);
+        }
+
+        return false;
+    }
+
+    log_once(&logged_success, "wocpatch: multitouch report accepted by the local SDK\n");
     memcpy(receiver->previous, report, sizeof report);
     receiver->previous_valid = true;
+
+    return true;
 }
 
 static struct slot *slot_for(struct slot slots[CONTACTS], const struct contact *contact)
@@ -116,7 +151,7 @@ static struct slot *slot_for(struct slot slots[CONTACTS], const struct contact *
         struct slot *slot = &slots[i];
 
         if (slot->valid && slot->id == contact->id) {
-            return slot;
+            return slot->active || contact->gesture == GESTURE_RELEASE ? slot : NULL;
         }
 
         if (!slot->valid && !free_slot) {
@@ -149,9 +184,18 @@ static void report_contacts(struct receiver *receiver, uint8_t *sink, const stru
     size_t bytes = end - begin;
     size_t count = bytes / sizeof(struct contact);
     struct slot *slots = receiver->slots;
+    static bool logged_contacts, logged_multiple;
 
     if (end < begin || bytes % sizeof(struct contact) || count > MAX_FRAME_CONTACTS || (count && !begin)) {
         return;
+    }
+
+    if (count) {
+        log_once(&logged_contacts, "wocpatch: multitouch reporter received a touch frame\n");
+    }
+
+    if (count > 1) {
+        log_once(&logged_multiple, "wocpatch: multitouch reporter received multiple contacts\n");
     }
 
     if (receiver->sink != sink) {
@@ -160,7 +204,6 @@ static void report_contacts(struct receiver *receiver, uint8_t *sink, const stru
         memset(slots, 0, sizeof receiver->slots);
     }
 
-    bool released = false;
     uint16_t origin_x = get16(sink + SINK_ORIGIN_X);
     uint16_t origin_y = get16(sink + SINK_ORIGIN_Y);
     const struct contact *deferred[MAX_FRAME_CONTACTS];
@@ -170,7 +213,6 @@ static void report_contacts(struct receiver *receiver, uint8_t *sink, const stru
         for (unsigned i = 0; i < CONTACTS; ++i) {
             if (slots[i].valid) {
                 slots[i].active = false;
-                released = true;
             }
         }
     }
@@ -199,12 +241,17 @@ static void report_contacts(struct receiver *receiver, uint8_t *sink, const stru
         }
 
         update_slot(receiver, slot, contact, origin_x, origin_y);
-        released |= !slot->active;
     }
 
-    emit(receiver);
+    bool released = false;
 
-    if (released) {
+    for (unsigned i = 0; i < CONTACTS; ++i) {
+        released |= slots[i].valid && !slots[i].active;
+    }
+
+    bool delivered = emit(receiver);
+
+    if (released && delivered) {
         for (unsigned i = 0; i < CONTACTS; ++i) {
             if (slots[i].valid && !slots[i].active) {
                 slots[i].valid = false;
@@ -261,6 +308,7 @@ static struct receiver *receiver_for(void *connection, bool create)
 void mt_report(void *sink, const struct touch_event *event)
 {
     void *connection;
+    static bool logged_factory;
 
     memcpy(&connection, (uint8_t *)sink + SINK_CONNECTION, sizeof connection);
     pthread_mutex_lock(&touch_lock);
@@ -269,6 +317,10 @@ void mt_report(void *sink, const struct touch_event *event)
 
     if (receiver && event) {
         report_contacts(receiver, sink, event);
+    }
+
+    if (!receiver && event && event->begin != event->end) {
+        log_once(&logged_factory, "wocpatch: multitouch reporter forwarded a touch frame to the factory reporter\n");
     }
 
     pthread_mutex_unlock(&touch_lock);
@@ -302,6 +354,7 @@ void mt_register(void *control, const void *name, uint32_t country,
                      !memcmp(input, header, sizeof header) && input[0x26] == 0x26 && input[0x33] == 0x26;
     uint16_t width = supported ? get16(input + 0x27) : 0;
     uint16_t height = supported ? get16(input + 0x34) : 0;
+    static bool logged_factory, logged_multitouch;
 
     pthread_mutex_lock(&touch_lock);
 
@@ -313,6 +366,7 @@ void mt_register(void *control, const void *name, uint32_t country,
         }
 
         register_hid(control, name, country, original, vid, pid, device_name, index);
+        log_once(&logged_factory, "wocpatch: multitouch trial kept the factory touch descriptor\n");
         pthread_mutex_unlock(&touch_lock);
 
         return;
@@ -337,5 +391,6 @@ void mt_register(void *control, const void *name, uint32_t country,
     /* The upstream caller observed that factory registration copies the vector synchronously. */
     register_hid(control, name, country, &replacement, vid, pid, device_name, index);
     *receiver = (struct receiver){.connection = control, .width = width, .height = height};
+    log_once(&logged_multitouch, "wocpatch: multitouch trial supplied the two-contact HID descriptor\n");
     pthread_mutex_unlock(&touch_lock);
 }
