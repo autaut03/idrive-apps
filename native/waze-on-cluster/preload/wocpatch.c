@@ -500,10 +500,6 @@ static void touch_status(const char *state) {
 #ifdef WOC_MULTITOUCH_TEST_PROFILE
 #include WOC_MULTITOUCH_TEST_PROFILE
 #else
-static const unsigned char touch_build[] = {
-    0x5d, 0xe6, 0x21, 0x56, 0x56, 0x75, 0xd7, 0x37, 0x39, 0x1e,
-    0xa4, 0x22, 0x54, 0xe7, 0x78, 0xa9, 0x7d, 0xb5, 0x3e, 0xa6,
-};
 static const uintptr_t touch_offset = 0xa003f;
 static const uintptr_t register_offset = 0x20d0c9;
 static const uintptr_t publish_start_offset = 0x87948;
@@ -852,7 +848,10 @@ __attribute__((constructor)) static void wocpatch_init(void) {
         return;
     }
 
-    bool touch = touch_path && idlen == sizeof touch_build && !memcmp(id, touch_build, idlen) &&
+    const char *verified = getenv("WOC_TOUCH_BUILD_ID");
+    unsigned char touch_build[ID_MAX];
+    long touch_len = verified ? unhex(verified, strlen(verified), touch_build, sizeof touch_build) : -1;
+    bool touch = touch_path && touch_len > 0 && idlen == (size_t)touch_len && !memcmp(id, touch_build, idlen) &&
                  touch_run && strlen(touch_run) == 32 && strspn(touch_run, "0123456789abcdef") == 32 &&
                  strspn(touch_run, "0") != 32;
 

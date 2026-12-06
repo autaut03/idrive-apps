@@ -39,8 +39,7 @@ touch, register, maps, stock_touch, alternate_touch, publish_start, publish_upda
 notes = subprocess.check_output(['readelf', '-n', str(target)], universal_newlines=True)
 build_id = next(line.split()[-1] for line in notes.splitlines() if 'Build ID:' in line)
 if sys.argv[1] == 'profile':
-    output = ['static const unsigned char touch_build[] = {{{}}};'.format(
-        ', '.join(hex(byte) for byte in bytes.fromhex(build_id)))]
+    output = []
 
     for name, (_, offset, stock) in [('touch', touch), ('register', register),
                                      ('publish_start', publish_start), ('publish_update', publish_update)]:
@@ -66,7 +65,7 @@ def use_plan(address, stock, replacement):
 
 
 def run(expected, executable=target, maps_applied=True, maps=True, touch_enabled=True,
-        invocation_id=invocation, expected_touch_status=None):
+        invocation_id=invocation, expected_touch_status=None, verified_build=build_id):
     result.write_text('')
     touch_status.write_text('')
     env = os.environ.copy()
@@ -74,7 +73,7 @@ def run(expected, executable=target, maps_applied=True, maps=True, touch_enabled
     if maps:
         env.update(WOC_PATCH_PLAN=str(plan), WOC_PATCH_RESULT=str(result))
     if touch_enabled:
-        env['WOC_TOUCH_RESULT'] = str(touch_status)
+        env.update(WOC_TOUCH_RESULT=str(touch_status), WOC_TOUCH_BUILD_ID=verified_build)
     child = subprocess.run([str(executable)], env=env, universal_newlines=True,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     assert child.returncode == 0 and child.stdout.strip() == expected, (expected, child.stdout, child.stderr)
@@ -102,6 +101,8 @@ def run(expected, executable=target, maps_applied=True, maps=True, touch_enabled
 use_plan(maps[0], 7, 8)
 run('stock map=8', touch_enabled=False)
 run('stock map=8', invocation_id='')
+run('stock map=8', verified_build='0' * len(build_id))
+run('stock map=8', verified_build='malformed')
 run('multitouch map=8', expected_touch_status='descriptor-refused')
 run('multitouch map=7', maps=False, expected_touch_status='descriptor-refused')
 run('stock map=7', maps=False, touch_enabled=False)

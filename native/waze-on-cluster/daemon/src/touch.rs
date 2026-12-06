@@ -32,17 +32,70 @@ fn valid_run(run: &str) -> bool {
         && run.bytes().any(|b| b != b'0')
 }
 
-pub fn supported() -> bool {
+// Read the same GNU note the preload sees in the mapped ELF image.
+fn gnu_build_id(elf: &[u8]) -> Option<&[u8]> {
+    if !elf.starts_with(b"\x7fELF\x02\x01") {
+        return None;
+    }
+
+    let start = usize::try_from(u64::from_le_bytes(elf.get(32..40)?.try_into().ok()?)).ok()?;
+    let size = usize::from(u16::from_le_bytes(elf.get(54..56)?.try_into().ok()?));
+    let count = usize::from(u16::from_le_bytes(elf.get(56..58)?.try_into().ok()?));
+
+    if size < 56 {
+        return None;
+    }
+
+    let headers = elf.get(start..)?.get(..size.checked_mul(count)?)?;
+
+    for header in headers.chunks_exact(size) {
+        if u32::from_le_bytes(header[..4].try_into().ok()?) != 4 {
+            continue;
+        }
+
+        let offset = usize::try_from(u64::from_le_bytes(header[8..16].try_into().ok()?)).ok()?;
+        let length = usize::try_from(u64::from_le_bytes(header[32..40].try_into().ok()?)).ok()?;
+        let mut notes = elf.get(offset..)?.get(..length)?;
+
+        while let Some(note) = notes.get(..12) {
+            let name_len = u32::from_le_bytes(note[..4].try_into().ok()?) as usize;
+            let desc_len = u32::from_le_bytes(note[4..8].try_into().ok()?) as usize;
+            let kind = u32::from_le_bytes(note[8..12].try_into().ok()?);
+            let payload = notes.get(12..)?;
+            let description = payload.get(name_len.checked_add(3)? & !3..)?;
+
+            if kind == 3 && payload.get(..name_len) == Some(b"GNU\0") && (1..=64).contains(&desc_len) {
+                return description.get(..desc_len);
+            }
+
+            notes = description.get(desc_len.checked_add(3)? & !3..)?;
+        }
+    }
+
+    None
+}
+
+fn verified_build_id() -> Option<String> {
     let path = env("WOC_CARPLAY", "/usr/bin/carplay");
-    let Ok(file) = fs::File::open(path) else {
-        return false;
-    };
+    let file = fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     let mut bytes = Vec::new();
 
-    file.metadata().is_ok_and(|m| m.is_file() && m.len() == FACTORY_SIZE as u64)
-        && file.take(FACTORY_SIZE as u64 + 1).read_to_end(&mut bytes).is_ok()
-        && bytes.len() == FACTORY_SIZE
-        && sha256_hex(&bytes) == FACTORY_SHA256
+    if !metadata.is_file() || metadata.len() != FACTORY_SIZE as u64 {
+        return None;
+    }
+
+    file.take(FACTORY_SIZE as u64 + 1).read_to_end(&mut bytes).ok()?;
+
+    if bytes.len() != FACTORY_SIZE || sha256_hex(&bytes) != FACTORY_SHA256 {
+        return None;
+    }
+
+    Some(gnu_build_id(&bytes)?.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+pub fn supported() -> bool {
+    verified_build_id().is_some()
 }
 
 fn prepare() -> Result<(), String> {
@@ -65,9 +118,13 @@ fn prepare() -> Result<(), String> {
         }
     }
 
-    if !enabled() || fs::symlink_metadata(runtime("carplay-touch.failed")).is_ok() || !supported() {
+    if !enabled() || fs::symlink_metadata(runtime("carplay-touch.failed")).is_ok() {
         return Ok(());
     }
+
+    let Some(build_id) = verified_build_id() else {
+        return Ok(());
+    };
 
     if !valid_run(&env("INVOCATION_ID", "")) {
         return Err("CarPlay has no systemd invocation ID".into());
@@ -94,7 +151,7 @@ fn prepare() -> Result<(), String> {
 
     let mut pre: Vec<&str> = pre.split(|c: char| c == ':' || is_js_space(c)).filter(|x| !x.is_empty() && *x != lib).collect();
     pre.push(&lib);
-    let text = format!("LD_PRELOAD={}\nWOC_TOUCH_RESULT={}\n", pre.join(" "), result);
+    let text = format!("LD_PRELOAD={}\nWOC_TOUCH_RESULT={}\nWOC_TOUCH_BUILD_ID={}\n", pre.join(" "), result, build_id);
 
     write_whole(&launch, text.as_bytes(), 0o644, false).map_err(|e| e.message)
 }

@@ -3,6 +3,7 @@
 ## Unreleased
 
 Enable two-finger CarPlay touch by default on the verified factory build. The app can turn it off, and recovery suspends it after a CarPlay failure while keeping the Maps patch.
+Use the build identifier from the verified CarPlay binary when loading the multitouch hooks.
 
 ## 0.14.31
 
