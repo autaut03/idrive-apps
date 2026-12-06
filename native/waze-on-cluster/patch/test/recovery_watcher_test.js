@@ -324,9 +324,8 @@ test('a proven patch: the first crash starts carplay again, the second in the sa
     assert(rec.by === 'recovery' && rec.fails === 2 && rec.why === 'boot', JSON.stringify(rec));
 });
 
-test('a CarPlay multitouch trial crash restarts with Maps and preserves its prior crash count', async (w) => {
+test('a CarPlay multitouch crash restarts with Maps and preserves its prior crash count', async (w) => {
     const trial = 'a'.repeat(32);
-    const receipts = w.p('run', 'carplay.multitouch');
     const probes = () => w.calls().filter((c) => /^show carplay\.service .*InvocationID/.test(c)).length;
 
     async function restarted(run, pid, count, timeout) {
@@ -348,10 +347,9 @@ test('a CarPlay multitouch trial crash restarts with Maps and preserves its prio
     await restarted(trial, 4002, 1, 9000);
     assert.strictEqual(w.state('carplay').arm.crashes, 1);
 
-    fs.mkdirSync(receipts);
-    fs.writeFileSync(path.join(receipts, 'run-' + trial), '');
+    fs.writeFileSync(w.p('run', 'carplay-touch.failed'), trial);
     w.ends('carplay', trial, 4002, 'crash');
-    await until(() => w.out.includes('carplay multitouch trial ended'), 5000, 'the trial crash');
+    await until(() => w.out.includes('carplay multitouch suspended'), 5000, 'the trial crash');
     await restarted('run-3', 4003, 2, 19000);
     assert(w.armed() && w.record().enabled === true, 'the Maps patch stays enabled');
     assert.strictEqual(w.state('carplay').arm.crashes, 1);

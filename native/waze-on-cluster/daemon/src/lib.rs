@@ -11,4 +11,5 @@ pub mod json;
 pub mod keeper;
 pub mod sha256;
 pub mod sys;
+pub mod touch;
 pub mod watcher;

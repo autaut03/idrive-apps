@@ -466,45 +466,44 @@ static int apply(struct scratch *s) {
     return 0;
 }
 
-/* Move the ticket to the invocation that consumed it. Recovery can see it
- * even if CarPlay dies before writing the startup result. */
-static bool consume_multitouch_trial(const char *plan_path, char receipt[PATH_MAX]) {
-    static const char name[] = "/carplay.plan";
-    const char *leaf = strrchr(plan_path, '/');
-    const char *id = getenv("WOC_PATCH_ID");
-    const char *run = getenv("INVOCATION_ID");
+static const char *touch_path;
+static const char *touch_run;
 
-    if (!leaf || strcmp(leaf, name) || !id || strlen(id) != 64 ||
-        strspn(id, "0123456789abcdef") != 64 || !run || strlen(run) != 32 ||
-        strspn(run, "0123456789abcdef") != 32 || strspn(run, "0") == 32) {
+/* Record the attempt before writing the hooks so recovery can suspend
+ * touch if CarPlay dies during setup. The launcher creates the result file. */
+static bool write_touch_status(const char *state) {
+    char line[128];
+    int len = snprintf(line, sizeof line, "{\"pid\":%ld,\"run\":\"%s\",\"state\":\"%s\"}\n",
+                       (long)getpid(), touch_run, state);
+
+    if (len < 0 || (size_t)len >= sizeof line) {
         return false;
     }
 
-    char marker[PATH_MAX];
-    struct stat status;
-    int parent = (int)(leaf - plan_path);
-    int length = snprintf(marker, sizeof marker, "%.*s/carplay.multitouch/%s", parent, plan_path, id);
-    int receipt_length = snprintf(receipt, PATH_MAX, "%.*s/carplay.multitouch/run-%s", parent, plan_path, run);
-    time_t now = time(NULL);
-#ifdef WOC_MULTITOUCH_TEST_PROFILE
-    uid_t owner = geteuid();
-#else
-    uid_t owner = 0;
-#endif
+    int fd = open(touch_path, O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
 
-    if (length < 0 || (size_t)length >= sizeof marker || lstat(marker, &status) ||
-        receipt_length < 0 || receipt_length >= PATH_MAX ||
-        !S_ISREG(status.st_mode) || status.st_uid != owner || status.st_size != 0 ||
-        now < status.st_mtime || now - status.st_mtime > 90) {
+    if (fd < 0) {
         return false;
     }
 
-    return rename(marker, receipt) == 0;
+    bool written = write(fd, line, (size_t)len) == len;
+
+    close(fd);
+
+    return written;
+}
+
+static void touch_status(const char *state) {
+    (void)write_touch_status(state);
 }
 
 #ifdef WOC_MULTITOUCH_TEST_PROFILE
 #include WOC_MULTITOUCH_TEST_PROFILE
 #else
+static const unsigned char touch_build[] = {
+    0x5d, 0xe6, 0x21, 0x56, 0x56, 0x75, 0xd7, 0x37, 0x39, 0x1e,
+    0xa4, 0x22, 0x54, 0xe7, 0x78, 0xa9, 0x7d, 0xb5, 0x3e, 0xa6,
+};
 static const uintptr_t touch_offset = 0xa003f;
 static const uintptr_t register_offset = 0x20d0c9;
 static const uintptr_t publish_start_offset = 0x87948;
@@ -681,25 +680,26 @@ static uint8_t *prepare_multitouch(struct scratch *s, const struct image *img, s
     }
 
     mt_set_factory((touch_report_fn *)factory[MT_REPORT], (register_hid_fn *)factory[MT_REGISTER],
-                   (get_info_fn *)factory[MT_PUBLISH_START]);
+                   (get_info_fn *)factory[MT_PUBLISH_START], touch_status);
 
     return multitouch_stubs(hooks, page);
 }
 
-static int apply_multitouch_trial(struct scratch *s, const struct image *img, bool trial) {
-    if (!trial) {
+static int apply_for_start(struct scratch *s, const struct image *img, bool touch) {
+    if (!touch) {
         return apply(s);
     }
 
     int maps_edits = s->plan.n;
     long page = sysconf(_SC_PAGESIZE);
     uint8_t *stubs = page > 0 ? prepare_multitouch(s, img, (size_t)page) : NULL;
-    int result = stubs ? apply(s) : -1;
+    int result = stubs && write_touch_status("applying") ? apply(s) : -1;
 
     s->plan.n = maps_edits;
 
     if (result == 0) {
         s->multitouch = true;
+        touch_status("starting");
 
         return 0;
     }
@@ -708,11 +708,12 @@ static int apply_multitouch_trial(struct scratch *s, const struct image *img, bo
         munmap(stubs, (size_t)page);
     }
 
-    static const char msg[] = "wocpatch: multitouch trial refused; trying the Maps patch on its own\n";
+    static const char msg[] = "wocpatch: multitouch hooks refused; keeping factory touch\n";
 
     (void)!write(2, msg, sizeof msg - 1);
+    touch_status("hooks-refused");
 
-    return apply(s);
+    return maps_edits ? apply(s) : -1;
 }
 
 static void report(struct scratch *s, int applied) {
@@ -832,58 +833,86 @@ static void resolve_all(void) { INTERPOSERS(RESOLVE) }
 
 __attribute__((constructor)) static void wocpatch_init(void) {
     resolve_all();
-    const char *path = getenv("WOC_PATCH_PLAN");
-    if (!path) return;
-    struct image img = { 0 };
-    dl_iterate_phdr(first_object, &img);
-    if (!img.found) return;
-    struct scratch *s = mmap(NULL, sizeof *s, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (s == MAP_FAILED) {
-        static const char msg[] = "wocpatch: not applied: cannot map scratch buffer\n";
-        (void)!write(2, msg, sizeof msg - 1);
+    const char *plan = getenv("WOC_PATCH_PLAN");
+
+    touch_path = getenv("WOC_TOUCH_RESULT");
+    touch_run = getenv("INVOCATION_ID");
+
+    if (!plan && !touch_path) {
         return;
     }
+
+    struct image img = {0};
     const unsigned char *id;
     size_t idlen;
-    size_t size;
+
+    dl_iterate_phdr(first_object, &img);
+
+    if (!img.found || build_id(&img, &id, &idlen) != 0) {
+        return;
+    }
+
+    bool touch = touch_path && idlen == sizeof touch_build && !memcmp(id, touch_build, idlen) &&
+                 touch_run && strlen(touch_run) == 32 && strspn(touch_run, "0123456789abcdef") == 32 &&
+                 strspn(touch_run, "0") != 32;
+
+    if (!plan && !touch) {
+        return;
+    }
+
+    struct scratch *s = mmap(NULL, sizeof *s, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    if (s == MAP_FAILED) {
+        static const char msg[] = "wocpatch: not applied: cannot map scratch buffer\n";
+
+        (void)!write(2, msg, sizeof msg - 1);
+
+        return;
+    }
+
     int applied = 0;
-    /* A plan that cannot be read names no program: the line goes to
-     * stderr, and the result file, which may be another process's, stays
-     * as it is. Not the plan's program: nothing, not even a result. */
-    if (read_file(path, s->text, sizeof s->text, &size) < 0) {
-        int l = snprintf(s->line, sizeof s->line, "wocpatch: not applied: plan %s: %s\n", path, strerror(errno));
-        if (l > 0) (void)!write(2, s->line, (size_t)(l < (int)sizeof s->line ? l : (int)sizeof s->line - 1));
-    } else if (parse_plan(s, s->text, size) < 0) {
-        int l = snprintf(s->line, sizeof s->line, "wocpatch: not applied: %s\n", s->why);
-        if (l > 0) (void)!write(2, s->line, (size_t)(l < (int)sizeof s->line ? l : (int)sizeof s->line - 1));
-    } else if (build_id(&img, &id, &idlen) == 0 && idlen == s->plan.build_id_len &&
-               memcmp(id, s->plan.build_id, idlen) == 0) {
-        char receipt[PATH_MAX];
-        bool trial = consume_multitouch_trial(path, receipt);
+    size_t size;
 
-        int applied_result = place(s, &img);
+    /* Only the program named by a valid Maps plan can write its result. */
+    if (plan && read_file(plan, s->text, sizeof s->text, &size) < 0) {
+        int len = snprintf(s->line, sizeof s->line, "wocpatch: not applied: plan %s: %s\n", plan, strerror(errno));
 
-        if (applied_result == 0) {
-            applied_result = apply_multitouch_trial(s, &img, trial);
+        if (len > 0) {
+            (void)!write(2, s->line, (size_t)(len < (int)sizeof s->line ? len : (int)sizeof s->line - 1));
+        }
+    } else if (plan && parse_plan(s, s->text, size) < 0) {
+        int len = snprintf(s->line, sizeof s->line, "wocpatch: not applied: %s\n", s->why);
+
+        if (len > 0) {
+            (void)!write(2, s->line, (size_t)(len < (int)sizeof s->line ? len : (int)sizeof s->line - 1));
+        }
+    } else if (!plan || (idlen == s->plan.build_id_len && !memcmp(id, s->plan.build_id, idlen))) {
+        int result = place(s, &img);
+
+        if (result == 0) {
+            result = apply_for_start(s, &img, touch);
         }
 
-        if (trial && !s->multitouch) {
-            unlink(receipt);
-        }
-
-        if (applied_result < 0) {
-            report(s, 0);
-        } else {
+        if (result == 0) {
             memcpy(active, s->plan.redirects, sizeof active);
             __atomic_store_n(&nactive, s->plan.nr, __ATOMIC_RELEASE);
-            report(s, 1);
             applied = 1;
         }
+
+        if (plan) {
+            report(s, applied);
+        }
     }
+
+    if (touch && !applied) {
+        touch_status("hooks-refused");
+    }
+
     munmap(s, sizeof *s);
 #ifdef WOC_TEST_CRASH
-    /* Test builds only (make test-preload): an armed start that crashes. */
-    if (applied) abort();
+    if (applied) {
+        abort();
+    }
 #else
     (void)applied;
 #endif

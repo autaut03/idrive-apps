@@ -15,8 +15,11 @@ fn main() {
         }
         ["boot"] => woc_daemon::boot::main(None),
         ["boot", name] => woc_daemon::boot::main(Some(name.to_string())),
+        ["touch-supported"] => std::process::exit(if woc_daemon::touch::supported() { 0 } else { 1 }),
+        ["touch-start"] => woc_daemon::touch::start(),
+        ["touch-stop"] => woc_daemon::touch::stop(),
         _ => {
-            eprintln!("usage: woc-recovery [boot carplay|aapd] | --check watch|boot");
+            eprintln!("usage: woc-recovery [boot carplay|aapd] | --check watch|boot | touch-supported | touch-start | touch-stop");
             std::process::exit(2)
         }
     }

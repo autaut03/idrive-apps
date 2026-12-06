@@ -41,30 +41,20 @@ a video pipeline:
 
 ### Install and remove
 
-#### CarPlay multitouch development status
+#### CarPlay multitouch
 
-The root-only `patchd.js multitouch-trial` command checks the factory file
-against the exact hash supported by the [original multitouch patch](https://github.com/MareXcodemaster/idrive7-carplay-multitouch)
-and requires a proven Maps on cluster patch and a systemd invocation ID.
-The preload checks for Maps edits in the touch setup and reporting routines.
-The reporter selects the format from the touchscreen descriptor published to
-that CarPlay SDK connection.
+The app's CarPlay section has a **Multitouch** setting. It defaults to on for
+the verified factory CarPlay binary, whose SHA-256 is
+`ddb33e33161387c6479c391684b3d019b0de54ecfcee8d6877eca94aa62f3e50`.
+The preference applies to the head unit. Changing it takes effect when
+CarPlay next starts. The app restarts CarPlay when the restart guard permits
+it and shows the pending change when the vehicle needs a restart.
 
-While parked, run `patchd.js multitouch-trial --control` first to restart
-CarPlay with factory touch and Maps still active. Try a tap and swipe. Then
-run `patchd.js multitouch-trial` for the same restart with the two-contact
-descriptor, and compare taps, swipes and pinch-to-zoom in Apple Maps.
-
-A single CarPlay invocation claims the trial. Its receipt lets the watcher
-restart CarPlay with Maps alone after an in-boot trial crash and preserve
-the previous Maps crash count. A full head-unit reboot clears the receipt
-and follows the existing boot recovery rules.
-
-Vehicle validation still needs to confirm startup, pinch-to-zoom, ordinary
-taps and cluster map output with a directly connected iPhone. Each command
-prints the PID of the verified CarPlay process. Descriptor registration,
-publication to the SDK connection, input frames and local SDK send results
-appear in `journalctl -b -u carplay.service` under `wocpatch: multitouch`.
+The CarPlay startup helper verifies the binary and prepares the touch hooks
+independently of cluster map output. If multitouch setup cannot be applied,
+CarPlay uses factory touch. If CarPlay fails while the hooks are active, the
+setting is suspended before CarPlay starts again. Turn it on in the app to
+retry. The CarPlay journal records the descriptor and report outcomes.
 
 #### Store installation
 

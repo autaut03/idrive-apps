@@ -65,6 +65,8 @@ var MOUNT_CALLS = path.join(dir, 'mount.calls');
 var RECMGR = path.join(dir, 'recmgr-restartlist.conf');
 var PROC_STAT = path.join(dir, 'stat');
 var STATE = path.join(dir, 'var');
+fs.mkdirSync(STATE, { recursive: true });
+fs.writeFileSync(path.join(STATE, 'carplay-touch'), 'off\n');
 var RUN = path.join(dir, 'run');                /* WOC_PRELOAD_DIR: this boot's arming of carplay */
 var LIB = path.join(dir, 'libwocpatch.so');
 var PASSWD = path.join(dir, 'passwd');
@@ -113,19 +115,12 @@ fs.writeFileSync(path.join(BIN, 'systemctl'), '#!' + process.execPath + '\n' + [
     "    if (a.indexOf('Environment') >= 0) process.stdout.write('Environment=LD_PRELOAD=/usr/lib/libschedconfig.so.1\\n');",
     "    if (a.indexOf('User') >= 0) process.stdout.write('User=cia_13002\\n');",
     "}",
-    "else if (a[0] === 'show') { if (st.mode === 'nopid') proc.stop(P); var p = st.mode === 'nopid' ? 0 : st.pid; var run = st.ticket ? p.toString(16).padStart(32, '0') : 'inv-' + p; process.stdout.write('MainPID=' + p + '\\nInvocationID=' + run + '\\nExecMainStartTimestampMonotonic=5\\n'); }",
+    "else if (a[0] === 'show') { if (st.mode === 'nopid') proc.stop(P); var p = st.mode === 'nopid' ? 0 : st.pid; var run = 'inv-' + p; process.stdout.write('MainPID=' + p + '\\nInvocationID=' + run + '\\nExecMainStartTimestampMonotonic=5\\n'); }",
     "else if (a[0] === 'start') {",
     "    if (st.mode === 'startfail') { proc.stop(P); process.stderr.write('Job for carplay.service failed.\\n'); process.exit(1); }",
     "    st.state = st.mode === 'inactive' ? 'failed' : 'active';",
-    "    if (st.ticket) { st.pid = st.nextPid; }",
     "    fs.writeFileSync(ST, JSON.stringify(st));",
     "    proc.start(P, st.pid, T, RUN);",
-    "    if (st.ticket && fs.existsSync(st.ticket)) {",
-    "        fs.renameSync(st.ticket, path.join(path.dirname(st.ticket), 'run-' + st.pid.toString(16).padStart(32, '0')));",
-    "        var result = path.join(RUN, 'carplay.result');",
-    "        var applied = JSON.parse(fs.readFileSync(result, 'utf8'));",
-    "        fs.writeFileSync(result, JSON.stringify(Object.assign(applied, { multitouch: true })));",
-    "    }",
     "} else if (a[0] === 'is-active') { process.stdout.write(st.state + '\\n'); process.exit(st.state === 'active' ? 0 : 3); }",
 ].join('\n') + '\n');
 fs.chmodSync(path.join(BIN, 'systemctl'), 0o755);
@@ -245,6 +240,7 @@ var patchdEnv = Object.assign({}, process.env, {
     WOC_STATE_DIR: STATE,
     WOC_PRELOAD_DIR: RUN,
     WOC_PRELOAD_LIB: LIB,
+    WOC_TOUCH_HELPER: '/bin/true',
     WOC_PASSWD: PASSWD,
     WOC_REMOUNT_LOCK: path.join(dir, 'sock', 'remount.lock'),
     WOC_PROC: PROC,
@@ -273,7 +269,7 @@ function session(cmd, done) {
             while ((i = buf.indexOf('\n')) >= 0) {
                 var m = JSON.parse(buf.slice(0, i));
                 buf = buf.slice(i + 1);
-                if (m.ev !== 'status' && m.ev !== 'refused') continue;
+                if (m.ev !== 'status' && m.ev !== 'refused' && !(cmd && cmd.cmd === 'multitouch' && m.ev === 'multitouch-reply')) continue;
                 if (!sent) { sent = true; c.write(JSON.stringify(cmd) + '\n'); continue; }
                 if (done(m)) { clearTimeout(timer); c.destroy(); resolve(m); return; }
             }
@@ -305,47 +301,41 @@ function rebootCmd(cmd) {
 }
 function rebootCount() { return fs.readFileSync(REBOOTS, 'utf8').split('\n').filter(Boolean).length; }
 
-async function testMultitouchRestart(rec) {
-    if (process.getuid() !== 0 || rec.sha256 !== 'ddb33e33161387c6479c391684b3d019b0de54ecfcee8d6877eca94aa62f3e50') {
-        return;
-    }
+async function testMultitouchSetting() {
+    var policy = path.join(STATE, 'carplay-touch');
 
-    var file = path.join(STATE, 'inmem-carplay.json');
-    var tickets = path.join(RUN, 'carplay.multitouch');
-    var ticket = path.join(tickets, inmem.patchId(rec));
-    var before = dummyCarplay(), control = dummyCarplay(), trial = dummyCarplay();
-    var traces = [];
+    fs.unlinkSync(policy);
 
-    fs.writeFileSync(file, JSON.stringify(Object.assign({}, rec, { proven: true, trial: false })) + '\n');
-    fs.mkdirSync(tickets, 0o700);
-    fs.writeFileSync(ticket, '', { mode: 0o400 });
+    var started = await status();
+
+    ok('supported multitouch defaults on for the next CarPlay start',
+        started.multitouch.enabled && started.multitouch.state === 'pending', JSON.stringify(started.multitouch));
+
+    setUnit('ok', 0, false);
     newCalls();
+    var offReply = await session({ cmd: 'multitouch', on: 0 }, function (msg) { return msg.ev === 'multitouch-reply'; });
+    var off = await status();
 
-    for (var enable of [false, true]) {
-        var old = enable ? control : before;
-        var next = enable ? trial : control;
-        var args = enable ? [] : ['--control'];
+    ok('multitouch Off is written without changing the Maps arm',
+        offReply.ok && !off.multitouch.enabled && fs.readFileSync(policy, 'utf8') === 'off\n' && armed(), JSON.stringify(off.multitouch));
+    ok('a refused restart does not start CarPlay', !restartCalls(newCalls()).some(function (line) {
+        return line.startsWith('start ');
+    }));
 
-        fs.writeFileSync(SYSTEMD, JSON.stringify({ mode: 'ok', state: 'active', pid: old.pid, nextPid: next.pid, ticket: ticket }));
-        carplayStarts();
+    fs.writeFileSync(policy, 'suspended\n');
+    fs.writeFileSync(path.join(RUN, 'carplay-touch.failed'), 'a'.repeat(32));
+    var suspended = await status();
 
-        var output = await new Promise(function (resolve, reject) {
-            cp.execFile(process.execPath, [PATCHD, 'multitouch-trial'].concat(args), { env: patchdEnv }, function (err, stdout) {
-                if (err) { reject(err); } else { resolve(stdout); }
-            });
-        });
-        var receipt = path.join(tickets, 'run-' + next.pid.toString(16).padStart(32, '0'));
-        var result = libResult();
+    ok('recovery suspension is visible', !suspended.multitouch.enabled && suspended.multitouch.state === 'suspended');
 
-        ok('multitouch ' + (enable ? 'trial' : 'control') + ': verified the new process and expected touch mode',
-            output.indexOf('PID ' + next.pid) >= 0 && result.pid === next.pid && result.applied && (result.multitouch === true) === enable &&
-            fs.existsSync(receipt) === enable && !fs.existsSync(ticket) && await diedWithin(old) === 'SIGKILL', output);
-        traces.push(newCalls());
-    }
+    var onReply = await session({ cmd: 'multitouch', on: 1 }, function (msg) { return msg.ev === 'multitouch-reply'; });
+    var on = await status();
 
-    ok('multitouch: control and trial use the same restart sequence', JSON.stringify(traces[0]) === JSON.stringify(traces[1]), JSON.stringify(traces));
-    trial.kill();
-    fs.writeFileSync(file, JSON.stringify(rec) + '\n');
+    ok('reenabling multitouch clears the failed invocation and waits for CarPlay',
+        onReply.ok && on.multitouch.enabled && on.multitouch.state === 'pending' && fs.readFileSync(policy, 'utf8') === 'on\n' &&
+        !fs.existsSync(path.join(RUN, 'carplay-touch.failed')));
+    fs.writeFileSync(policy, 'off\n');
+    newCalls();
 }
 
 async function main() {
@@ -418,7 +408,7 @@ async function main() {
     ok('status: carplay\'s memory holds the plan: patched, res 1088x480', r.state === 'patched' && r.mode === 'udp' && r.res === '1088x480' && !r.reason && !r.pending &&
         !r.carplay, JSON.stringify(r));
     ok('status: the plan\'s default safe area', r.safe === '504x368+286+72', JSON.stringify(r));
-    await testMultitouchRestart(rc);
+    await testMultitouchSetting();
 
     /* No main PID: an apply that needs a restart is an error, and carplay is
      * neither started nor restarted; its next start is armed. */

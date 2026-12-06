@@ -22,7 +22,7 @@
 
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 
 use crate::evloop::{ExecOpts, ExecResult, Lp};
 use crate::files::*;
@@ -166,21 +166,6 @@ fn killed_run(t: &Target, i: &Info) -> bool {
     } else {
         i.state == "inactive" && i.result == "success" && sig9
     }
-}
-
-/// The preload consumes the one-start ticket by renaming it to this receipt.
-fn is_multitouch_run(run: &str) -> bool {
-    if run.len() != 32
-        || !run.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        || run.bytes().all(|b| b == b'0')
-    {
-        return false;
-    }
-
-    let receipt = join(&env("WOC_PRELOAD_DIR", "/run/woc-preload"), &format!("carplay.multitouch/run-{}", run));
-
-    fs::symlink_metadata(receipt)
-        .is_ok_and(|stat| stat.is_file() && stat.len() == 0 && stat.uid() == unsafe { libc::getuid() })
 }
 
 /// diskPatchKind
@@ -1036,8 +1021,8 @@ fn on_crash(w: &mut W, lp: &mut Lp<W>, i: usize, info: Info) {
         return next(r);
     }
 
-    if !r.t.aapd && is_multitouch_run(&info.run) {
-        log("carplay multitouch trial ended: restarting with the Maps patch alone");
+    if !r.t.aapd && crate::touch::failed_run(&info.run) {
+        log("carplay multitouch suspended: restarting with factory touch");
         return next(r);
     }
 

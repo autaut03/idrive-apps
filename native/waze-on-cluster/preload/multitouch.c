@@ -61,6 +61,7 @@ struct receiver {
 static touch_report_fn *factory_report;
 static register_hid_fn *register_hid;
 static get_info_fn *get_info;
+static touch_status_fn *set_status;
 /* ApplicationPrivate owns one CarPlay SDK connection in this build. */
 static struct receiver published_touch;
 static void *publishing;
@@ -80,11 +81,12 @@ static void log_once(bool *logged, const char *message)
     errno = saved;
 }
 
-void mt_set_factory(touch_report_fn *report, register_hid_fn *registration, get_info_fn *info)
+void mt_set_factory(touch_report_fn *report, register_hid_fn *registration, get_info_fn *info, touch_status_fn *status)
 {
     factory_report = report;
     register_hid = registration;
     get_info = info;
+    set_status = status;
 }
 
 static uint16_t coordinate(uint16_t raw, uint16_t origin, uint16_t maximum)
@@ -447,11 +449,13 @@ int mt_publish(void *wrapper, void *connection, publish_info_fn *publish)
 
     if (status == 0) {
         published_touch = touch;
+        set_status(touch.connection ? "active" : "descriptor-refused");
 
         if (touch.connection) {
             log_once(&logged_published, "wocpatch: multitouch descriptor published to the touch-report connection\n");
         }
     } else if (touch.connection) {
+        set_status(published_touch.connection == connection ? "active" : "descriptor-refused");
         log_once(&logged_rejected, "wocpatch: multitouch descriptor publication rejected by the local SDK\n");
     }
 
@@ -481,7 +485,7 @@ void mt_register(void *control, const void *name, uint32_t country,
     if (!width || !height) {
         register_hid(control, name, country, original, vid, pid, device_name, index);
         pthread_mutex_lock(&touch_lock);
-        log_once(&logged_factory, "wocpatch: multitouch trial kept the factory touch descriptor\n");
+        log_once(&logged_factory, "wocpatch: multitouch kept the factory touch descriptor\n");
         pthread_mutex_unlock(&touch_lock);
 
         return;
@@ -494,6 +498,6 @@ void mt_register(void *control, const void *name, uint32_t country,
     /* The upstream caller observed that factory registration copies the vector synchronously. */
     register_hid(control, name, country, &replacement, vid, pid, device_name, index);
     pthread_mutex_lock(&touch_lock);
-    log_once(&logged_multitouch, "wocpatch: multitouch trial supplied the 129-byte two-contact HID descriptor\n");
+    log_once(&logged_multitouch, "wocpatch: multitouch supplied the 129-byte two-contact HID descriptor\n");
     pthread_mutex_unlock(&touch_lock);
 }

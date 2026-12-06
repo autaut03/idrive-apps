@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Turn CarPlay multitouch on or off from the CarPlay section. It starts on for supported firmware and remembers the setting across starts.
+
 ## 0.6.21
 
 Starts sooner and uses less memory once the Store's deploy tool builds it with a fast start: half the code to load, and its first steps run side by side.

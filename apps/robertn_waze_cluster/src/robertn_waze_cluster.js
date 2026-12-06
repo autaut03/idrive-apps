@@ -90,6 +90,7 @@ const DISABLE_NAME = 'wocDisable';
 const RESTART_NAME = 'wocRestart';
 const RESTART_STATUS_NAME = 'wocRestartStatus';
 const WIFI_NAME = 'wocWifi';
+const TOUCH_NAME = 'wocMultitouch';
 const WIFI_HINT_NAME = 'wocWifiHint';
 const AA_STATUS_NAME = 'wocAaStatus';
 const AA_ENABLE_NAME = 'wocAaEnable';
@@ -227,7 +228,7 @@ class WazeClusterApp extends OnlineApp {
         if (!this._state || !this._logsState) {
             return Promise.reject(new Error(`uiDescription has no ${STATE_NAME} or ${LOGS_STATE}`));
         }
-        const names = [STATUS_NAME, MAP_NAME, RESTART_STATUS_NAME, ENABLE_NAME, DISABLE_NAME, WIFI_NAME, WIFI_HINT_NAME, AA_STATUS_NAME,
+        const names = [STATUS_NAME, MAP_NAME, RESTART_STATUS_NAME, ENABLE_NAME, DISABLE_NAME, TOUCH_NAME, WIFI_NAME, WIFI_HINT_NAME, AA_STATUS_NAME,
             AA_ENABLE_NAME, AA_DISABLE_NAME, AA_ZOOM_NAME, AA_ZOOM_OUT_NAME, AA_ZOOM_IN_NAME, AA_CARD_NAME, RESTART_NAME, GUIDE_NAME,
             HEAD_GENERAL_NAME, HEAD_HUD_NAME, SHOW_ON_NAME, PROFILE_NAME, PROFILE_STATUS_NAME, HUD_NAME, HUD_KEEP_NAME, HUD_SIZE_NAME, HUD_POS_NAME]
             .concat(Object.values(HUD_MOVE_NAMES), [HUD_CENTRE_NAME, CAPTURE_NAME, CAPTURE_STATUS,
@@ -239,6 +240,11 @@ class WazeClusterApp extends OnlineApp {
         }
         this._bind(ENABLE_NAME, () => this._control.enableMap());
         this._bind(DISABLE_NAME, () => this._control.disableMap());
+        this._bind(TOUCH_NAME, () => {
+            delete this._written[`selected:${TOUCH_NAME}`];
+            this._control.toggleMultitouch();
+            this._render();
+        });
         this._bind(AA_ENABLE_NAME, () => this._control.enableAa());
         this._bind(AA_DISABLE_NAME, () => this._control.disableAa());
         this._bind(AA_ZOOM_OUT_NAME, () => this._control.zoom(-ZOOM_STEP));
@@ -568,6 +574,12 @@ class WazeClusterApp extends OnlineApp {
             [HUD_MOVE_NAMES.down, t('Move down')], [HUD_CENTRE_NAME, t('Centre')],
             [RESTART_NAME, t('Restart head unit')]].forEach(([name, text]) => this._write(name, text));
         this._write(STATUS_NAME, c.statusText());
+        const touch = c.multitouch();
+
+        this._setVisibleComp(TOUCH_NAME, !!touch);
+        this._write(TOUCH_NAME, c.multitouchText());
+        this._setSelected(TOUCH_NAME, !!(touch && touch.enabled));
+        this._setEnabled(TOUCH_NAME, c.canToggleMultitouch());
         this._write(MAP_NAME, c.mapText());
         this._write(AA_STATUS_NAME, c.aaStatusText());
         this._write(AA_ZOOM_NAME, c.zoomText());

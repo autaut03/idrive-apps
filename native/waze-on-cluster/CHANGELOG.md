@@ -2,11 +2,7 @@
 
 ## Unreleased
 
-Add an opt-in, one-start CarPlay multitouch trial on the supported factory build.
-Use zero-based contact indices in the trial, retry reports rejected by the local CarPlay SDK, and log the first registration and report results.
-Add a factory-touch control run and a two-contact descriptor with an explicit range for the contact indices.
-Send two-contact reports through the SDK connection that received the two-contact touchscreen descriptor.
-Release fingers that disappear from BMW touch frames so a pinch can end cleanly.
+Enable two-finger CarPlay touch by default on the verified factory build. The app can turn it off, and recovery suspends it after a CarPlay failure while keeping the Maps patch.
 
 ## 0.14.31
 

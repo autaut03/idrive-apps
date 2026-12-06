@@ -207,6 +207,11 @@ var aapdConf = require('./aapd_conf.js');
 /* The density the owner chose for Android Auto, and the head-unit restarts
  * asked for, kept across updates. */
 var STATE_DIR = process.env.WOC_STATE_DIR || '/var/opt/waze-on-cluster';
+var TOUCH_POLICY = path.join(STATE_DIR, 'carplay-touch');
+var TOUCH_RESULT = path.join(inmem.RUN_DIR, 'carplay-touch.result');
+var TOUCH_FAILED = path.join(inmem.RUN_DIR, 'carplay-touch.failed');
+var TOUCH_HELPER = process.env.WOC_TOUCH_HELPER || path.join(__dirname, 'woc-recovery');
+var touchSupport;
 var AA_DPI_FILE = path.join(STATE_DIR, 'aa-density');
 var AA_CARD_FILE = path.join(STATE_DIR, 'aa-card');
 /* With the turn card hidden, the crop waze-on-cluster.service passes to the
@@ -1206,6 +1211,7 @@ function status(extra, aaExtra, opts) {
         msg.aa = aaMsg(aa);
         if (aaExtra) Object.keys(aaExtra).forEach(function (k) { msg.aa[k] = aaExtra[k]; });
         msg.wifi = wifi ? wifi.current() : null;
+        msg.multitouch = multitouchState();
         msg.own_settings = ownSettings();
         if (sock) reply(sock, msg); else send(msg);
     }
@@ -1293,6 +1299,110 @@ var AA = { name: 'aapd', unit: 'aapd.service', target: AAPD, patcher: AA_PATCHER
                       revert: 'Android Auto patch removed; aapd runs as it ships from the next head-unit start' },
            svc: 'aapd', modified: 'aapd was modified by something else', overlayState: aaOverlayState };
 
+function multitouchSupported() {
+    var key = statKey([TARGET, TOUCH_HELPER]);
+
+    if (!touchSupport || touchSupport.key !== key) {
+        var probe = cp.spawnSync(TOUCH_HELPER, ['touch-supported'], { timeout: 3000, stdio: 'ignore' });
+
+        if (probe.error && probe.error.code !== 'ENOENT') {
+            return false;
+        }
+
+        touchSupport = { key: key, supported: probe.status === 0 };
+    }
+
+    return touchSupport.supported;
+}
+
+function multitouchState() {
+    var policy = readText(TOUCH_POLICY);
+    var enabled = policy === null || policy === 'on\n';
+    var result;
+
+    try { result = JSON.parse(readText(TOUCH_RESULT)); } catch (e) {}
+
+    var launch = result && Number.isInteger(result.pid) && result.pid > 0 && /^[0-9a-f]{32}$/.test(result.run) &&
+        readText(path.join(PROC_DIR, String(result.pid), 'environ'));
+    var live = launch && launch.split('\0').indexOf('INVOCATION_ID=' + result.run) >= 0;
+    var current = live ? result.state : null;
+    var state = !multitouchSupported() ? 'unsupported'
+        : policy === 'suspended\n' || (enabled && fs.existsSync(TOUCH_FAILED)) ? 'suspended'
+        : !enabled ? (['applying', 'starting', 'active', 'descriptor-refused'].indexOf(current) >= 0 ? 'pending' : 'off')
+        : current === 'active' ? 'active'
+        : current === 'applying' || current === 'starting' ? 'starting'
+        : current === 'hooks-refused' || current === 'descriptor-refused' ? 'failed'
+        : 'pending';
+
+    return { enabled: enabled && state !== 'unsupported' && state !== 'suspended', state: state };
+}
+
+function changeMultitouch(sock, on) {
+    function done(err, activation) {
+        reply(sock, { ev: 'multitouch-reply', ok: !err, reason: err ? err.message : null, activation: activation });
+        status();
+    }
+
+    if ((on !== 0 && on !== 1) || !multitouchSupported() || quitting || busy || rebooting) {
+        done(new Error('CarPlay multitouch setting unavailable'));
+
+        return;
+    }
+
+    busy = CP.name;
+    lock.acquire(OP_LOCK_WAIT_MS, function (got) {
+        function finish(err, activation) {
+            if (got) {
+                lock.release();
+            }
+
+            busy = null;
+            done(err, activation);
+            quitWhenIdle();
+        }
+
+        if (!got) {
+            finish(new Error('another patch operation is running'));
+
+            return;
+        }
+
+        try {
+            saveFile(TOUCH_POLICY, on ? 'on\n' : 'off\n');
+            fsyncDir(STATE_DIR);
+            if (on) {
+                unlinkQuiet(TOUCH_FAILED);
+            }
+        } catch (err) {
+            finish(err);
+
+            return;
+        }
+
+        if (readPending(CP)) {
+            finish(null, 'deferred');
+
+            return;
+        }
+
+        restartBlocked(CP, function (blocked) {
+            if (blocked) {
+                finish(null, 'deferred');
+
+                return;
+            }
+
+            restartUnit(CP, function (err) {
+                if (err) {
+                    log('multitouch preference saved for the next CarPlay start: ' + err.message);
+                }
+
+                finish(null, err ? 'deferred' : 'restarted');
+            }, true);
+        });
+    });
+}
+
 /* Restart t's service: SIGKILL its main process, wait until systemd has
  * reaped it, `systemctl start` it, and confirm the unit is active. A systemd
  * stop or restart power-cycles the head unit (carplay dumps core on
@@ -1309,7 +1419,7 @@ function restartUnit(t, cb, requireInvocationId) {
         var run = parseShow((out || '') + ''), pid = run.pid;
 
         if (requireInvocationId && (!/^[0-9a-f]{32}$/.test(run.run) || /^0+$/.test(run.run))) {
-            cb(new Error('CarPlay does not report a systemd invocation ID for trial recovery'));
+            cb(new Error('CarPlay does not report a systemd invocation ID'));
 
             return;
         }
@@ -2454,7 +2564,7 @@ function rebootCmd(sock) {
     var deny = rebooting ? 'a restart is already in progress'
         : busy ? 'another operation is running'
         : quitting ? 'patchd is stopping'
-        : !readPending(CP) && !readPending(AA) ? 'no restart is pending'
+        : !readPending(CP) && !readPending(AA) && multitouchState().state !== 'pending' ? 'no restart is pending'
         : null;
     if (!deny) {
         recent = recentReboots(now);
@@ -2585,6 +2695,7 @@ function handle(line, sock) {
         return;
     }
     if (msg.cmd === 'logs') { logsReply(sock); return; }
+    if (msg.cmd === 'multitouch') { changeMultitouch(sock, msg.on); return; }
     if (quitting && msg.cmd === 'capture-start') return;
     if (msg.cmd === 'capture-start' || msg.cmd === 'capture-stop' || msg.cmd === 'capture-status') {
         captureCommand(msg.cmd.slice(8), function (state) {
@@ -2935,7 +3046,20 @@ function main() {
         /* The capture's state each second while a client is connected or a
          * capture may be open (for dltRetryNow); broadcast only when the state
          * changes or to a newly connected client. */
+        var touchKey;
         setInterval(function () {
+            if (clients.length) {
+                var latest = statKey([TOUCH_POLICY, TOUCH_RESULT, TOUCH_FAILED]);
+
+                if (latest !== touchKey) {
+                    if (touchKey !== undefined) {
+                        send({ ev: 'multitouch-status', multitouch: multitouchState() });
+                    }
+
+                    touchKey = latest;
+                }
+            }
+
             if (!clients.length && !captureMayBeOpen) return;
             captureCommand('status', function (state) { broadcastCapture(state); });
         }, 1000);
@@ -2945,84 +3069,5 @@ function main() {
     process.on('SIGINT', quit);
 }
 
-/* Compare two parked CarPlay starts under the same guard and Maps patch. */
-function multitouchTrial(args) {
-    var enable = args.length === 0;
-    var marker;
-
-    function finish(err, pid) {
-        if (marker) {
-            unlinkQuiet(marker);
-        }
-
-        lock.release();
-
-        if (err) {
-            process.stderr.write('multitouch trial: ' + err.message + '\n');
-            process.exitCode = 1;
-
-            return;
-        }
-
-        var touch = enable ? 'the multitouch hooks active' : 'factory touch';
-
-        process.stdout.write('CarPlay restarted with ' + touch + ' (PID ' + pid + ')\n');
-    }
-
-    if (!enable && (args.length !== 1 || args[0] !== '--control')) {
-        finish(new Error('usage: patchd.js multitouch-trial [--control]'));
-
-        return;
-    }
-
-    if (!process.getuid || process.getuid() !== 0) {
-        finish(new Error('run the trial as root'));
-
-        return;
-    }
-
-    lock.acquire(OP_LOCK_WAIT_MS, function (got) {
-        if (!got || readPending(CP)) {
-            finish(new Error('another CarPlay change is running or awaiting restart'));
-
-            return;
-        }
-
-        restartBlocked(CP, function (blocked) {
-            if (blocked) {
-                finish(new Error(blocked));
-
-                return;
-            }
-
-            try {
-                marker = inmem.prepareMultitouchTrial(enable);
-            } catch (e) {
-                finish(e);
-
-                return;
-            }
-
-            restartUnit(CP, function (err) {
-                if (err) {
-                    finish(err);
-
-                    return;
-                }
-
-                afterStart(CP, 'apply', function (pid, mem) {
-                    var result = inmem.result(CP.name);
-                    var ok = mem === 'patched' && result && result.pid === pid && result.applied === true &&
-                             (result.multitouch === true) === enable;
-                    var expected = enable ? 'multitouch with Maps' : 'factory touch with Maps';
-
-                    finish(ok ? null : new Error('the restarted CarPlay did not confirm ' + expected), pid);
-                }, 0, undefined, true);
-            }, true);
-        });
-    });
-}
-
 if (process.argv[2] === 'activate' || process.argv[2] === 'deactivate') oneShot(process.argv[2]);
-else if (process.argv[2] === 'multitouch-trial') multitouchTrial(process.argv.slice(3));
 else main();

@@ -1079,6 +1079,51 @@ class WazeClusterControl extends EventEmitter {
         return aa.state === 'patched' ? t('Patched') : aa.state === 'original' ? (aa.removed === 'user' ? t('Removed') : t('Not patched')) : t('Partly patched');
     }
 
+    multitouch() {
+        return this.connectedPatch() && this.patchStatus && this.patchStatus.multitouch || null;
+    }
+
+    canToggleMultitouch() {
+        const touch = this.multitouch();
+
+        return !!touch && touch.state !== 'unsupported' && !this.busy() && !this._touchAsked;
+    }
+
+    toggleMultitouch() {
+        if (!this.canToggleMultitouch()) {
+            return;
+        }
+
+        this._touchAsked = true;
+        this._touchError = false;
+        this.patch.send({ cmd: 'multitouch', on: this.multitouch().enabled ? 0 : 1 });
+        this.emit('change');
+    }
+
+    multitouchText() {
+        const touch = this.multitouch();
+
+        if (this._touchAsked) {
+            return t('Changing multitouch…');
+        }
+
+        if (this._touchError) {
+            return t('Multitouch setting could not be saved');
+        }
+
+        if (touch) {
+            switch (touch.state) {
+            case 'pending': return t('Multitouch (after restart)');
+            case 'starting': return t('Multitouch starting…');
+            case 'unsupported': return t('Multitouch unavailable on this CarPlay version');
+            case 'suspended': return t('Multitouch suspended. Turn on to retry.');
+            case 'failed': return t('Multitouch could not start');
+            }
+        }
+
+        return t('Multitouch');
+    }
+
     /* ---- CarPlay's Wi-Fi band ---- */
     /* '5' or '2.4' while CarPlay runs over Wi-Fi and patchd knows its band, else null. */
     wifiBand() {
@@ -1103,7 +1148,10 @@ class WazeClusterControl extends EventEmitter {
      * where the service restarts at once this never holds. */
     restartNeeded() {
         const ps = this.patchStatus;
-        return !!(ps && (ps.carplay === 'deferred' || (ps.aa && (ps.aa.aapd === 'deferred' || ps.aa.pending))));
+        const touch = this.multitouch();
+
+        return !!(ps && (ps.carplay === 'deferred' || (ps.aa && (ps.aa.aapd === 'deferred' || ps.aa.pending)) ||
+            (touch && touch.state === 'pending')));
     }
 
     restartRequested() {
@@ -1242,6 +1290,8 @@ class WazeClusterControl extends EventEmitter {
 
     /* No status from patchd: no patch known in effect, no turn card asked for. */
     _forget() {
+        this._touchAsked = false;
+        this._touchError = false;
         this.ownSettings = null;    /* unknown */
         this._inFlight = 0;         /* map settings sent and not yet answered */
         this.patchStatus = null;     /* the patch daemon's last status while connected */
@@ -1321,6 +1371,13 @@ class WazeClusterControl extends EventEmitter {
             if (refused) {
                 this.emit('refused');
             }
+            this.emit('change');
+        } else if (msg.ev === 'multitouch-status' && this.patchStatus) {
+            this.patchStatus = Object.assign({}, this.patchStatus, { multitouch: msg.multitouch });
+            this.emit('change');
+        } else if (msg.ev === 'multitouch-reply') {
+            this._touchAsked = false;
+            this._touchError = !msg.ok;
             this.emit('change');
         } else if (msg.ev === 'reboot-reply') {
             /* A refused or failed request clears the asked flag; the status

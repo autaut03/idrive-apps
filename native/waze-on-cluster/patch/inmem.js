@@ -56,7 +56,6 @@ var LIB = process.env.WOC_PRELOAD_LIB || path.join(__dirname, 'libwocpatch.so');
 var PROC = process.env.WOC_PROC || '/proc';
 var SYSTEMCTL = process.env.WOC_SYSTEMCTL || 'systemctl';
 var PASSWD = process.env.WOC_PASSWD || '/etc/passwd';
-var MULTITOUCH_DIR = path.join(RUN_DIR, 'carplay.multitouch');
 
 /* Each target: its unit, its program, the patcher that plans it, the files
  * besides the program a plan is made from (inputs), and the copies the
@@ -412,80 +411,6 @@ function arm(name, opts) {
     }
 }
 
-/* Require the same proven Maps patch and factory file for both test runs.
- * Only the multitouch run leaves a one-start ticket for the preload. */
-function prepareMultitouchTrial(enable) {
-    var name = 'carplay', rec = current(name);
-
-    if (!process.getuid || process.getuid() !== 0) {
-        throw new Error('the multitouch trial requires root');
-    }
-
-    if (!rec || !rec.proven || rec.trial || !armed(name, rec)) {
-        throw new Error('the Maps on cluster patch must already be armed and proven');
-    }
-
-    var stock = fs.readFileSync(TARGETS[name].target);
-
-    if (stock.length !== 3484912 || sha256(stock) !== 'ddb33e33161387c6479c391684b3d019b0de54ecfcee8d6877eca94aa62f3e50') {
-        throw new Error('unsupported factory CarPlay binary for multitouch');
-    }
-
-    var props = unitProps(TARGETS[name].unit), ids = props && uidOf(props.user);
-
-    if (!ids || !Number.isInteger(ids.uid) || !Number.isInteger(ids.gid)) {
-        throw new Error('cannot identify the CarPlay service user');
-    }
-
-    var run = fs.lstatSync(RUN_DIR);
-
-    if (!run.isDirectory() || run.uid !== 0 || (run.mode & 0o022)) {
-        throw new Error('unsafe preload runtime directory');
-    }
-
-    var stat;
-
-    try {
-        stat = fs.lstatSync(MULTITOUCH_DIR);
-    } catch (e) {
-        if (e.code !== 'ENOENT') {
-            throw e;
-        }
-
-        if (!enable) {
-            return null;
-        }
-
-        fs.mkdirSync(MULTITOUCH_DIR, 0o700);
-        stat = fs.lstatSync(MULTITOUCH_DIR);
-    }
-
-    if (!stat.isDirectory() || (stat.uid !== 0 && stat.uid !== ids.uid) || (stat.mode & 0o077)) {
-        throw new Error('unsafe multitouch trial directory');
-    }
-
-    var marker = path.join(MULTITOUCH_DIR, patchId(rec));
-
-    // Both runs clear any ticket left by an interrupted request while the
-    // caller holds the lock shared by patch and recovery operations.
-    try {
-        fs.unlinkSync(marker);
-    } catch (e) {
-        if (e.code !== 'ENOENT') {
-            throw e;
-        }
-    }
-
-    if (!enable) {
-        return null;
-    }
-
-    fs.chownSync(MULTITOUCH_DIR, ids.uid, ids.gid);
-    fs.closeSync(fs.openSync(marker, 'wx', 0o400));
-
-    return marker;
-}
-
 /* The next start runs stock: the env file goes first. Never throws;
  * false when it could not be removed. */
 function disarm(name) {
@@ -604,7 +529,6 @@ function memState(name, pid, planText) {
 module.exports = {
     TARGETS: TARGETS, paths: paths, readRecord: readRecord, current: current, kind: kind, describes: describes, update: update,
     makePlan: makePlan, refusal: refusal, refusalConflict: refusalConflict, armError: armError, adopt: adopt, planFailed: planFailed, buildOf: buildOf, disable: disable, remove: remove, arm: arm, armed: armed, disarm: disarm, result: result, memState: memState,
-    prepareMultitouchTrial: prepareMultitouchTrial,
     patchId: patchId, runningId: runningId, runsCurrent: runsCurrent, parsePlan: parsePlan, parseShow: parseShow,
     LIB: LIB, RUN_DIR: RUN_DIR,
 };

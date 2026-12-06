@@ -1,12 +1,10 @@
 """Exercise the shared Maps and multitouch loader on a generated ELF fixture."""
 
-import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
-import time
 
 from elftools.elf.elffile import ELFFile
 
@@ -38,8 +36,11 @@ def fixture_sites():
 
 touch, register, maps, stock_touch, alternate_touch, publish_start, publish_update = fixture_sites()
 
+notes = subprocess.check_output(['readelf', '-n', str(target)], universal_newlines=True)
+build_id = next(line.split()[-1] for line in notes.splitlines() if 'Build ID:' in line)
 if sys.argv[1] == 'profile':
-    output = []
+    output = ['static const unsigned char touch_build[] = {{{}}};'.format(
+        ', '.join(hex(byte) for byte in bytes.fromhex(build_id)))]
 
     for name, (_, offset, stock) in [('touch', touch), ('register', register),
                                      ('publish_start', publish_start), ('publish_update', publish_update)]:
@@ -52,96 +53,77 @@ if sys.argv[1] == 'profile':
     sys.exit(0)
 
 
-notes = subprocess.check_output(['readelf', '-n', str(target)], universal_newlines=True)
-build_id = next(line.split()[-1] for line in notes.splitlines() if 'Build ID:' in line)
 plan = out / 'carplay.plan'
 result = out / 'carplay.result'
+touch_status = out / 'carplay-touch.result'
 original = target.read_bytes()
-marker_dir = out / 'carplay.multitouch'
-marker_dir.mkdir(exist_ok=True)
 invocation = 'f' * 32
-receipt = marker_dir / ('run-' + invocation)
 
 
 def use_plan(address, stock, replacement):
     text = 'wocplan 1\nbuild-id {}\nedit map {:x} {:02x} {:02x}\nend 1\n'.format(build_id, address, stock, replacement)
     plan.write_text(text)
 
-    return hashlib.sha256(text.encode()).hexdigest()
 
-
-def run(identity, expected, executable=target, maps_applied=True, invocation_id=invocation):
+def run(expected, executable=target, maps_applied=True, maps=True, touch_enabled=True,
+        invocation_id=invocation, expected_touch_status=None):
     result.write_text('')
+    touch_status.write_text('')
     env = os.environ.copy()
-    env.update(LD_PRELOAD=str(out / 'libwocpatch-multitouch.so'), WOC_PATCH_PLAN=str(plan),
-               WOC_PATCH_RESULT=str(result), WOC_PATCH_ID=identity, INVOCATION_ID=invocation_id)
+    env.update(LD_PRELOAD=str(out / 'libwocpatch-multitouch.so'), INVOCATION_ID=invocation_id)
+    if maps:
+        env.update(WOC_PATCH_PLAN=str(plan), WOC_PATCH_RESULT=str(result))
+    if touch_enabled:
+        env['WOC_TOUCH_RESULT'] = str(touch_status)
     child = subprocess.run([str(executable)], env=env, universal_newlines=True,
-                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-    assert child.stdout.strip() == expected, (expected, child.stdout, child.stderr)
-    status = json.loads(result.read_text())
-    assert status['edits'] == (['map'] if maps_applied else [])
-    assert status['applied'] == maps_applied
-    trial = expected.startswith('multitouch')
-    assert status.get('multitouch', False) == trial
-    for event in ('trial supplied the 129-byte two-contact HID descriptor',
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert child.returncode == 0 and child.stdout.strip() == expected, (expected, child.stdout, child.stderr)
+    multitouch = expected.startswith('multitouch')
+    if maps:
+        status = json.loads(result.read_text())
+        assert status['edits'] == (['map'] if maps_applied else [])
+        assert status['applied'] == maps_applied
+        assert status.get('multitouch', False) == multitouch
+    else:
+        assert result.read_text() == ''
+    if expected_touch_status:
+        status = json.loads(touch_status.read_text())
+        assert status['run'] == invocation_id and status['state'] == expected_touch_status
+    else:
+        assert touch_status.read_text() == ''
+    for event in ('supplied the 129-byte two-contact HID descriptor',
                   'descriptor published to the touch-report connection',
                   'descriptor publication rejected by the local SDK', 'reporter received a touch frame',
                   'reporter received multiple contacts', 'report accepted by the local SDK',
                   'report rejected by the local SDK (0xffffffd6)'):
-        assert child.stderr.count('wocpatch: multitouch ' + event) == int(trial), child.stderr
+        assert child.stderr.count('wocpatch: multitouch ' + event) == int(multitouch), child.stderr
 
 
-identity = use_plan(maps[0], 7, 8)
-marker = marker_dir / identity
-for path in (marker, receipt):
-    if path.exists():
-        path.unlink()
-run(identity, 'stock map=8')
-marker.touch()
-run(identity, 'stock map=8', invocation_id='')
-assert marker.exists()
-run('1' * 64, 'stock map=8')
-assert marker.exists()
-stale = time.time() - 120
-os.utime(str(marker), (stale, stale))
-run(identity, 'stock map=8')
-assert marker.exists()
-marker.touch()
-run(identity, 'multitouch map=8')
-assert not marker.exists()
-assert receipt.exists()
-run(identity, 'stock map=8')
+use_plan(maps[0], 7, 8)
+run('stock map=8', touch_enabled=False)
+run('stock map=8', invocation_id='')
+run('multitouch map=8', expected_touch_status='descriptor-refused')
+run('multitouch map=7', maps=False, expected_touch_status='descriptor-refused')
+run('stock map=7', maps=False, touch_enabled=False)
 
-# A changed plan can coexist if it touches a different region.
-identity = use_plan(maps[0], 7, 9)
-marker = marker_dir / identity
-marker.touch()
-run(identity, 'multitouch map=9')
-assert not marker.exists()
+use_plan(maps[0], 7, 9)
+run('multitouch map=9', expected_touch_status='descriptor-refused')
 
-# A stock-byte mismatch disables the trial while the Maps edit still works.
+# A stock-byte mismatch disables the touch hooks while the Maps edit still works.
 changed = bytearray(original)
 changed[touch[1] + 1:touch[1] + 5] = (alternate_touch[0] - touch[0] - 5).to_bytes(4, 'little', signed=True)
 copy = out / 'multitouch-changed'
 copy.write_bytes(changed)
 copy.chmod(0o755)
-marker.touch()
-run(identity, 'stock map=9', copy)
-assert not marker.exists() and not receipt.exists()
+run('stock map=9', copy, expected_touch_status='hooks-refused')
+run('stock map=7', copy, maps=False, expected_touch_status='hooks-refused')
 
 # Refuse an overlap with the branch or the preserved factory routine.
 for address, _, stock in (touch, stock_touch, publish_start, publish_update):
-    identity = use_plan(address, stock[0], stock[0])
-    marker = marker_dir / identity
-    marker.touch()
-    run(identity, 'stock map=7')
-    assert not marker.exists() and not receipt.exists()
+    use_plan(address, stock[0], stock[0])
+    run('stock map=7', expected_touch_status='hooks-refused')
 
-# A build-matching plan with an invalid edit still consumes the trial.
-identity = use_plan(0xffffffff, 0x7f, 0)
-marker = marker_dir / identity
-marker.touch()
-run(identity, 'stock map=7', maps_applied=False)
-assert not marker.exists()
+use_plan(0xffffffff, 0x7f, 0)
+run('stock map=7', maps_applied=False, expected_touch_status='hooks-refused')
 assert target.read_bytes() == original
-print('PASS Maps-only fallback, overlap, plan identity, expiry and one-start multitouch trial')
+print('PASS standalone multitouch, combined Maps, factory touch, invocation status and hook refusal')

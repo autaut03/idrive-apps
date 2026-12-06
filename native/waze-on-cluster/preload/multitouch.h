@@ -26,8 +26,9 @@ typedef void register_hid_fn(void *, const void *, uint32_t, const struct descri
 typedef void touch_report_fn(void *, const struct touch_event *);
 typedef const void *get_info_fn(void *);
 typedef int publish_info_fn(void *, const void *);
+typedef void touch_status_fn(const char *);
 
-void mt_set_factory(touch_report_fn *report, register_hid_fn *registration, get_info_fn *info);
+void mt_set_factory(touch_report_fn *report, register_hid_fn *registration, get_info_fn *info, touch_status_fn *status);
 touch_report_fn mt_report;
 register_hid_fn mt_register;
 int mt_publish(void *wrapper, void *connection, publish_info_fn *publish);
