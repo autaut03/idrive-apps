@@ -16,6 +16,8 @@ enum {
     SLOT_BYTES = 6,
     REPORT_BYTES = CONTACTS * SLOT_BYTES,
     FACTORY_DESCRIPTOR_BYTES = 62,
+    FINGER_X_MAX = 39,
+    FINGER_Y_MAX = 52,
     SINK_CONNECTION = 0x18,
     SINK_LAST_CONTACT = 0x20,
     SINK_HAS_CONTACT = 0x2c,
@@ -330,12 +332,18 @@ void mt_report(void *sink, const struct touch_event *event)
     }
 }
 
-/* The AI-box-tested upstream HID layout uses two fixed transducer slots. */
+/* One logical finger. Set the 0..1 logical range before declaring the
+ * transducer index, so neither slot inherits the preceding Y range. */
 static const uint8_t finger[] = {
-    0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02, 0x05, 0x0d, 0x09, 0x38, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02,
-    0x09, 0x33, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, 0x75, 0x07, 0x95, 0x01,
-    0x81, 0x01, 0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81,
-    0x02, 0x09, 0x31, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, 0xc0,
+    0x05, 0x0d, 0x09, 0x22, 0xa1, 0x02,       // Digitizer, Finger, logical collection
+    0x15, 0x00, 0x25, 0x01,                   // Logical range for index and touch
+    0x09, 0x38, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, // Transducer index, 8 bits
+    0x09, 0x33, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, // Touch, 1 bit
+    0x75, 0x07, 0x95, 0x01, 0x81, 0x01,       // Padding, 7 bits
+    0x05, 0x01,                               // Generic Desktop
+    0x09, 0x30, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, // X
+    0x09, 0x31, 0x15, 0x00, 0x26, 0xff, 0x7f, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, // Y
+    0xc0,
 };
 
 void mt_register(void *control, const void *name, uint32_t country,
@@ -379,8 +387,8 @@ void mt_register(void *control, const void *name, uint32_t country,
 
     for (unsigned i = 0; i < CONTACTS; ++i) {
         memcpy(out, finger, sizeof finger);
-        put16(out + 41, width);
-        put16(out + 54, height);
+        put16(out + FINGER_X_MAX, width);
+        put16(out + FINGER_Y_MAX, height);
         out += sizeof finger;
     }
 
@@ -391,6 +399,6 @@ void mt_register(void *control, const void *name, uint32_t country,
     /* The upstream caller observed that factory registration copies the vector synchronously. */
     register_hid(control, name, country, &replacement, vid, pid, device_name, index);
     *receiver = (struct receiver){.connection = control, .width = width, .height = height};
-    log_once(&logged_multitouch, "wocpatch: multitouch trial supplied the two-contact HID descriptor\n");
+    log_once(&logged_multitouch, "wocpatch: multitouch trial supplied the 129-byte two-contact HID descriptor\n");
     pthread_mutex_unlock(&touch_lock);
 }

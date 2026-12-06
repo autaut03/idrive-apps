@@ -412,9 +412,9 @@ function arm(name, opts) {
     }
 }
 
-/* A local trial runs once alongside an already proven Maps patch. Pin the
- * ticket to the armed plan's identity and check the whole factory file. */
-function armMultitouchTrial() {
+/* Require the same proven Maps patch and factory file for both test runs.
+ * Only the multitouch run leaves a one-start ticket for the preload. */
+function prepareMultitouchTrial(enable) {
     var name = 'carplay', rec = current(name);
 
     if (!process.getuid || process.getuid() !== 0) {
@@ -443,26 +443,31 @@ function armMultitouchTrial() {
         throw new Error('unsafe preload runtime directory');
     }
 
+    var stat;
+
     try {
-        fs.mkdirSync(MULTITOUCH_DIR, 0o700);
+        stat = fs.lstatSync(MULTITOUCH_DIR);
     } catch (e) {
-        if (e.code !== 'EEXIST') {
+        if (e.code !== 'ENOENT') {
             throw e;
         }
-    }
 
-    var stat = fs.lstatSync(MULTITOUCH_DIR);
+        if (!enable) {
+            return null;
+        }
+
+        fs.mkdirSync(MULTITOUCH_DIR, 0o700);
+        stat = fs.lstatSync(MULTITOUCH_DIR);
+    }
 
     if (!stat.isDirectory() || (stat.uid !== 0 && stat.uid !== ids.uid) || (stat.mode & 0o077)) {
         throw new Error('unsafe multitouch trial directory');
     }
 
-    fs.chownSync(MULTITOUCH_DIR, ids.uid, ids.gid);
-
     var marker = path.join(MULTITOUCH_DIR, patchId(rec));
 
-    // Replace a ticket left by an interrupted request, while holding the same
-    // lock as the patch and recovery tools. Only the service can consume it.
+    // Both runs clear any ticket left by an interrupted request while the
+    // caller holds the lock shared by patch and recovery operations.
     try {
         fs.unlinkSync(marker);
     } catch (e) {
@@ -471,6 +476,11 @@ function armMultitouchTrial() {
         }
     }
 
+    if (!enable) {
+        return null;
+    }
+
+    fs.chownSync(MULTITOUCH_DIR, ids.uid, ids.gid);
     fs.closeSync(fs.openSync(marker, 'wx', 0o400));
 
     return marker;
@@ -594,7 +604,7 @@ function memState(name, pid, planText) {
 module.exports = {
     TARGETS: TARGETS, paths: paths, readRecord: readRecord, current: current, kind: kind, describes: describes, update: update,
     makePlan: makePlan, refusal: refusal, refusalConflict: refusalConflict, armError: armError, adopt: adopt, planFailed: planFailed, buildOf: buildOf, disable: disable, remove: remove, arm: arm, armed: armed, disarm: disarm, result: result, memState: memState,
-    armMultitouchTrial: armMultitouchTrial,
+    prepareMultitouchTrial: prepareMultitouchTrial,
     patchId: patchId, runningId: runningId, runsCurrent: runsCurrent, parsePlan: parsePlan, parseShow: parseShow,
     LIB: LIB, RUN_DIR: RUN_DIR,
 };

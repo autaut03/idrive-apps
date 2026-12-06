@@ -49,16 +49,21 @@ and requires a proven Maps on cluster patch and a systemd invocation ID.
 The preload checks for Maps edits in the touch and registration routines and
 uses the factory reporter whenever the receiver keeps its factory descriptor.
 
+While parked, run `patchd.js multitouch-trial --control` first to restart
+CarPlay with factory touch and Maps still active. Try a tap and swipe. Then
+run `patchd.js multitouch-trial` for the same restart with the two-contact
+descriptor, and compare taps, swipes and pinch-to-zoom in Apple Maps.
+
 A single CarPlay invocation claims the trial. Its receipt lets the watcher
 restart CarPlay with Maps alone after an in-boot trial crash and preserve
 the previous Maps crash count. A full head-unit reboot clears the receipt
 and follows the existing boot recovery rules.
 
 Vehicle validation still needs to confirm startup, pinch-to-zoom, ordinary
-taps and cluster map output with a directly connected iPhone. The command
-confirms hook installation. The first descriptor registration, input frames
-and local SDK send results appear in `journalctl -b -u carplay.service`
-under `wocpatch: multitouch`.
+taps and cluster map output with a directly connected iPhone. Each command
+prints the PID of the verified CarPlay process. The first descriptor
+registration, input frames and local SDK send results for the trial appear
+in `journalctl -b -u carplay.service` under `wocpatch: multitouch`.
 
 #### Store installation
 

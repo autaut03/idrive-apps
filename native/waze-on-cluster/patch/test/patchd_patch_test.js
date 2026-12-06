@@ -29,6 +29,7 @@
 
 var car = require('./head_unit_env.js');   /* a HIGH head unit, coded KI_KOMBI_VARIANT 7, for every patcher and patchd this runs */
 var record = require('../patch_record.js');
+var inmem = require('../inmem.js');
 var carplayProc = require('./carplay_proc.js');
 var earlier = require('./earlier_patcher.js');
 
@@ -112,12 +113,19 @@ fs.writeFileSync(path.join(BIN, 'systemctl'), '#!' + process.execPath + '\n' + [
     "    if (a.indexOf('Environment') >= 0) process.stdout.write('Environment=LD_PRELOAD=/usr/lib/libschedconfig.so.1\\n');",
     "    if (a.indexOf('User') >= 0) process.stdout.write('User=cia_13002\\n');",
     "}",
-    "else if (a[0] === 'show') { if (st.mode === 'nopid') proc.stop(P); var p = st.mode === 'nopid' ? 0 : st.pid; process.stdout.write('MainPID=' + p + '\\nInvocationID=inv-' + p + '\\nExecMainStartTimestampMonotonic=5\\n'); }",
+    "else if (a[0] === 'show') { if (st.mode === 'nopid') proc.stop(P); var p = st.mode === 'nopid' ? 0 : st.pid; var run = st.ticket ? p.toString(16).padStart(32, '0') : 'inv-' + p; process.stdout.write('MainPID=' + p + '\\nInvocationID=' + run + '\\nExecMainStartTimestampMonotonic=5\\n'); }",
     "else if (a[0] === 'start') {",
     "    if (st.mode === 'startfail') { proc.stop(P); process.stderr.write('Job for carplay.service failed.\\n'); process.exit(1); }",
     "    st.state = st.mode === 'inactive' ? 'failed' : 'active';",
+    "    if (st.ticket) { st.pid = st.nextPid; }",
     "    fs.writeFileSync(ST, JSON.stringify(st));",
     "    proc.start(P, st.pid, T, RUN);",
+    "    if (st.ticket && fs.existsSync(st.ticket)) {",
+    "        fs.renameSync(st.ticket, path.join(path.dirname(st.ticket), 'run-' + st.pid.toString(16).padStart(32, '0')));",
+    "        var result = path.join(RUN, 'carplay.result');",
+    "        var applied = JSON.parse(fs.readFileSync(result, 'utf8'));",
+    "        fs.writeFileSync(result, JSON.stringify(Object.assign(applied, { multitouch: true })));",
+    "    }",
     "} else if (a[0] === 'is-active') { process.stdout.write(st.state + '\\n'); process.exit(st.state === 'active' ? 0 : 3); }",
 ].join('\n') + '\n');
 fs.chmodSync(path.join(BIN, 'systemctl'), 0o755);
@@ -218,31 +226,32 @@ fs.writeFileSync(CRASH_HOOK, [
 
 var SOCK = path.join(dir, 'sock', 'patch.sock');
 setUnit('ok', 0);
+var patchdEnv = Object.assign({}, process.env, {
+    PATH: BIN + path.delimiter + process.env.PATH,
+    WOC_PATCH_SOCK: SOCK,
+    WOC_CARPLAY: TGT,
+    WOC_MOUNT: MOUNT,
+    WOC_PROC_MOUNTS: MOUNTS,
+    WOC_RESTART_POLL_MS: '20',
+    WOC_RECMGR_CONF: RECMGR,
+    WOC_CARPLAY_DROPIN: DROPIN,
+    WOC_RECMGR_AT_BOOT: path.join(dir, 'no-recmgr-at-boot.json'),
+    WOC_PROC_STAT: PROC_STAT,
+    WOC_BOOT_ID: path.join(dir, 'no-boot-id'),
+    WOC_CAPTURE_SOCK: path.join(dir, 'no-capture.sock'),
+    WOC_DLT_RECEIVE: path.join(dir, 'no-dlt-receive'),
+    WOC_DLT_RETRY_MS: '600000',
+    WOC_REBOOT_CMD: REBOOT,
+    WOC_STATE_DIR: STATE,
+    WOC_PRELOAD_DIR: RUN,
+    WOC_PRELOAD_LIB: LIB,
+    WOC_PASSWD: PASSWD,
+    WOC_REMOUNT_LOCK: path.join(dir, 'sock', 'remount.lock'),
+    WOC_PROC: PROC,
+    NODE_OPTIONS: '--require=' + CRASH_HOOK,
+});
 var patchd = cp.spawn(process.execPath, [PATCHD], {
-    env: Object.assign({}, process.env, {
-        PATH: BIN + path.delimiter + process.env.PATH,
-        WOC_PATCH_SOCK: SOCK,
-        WOC_CARPLAY: TGT,
-        WOC_MOUNT: MOUNT,
-        WOC_PROC_MOUNTS: MOUNTS,
-        WOC_RESTART_POLL_MS: '20',
-        WOC_RECMGR_CONF: RECMGR,
-        WOC_CARPLAY_DROPIN: DROPIN,
-        WOC_RECMGR_AT_BOOT: path.join(dir, 'no-recmgr-at-boot.json'),
-        WOC_PROC_STAT: PROC_STAT,
-        WOC_BOOT_ID: path.join(dir, 'no-boot-id'),
-        WOC_CAPTURE_SOCK: path.join(dir, 'no-capture.sock'),
-        WOC_DLT_RECEIVE: path.join(dir, 'no-dlt-receive'),
-        WOC_DLT_RETRY_MS: '600000',
-        WOC_REBOOT_CMD: REBOOT,
-        WOC_STATE_DIR: STATE,
-        WOC_PRELOAD_DIR: RUN,
-        WOC_PRELOAD_LIB: LIB,
-        WOC_PASSWD: PASSWD,
-        WOC_REMOUNT_LOCK: path.join(dir, 'sock', 'remount.lock'),
-        WOC_PROC: PROC,
-        NODE_OPTIONS: '--require=' + CRASH_HOOK,
-    }),
+    env: patchdEnv,
     stdio: ['ignore', 'pipe', 'inherit'],
 });
 var patchdLog = '';
@@ -295,6 +304,49 @@ function rebootCmd(cmd) {
     });
 }
 function rebootCount() { return fs.readFileSync(REBOOTS, 'utf8').split('\n').filter(Boolean).length; }
+
+async function testMultitouchRestart(rec) {
+    if (process.getuid() !== 0 || rec.sha256 !== 'ddb33e33161387c6479c391684b3d019b0de54ecfcee8d6877eca94aa62f3e50') {
+        return;
+    }
+
+    var file = path.join(STATE, 'inmem-carplay.json');
+    var tickets = path.join(RUN, 'carplay.multitouch');
+    var ticket = path.join(tickets, inmem.patchId(rec));
+    var before = dummyCarplay(), control = dummyCarplay(), trial = dummyCarplay();
+    var traces = [];
+
+    fs.writeFileSync(file, JSON.stringify(Object.assign({}, rec, { proven: true, trial: false })) + '\n');
+    fs.mkdirSync(tickets, 0o700);
+    fs.writeFileSync(ticket, '', { mode: 0o400 });
+    newCalls();
+
+    for (var enable of [false, true]) {
+        var old = enable ? control : before;
+        var next = enable ? trial : control;
+        var args = enable ? [] : ['--control'];
+
+        fs.writeFileSync(SYSTEMD, JSON.stringify({ mode: 'ok', state: 'active', pid: old.pid, nextPid: next.pid, ticket: ticket }));
+        carplayStarts();
+
+        var output = await new Promise(function (resolve, reject) {
+            cp.execFile(process.execPath, [PATCHD, 'multitouch-trial'].concat(args), { env: patchdEnv }, function (err, stdout) {
+                if (err) { reject(err); } else { resolve(stdout); }
+            });
+        });
+        var receipt = path.join(tickets, 'run-' + next.pid.toString(16).padStart(32, '0'));
+        var result = libResult();
+
+        ok('multitouch ' + (enable ? 'trial' : 'control') + ': verified the new process and expected touch mode',
+            output.indexOf('PID ' + next.pid) >= 0 && result.pid === next.pid && result.applied && (result.multitouch === true) === enable &&
+            fs.existsSync(receipt) === enable && !fs.existsSync(ticket) && await diedWithin(old) === 'SIGKILL', output);
+        traces.push(newCalls());
+    }
+
+    ok('multitouch: control and trial use the same restart sequence', JSON.stringify(traces[0]) === JSON.stringify(traces[1]), JSON.stringify(traces));
+    trial.kill();
+    fs.writeFileSync(file, JSON.stringify(rec) + '\n');
+}
 
 async function main() {
     /* patchd's line once its socket takes connections (the file is there a moment before) */
@@ -366,6 +418,7 @@ async function main() {
     ok('status: carplay\'s memory holds the plan: patched, res 1088x480', r.state === 'patched' && r.mode === 'udp' && r.res === '1088x480' && !r.reason && !r.pending &&
         !r.carplay, JSON.stringify(r));
     ok('status: the plan\'s default safe area', r.safe === '504x368+286+72', JSON.stringify(r));
+    await testMultitouchRestart(rc);
 
     /* No main PID: an apply that needs a restart is an error, and carplay is
      * neither started nor restarted; its next start is armed. */

@@ -4,6 +4,7 @@
 
 Add an opt-in, one-start CarPlay multitouch trial on the supported factory build.
 Use zero-based contact indices in the trial, retry reports rejected by the local CarPlay SDK, and log the first registration and report results.
+Add a factory-touch control run and a two-contact descriptor with an explicit range for the contact indices.
 
 ## 0.14.31
 

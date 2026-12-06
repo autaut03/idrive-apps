@@ -10,7 +10,7 @@ extern register_hid_fn fixture_register;
 extern int fixture_map(void);
 
 static unsigned stock_touches;
-static uint8_t registered[133];
+static uint8_t registered[129];
 static size_t registered_size;
 static uint8_t reports[16][12];
 static size_t report_count;
@@ -85,6 +85,7 @@ int main(void)
 
     static const uint8_t tap[] = {0, 1, 0, 0, 100, 0, 1, 0, 0, 0, 0, 0};
     static const uint8_t expected[] = {0, 1, 0, 0, 100, 0, 1, 1, 0xe8, 3, 0xf4, 1};
+    static const uint8_t index_range[] = {0x15, 0x00, 0x25, 0x01, 0x09, 0x38};
 
     assert(report_count == 1 && !memcmp(reports[0], tap, sizeof tap));
     event.end = event.begin;
@@ -96,9 +97,12 @@ int main(void)
     fixture_touch(sink, &event);
 
     assert(registered_size == sizeof registered);
-    assert(registered[47] == 0xe8 && registered[48] == 3);
-    assert(registered[60] == 0xf4 && registered[61] == 1);
-    assert(registered[110] == 0xe8 && registered[123] == 0xf4);
+    assert(!memcmp(registered + 12, index_range, sizeof index_range));
+    assert(!memcmp(registered + 73, index_range, sizeof index_range));
+    assert(registered[45] == 0xe8 && registered[46] == 3);
+    assert(registered[58] == 0xf4 && registered[59] == 1);
+    assert(registered[106] == 0xe8 && registered[107] == 3);
+    assert(registered[119] == 0xf4 && registered[120] == 1);
     assert(report_count == 1 && !memcmp(reports[0], expected, sizeof expected));
     assert(sink[0x4a] == 1 && sink[0x2c] == 1);
     assert(!memcmp(sink + 0x20, contacts, sizeof contacts[0]));

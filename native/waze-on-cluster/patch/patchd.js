@@ -2945,12 +2945,12 @@ function main() {
     process.on('SIGINT', quit);
 }
 
-/* Experimental root command for a single parked CarPlay trial. Reuse the
- * service's restart guard and the same lock as the normal patch actions. */
-function multitouchTrial() {
+/* Compare two parked CarPlay starts under the same guard and Maps patch. */
+function multitouchTrial(args) {
+    var enable = args.length === 0;
     var marker;
 
-    function finish(err) {
+    function finish(err, pid) {
         if (marker) {
             unlinkQuiet(marker);
         }
@@ -2964,7 +2964,15 @@ function multitouchTrial() {
             return;
         }
 
-        process.stdout.write('CarPlay restarted with the multitouch hooks active\n');
+        var touch = enable ? 'the multitouch hooks active' : 'factory touch';
+
+        process.stdout.write('CarPlay restarted with ' + touch + ' (PID ' + pid + ')\n');
+    }
+
+    if (!enable && (args.length !== 1 || args[0] !== '--control')) {
+        finish(new Error('usage: patchd.js multitouch-trial [--control]'));
+
+        return;
     }
 
     if (!process.getuid || process.getuid() !== 0) {
@@ -2988,7 +2996,7 @@ function multitouchTrial() {
             }
 
             try {
-                marker = inmem.armMultitouchTrial();
+                marker = inmem.prepareMultitouchTrial(enable);
             } catch (e) {
                 finish(e);
 
@@ -3004,9 +3012,11 @@ function multitouchTrial() {
 
                 afterStart(CP, 'apply', function (pid, mem) {
                     var result = inmem.result(CP.name);
-                    var ok = mem === 'patched' && result && result.pid === pid && result.multitouch === true;
+                    var ok = mem === 'patched' && result && result.pid === pid && result.applied === true &&
+                             (result.multitouch === true) === enable;
+                    var expected = enable ? 'multitouch with Maps' : 'factory touch with Maps';
 
-                    finish(ok ? null : new Error('the restarted CarPlay did not confirm both patches'));
+                    finish(ok ? null : new Error('the restarted CarPlay did not confirm ' + expected), pid);
                 }, 0, undefined, true);
             }, true);
         });
@@ -3014,5 +3024,5 @@ function multitouchTrial() {
 }
 
 if (process.argv[2] === 'activate' || process.argv[2] === 'deactivate') oneShot(process.argv[2]);
-else if (process.argv[2] === 'multitouch-trial') multitouchTrial();
+else if (process.argv[2] === 'multitouch-trial') multitouchTrial(process.argv.slice(3));
 else main();
