@@ -14,7 +14,6 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const crypto = require('crypto');
 const keeper = require('./keeper.js');
 const tmp = require('./tmp.js');
 
@@ -26,7 +25,7 @@ async function until(fn, ms, what) {
 
 /* A seeded generator, so every run feeds the same journal. */
 let seed = 7;
-function rnd(n) { seed = (seed * 1103515245 + 12345) & 0x7fffffff; return seed % n; }
+function rnd(n) { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return Math.floor(seed / 0x80000000 * n); }
 function pick(list) { return list[rnd(list.length)]; }
 
 const T0 = Date.UTC(2026, 10, 3, 7) * 1000;
@@ -73,7 +72,7 @@ function journal(n, liveOnly) {
         }
     }
     for (let k = 0; k < n; k++) {
-        const r = rnd(20);
+        const r = k % 20;
         const unit = pick(UNITS), ident = unit.replace(/\.service$/, '');
         if (r === 0) out.push(entry({ _TRANSPORT: 'kernel', MESSAGE: rnd(3) ? pick(KERNEL_NOISE) : rnd(2) ? pick(FAILS) : words(5) }));
         else if (r === 1) out.push(entry({ _PID: '1', _SYSTEMD_UNIT: 'init.scope', UNIT: pick(UNITS.concat(OTHER_UNITS)), SYSLOG_IDENTIFIER: 'systemd',
@@ -83,7 +82,7 @@ function journal(n, liveOnly) {
         else if (r === 3) out.push(entry({ _SYSTEMD_UNIT: unit, SYSLOG_IDENTIFIER: ident, _PID: '42', MESSAGE: pick(TRIGGERS) }));
         else if (r === 4) out.push(entry({ _SYSTEMD_UNIT: unit, SYSLOG_IDENTIFIER: ident, _PID: '7', MESSAGE: 'line one\r\nline two\n\nthree ' + words(3) }));
         else if (r === 5) {
-            const b = Buffer.concat([Buffer.from('bin '), crypto.randomBytes(0), Buffer.from([0xff, 0xc3, 0x28, 0xe2, 0x82, 0x41, 0xf0, 0x9f, 0x92, 0xa5, 0xed, 0xa0, 0x80, 0x0a, 0x7a])]);
+            const b = Buffer.concat([Buffer.from('bin '), Buffer.from([0xff, 0xc3, 0x28, 0xe2, 0x82, 0x41, 0xf0, 0x9f, 0x92, 0xa5, 0xed, 0xa0, 0x80, 0x0a, 0x7a])]);
             out.push(entry({ _SYSTEMD_UNIT: unit, SYSLOG_IDENTIFIER: [0x63, 0x70], _PID: '8', MESSAGE: Array.from(b) }));
         } else if (r === 6) {
             /* past LINE_MAX, a multi-byte character across the cut */
@@ -93,6 +92,15 @@ function journal(n, liveOnly) {
         else if (r === 8) out.push(entry({ UNIT: 'hmi.service', _PID: '1', SYSLOG_IDENTIFIER: 'systemd', MESSAGE: 'hmi.service: Failed with result \'timeout\'.' }));
         else if (r === 9) out.push(Object.assign(entry({ _SYSTEMD_UNIT: unit, MESSAGE: 'no time' }), { __REALTIME_TIMESTAMP: undefined }));
         else out.push(entry({ _SYSTEMD_UNIT: unit, SYSLOG_IDENTIFIER: ident, _PID: String(100 + rnd(900)), MESSAGE: 'I ' + ident + ': ' + words(1 + rnd(8)) }));
+    }
+    if (n) {
+        const jk = require('../journal_keep.js');
+        assert(out.some(e => NOISE.includes(e.MESSAGE) && !jk.format(e).tool), 'generated service noise');
+        const candidates = out.filter(e => TRIGGERS.includes(e.MESSAGE));
+        assert(candidates.some(jk.trigger) && candidates.some(e => !jk.trigger(e)), 'generated triggers and near misses');
+        assert(out.some(e => typeof e.MESSAGE === 'string' && e.MESSAGE.includes('日本語💥') &&
+            jk.format(e).line.toString().endsWith('\ufffd\n')), 'generated line cut within a multibyte character');
+        assert(out.some(e => e._SYSTEMD_UNIT && !e._PID && /^no pid /.test(e.MESSAGE)), 'generated service line without PID');
     }
     return out.map((e) => JSON.stringify(e));
 }
@@ -128,6 +136,11 @@ async function service(impl, backlog, live, inRam) {
         { mode: 0o755 });
     const env = Object.assign({}, process.env, { WOC_JOURNAL_DIR: ram, WOC_JOURNAL_KEPT: kept, WOC_JOURNALCTL: ctl, WOC_JOURNAL_FLUSH_MS: '50',
         WOC_JOURNAL_KEEP_DELAY_MS: '200', WOC_JOURNAL_KEEP_AFTER_MS: '100000', WOC_JOURNAL_KEEP_GAP_MS: '100000', WOC_JOURNAL_LOAD_MS: '600000' });
+    if (!fs.existsSync('/proc/self/stat')) {
+        env.WOC_PROC = path.join(d, 'proc');
+        fs.mkdirSync(path.join(env.WOC_PROC, '7'), { recursive: true });
+        fs.writeFileSync(path.join(env.WOC_PROC, '7/stat'), '7 (woc-journal) S ' + '0 '.repeat(18) + '123\n');
+    }
     const c = impl.command([]);
     const child = require('child_process').spawn(c.file, c.args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '';
@@ -144,8 +157,16 @@ async function service(impl, backlog, live, inRam) {
     return { d, ram, kept, out };
 }
 
+/* The journal's files; the native keeper's samples (samples.log, sampler.rs),
+ * which journal_keep.js does not keep, are left out. */
+function journalFiles(d) {
+    const f = files(d);
+    Object.keys(f).filter((n) => /^samples\.log/.test(n)).forEach((n) => { delete f[n]; });
+    return f;
+}
+
 function sameFiles(a, b, what) {
-    const fa = files(a), fb = files(b);
+    const fa = journalFiles(a), fb = journalFiles(b);
     assert.deepStrictEqual(Object.keys(fb), Object.keys(fa), what + ': the same files');
     for (const n of Object.keys(fa)) {
         if (!fa[n].equals(fb[n])) {
@@ -169,6 +190,7 @@ function sameKept(a, b, what) {
 }
 
 const tests = [];
+const skipParity = Symbol('native keeper required');
 function test(name, fn) { tests.push({ name, fn }); }
 
 test('this boot so far and live lines: the same lines in the same files, the same failure and stop kept', async (impls) => {
@@ -180,10 +202,12 @@ test('this boot so far and live lines: the same lines in the same files, the sam
     if (runs.length < 2) return;
     sameFiles(runs[0].ram, runs[1].ram, 'RAM');
     sameKept(runs[0].kept, runs[1].kept, '/var/opt');
+    const samples = (files(runs[1].ram)['samples.log'] || Buffer.alloc(0)).toString('utf8');
+    assert(/^\d{4}-\d\d-\d\dT[\d:.]+Z (# proc woc-journal\/\d+ found|dt=\d+ took=\d+ )/m.test(samples), 'the native keeper samples: ' + samples.slice(0, 400));
 });
 
 test('a restart: only what follows the newest line kept, over the other keeper\'s files too', async (impls) => {
-    if (impls.length < 2) return;
+    if (impls.length < 2) return skipParity;
     seed = 11; i = 0;
     const first = journal(400), l1 = JSON.stringify(entry({ _SYSTEMD_UNIT: 'waze-on-cluster.service', SYSLOG_IDENTIFIER: 'woc', _PID: '3', MESSAGE: 'INCIDENT before the restart' }));
     const more = journal(200, true), l2 = JSON.stringify(entry({ _SYSTEMD_UNIT: 'cluster-render.service', SYSLOG_IDENTIFIER: 'cr', _PID: '5', MESSAGE: 'INCIDENT after the restart' }));
@@ -206,7 +230,7 @@ test('a restart: only what follows the newest line kept, over the other keeper\'
  * and the drops counted, may differ by what each run's own time can have
  * refilled, and everything else must be the same. */
 test('a live flood past the tools\' share: the same lines kept and the drops counted', async (impls) => {
-    if (impls.length < 2) return;
+    if (impls.length < 2) return skipParity;
     const jk = require('../journal_keep.js'), FIT = jk.RATE / 2 / jk.LINE_MAX, N = FIT + 12;
     seed = 5; i = 0;
     const backlog = journal(0);
@@ -239,6 +263,24 @@ test('a live flood past the tools\' share: the same lines kept and the drops cou
     });
 });
 
+test('journal input limit counts bytes through the last character before the newline', async (impls) => {
+    const record = (message) => JSON.stringify(entry({ _SYSTEMD_UNIT: 'waze-on-cluster.service', MESSAGE: message }));
+    const atLimit = record('limit ' + 'x'.repeat(2000)).padEnd(65536);
+    const beyond = record('oversize é').padEnd(65536);
+    const backlog = [atLimit, beyond, ' '.repeat(100000) + record('suffix'), record('next')];
+    const live = [record('INCIDENT after input')];
+    for (const impl of impls) {
+        const r = await service(impl, backlog, live);
+        const lines = fs.readFileSync(path.join(r.ram, 'journal.log'), 'utf8').split('\n');
+        assert(lines[0].includes(': limit '));
+        assert.strictEqual(Buffer.byteLength(lines[0]) + 1, 1024);
+        assert.strictEqual(lines.length, 4, impl.name);
+        assert(lines[1].endsWith(': next'));
+        assert(lines[2].endsWith(': INCIDENT after input'));
+        assert.strictEqual(lines[3], '');
+    }
+});
+
 test('keep shutdown over the same files: the same file kept, condensed, windowed and cut alike', async (impls) => {
     seed = 3;
     const base = tmp.dir(), lines = [];
@@ -268,7 +310,7 @@ test('keep shutdown over the same files: the same file kept, condensed, windowed
         fs.writeFileSync(path.join(kept, 'journal-20261101T000000Z-shutdown-2.log'), 'old');
         fs.writeFileSync(path.join(kept, 'other.txt'), 'kept');
         const env = Object.assign({}, process.env, { WOC_JOURNAL_DIR: ram, WOC_JOURNAL_KEPT: kept });
-        const r = keeper.implementations().find((x) => x.name === impl.name).command(['keep', 'shutdown']);
+        const r = impl.command(['keep', 'shutdown']);
         const res = require('child_process').spawnSync(r.file, r.args, { env, encoding: 'utf8' });
         assert.strictEqual(res.status, 0, impl.name + ': ' + res.stderr);
         assert(/^journal-keep: kept journal-\d{8}T\d{6}Z-shutdown\.log$/.test(res.stdout.trim()), impl.name + ': ' + res.stdout);
@@ -304,11 +346,22 @@ test('keep with nothing to keep, an empty ring, a link in place of a file: the s
 
 (async function main() {
     const impls = keeper.implementations();
-    if (impls.length < 2) console.log('note: WOC_JOURNAL_KEEPER unset: journal_keep.js only');
-    let failed = 0;
-    for (const t of tests.filter((x) => !process.env.TEST_ONLY || x.name.indexOf(process.env.TEST_ONLY) >= 0)) {
-        try { await t.fn(impls); console.log('ok   ' + t.name); } catch (e) { failed++; console.log('FAIL ' + t.name + '\n     ' + (e && e.stack)); }
+    const only = process.env.TEST_ONLY;
+    const selected = tests.filter(t => !only || t.name.includes(only));
+    if (!selected.length) { console.error('No tests matched TEST_ONLY=' + only); process.exit(1); }
+    if (impls.length < 2) console.log('SKIP native comparisons (WOC_JOURNAL_KEEPER unset)');
+    let failed = 0, skipped = 0;
+    for (const t of selected) {
+        try {
+            if (await t.fn(impls) === skipParity) {
+                skipped++;
+                console.log('SKIP ' + t.name + ' (requires WOC_JOURNAL_KEEPER)');
+            } else {
+                console.log((impls.length < 2 ? 'ok   JS only: ' : 'ok   ') + t.name);
+            }
+        } catch (e) { failed++; console.log('FAIL ' + t.name + '\n     ' + (e && e.stack)); }
     }
-    console.log(failed ? failed + ' failed' : 'journal_keep_native: all passed');
+    const ran = selected.length - skipped;
+    console.log(`${ran - failed}/${ran} passed, ${skipped} skipped`);
     process.exit(failed ? 1 : 0);
 })();

@@ -20,6 +20,8 @@
  *   node patch/test/recovery_test.js
  */
 const assert = require('assert');
+/* The environment as given, for the processes running shares of the tests. */
+const GIVEN_ENV = Object.assign({}, process.env);
 const headUnit = require('./head_unit_env.js');
 const fs = require('fs');
 const path = require('path');
@@ -61,7 +63,7 @@ const inmem = require('../inmem.js');
 const earlier = require('./earlier_patcher.js');
 const watcher = require('./watcher.js');
 const IP = inmem.paths('carplay');
-const { Recovery, THRESHOLD, RESTORE_BOUND_MS, BOOT_BOUND_MS } = recovery;
+const { Recovery, THRESHOLD, RESTORE_BOUND_MS } = recovery;
 
 const PATCH = path.join(__dirname, '..');
 const RECOVERY_PATH = path.join(PATCH, 'recovery.js');
@@ -88,16 +90,7 @@ function clock(wallBase) {
     return fn;
 }
 
-/* A synthetic binary (no ELF, so no build-id): its original, and a patch of
- * a few bytes, the size of one of ours. */
-function synthetic(seed, size) {
-    const original = crypto.createHash('sha512').update(seed).digest();
-    const out = Buffer.alloc(size || 65536);
-    for (let i = 0; i < out.length; i++) out[i] = original[i % original.length] ^ (i & 0xff);
-    const patched = Buffer.from(out);
-    [100, 2000, 30000].forEach((o) => { patched[o] ^= 0xff; });
-    return { original: out, patched };
-}
+const synthetic = watcher.synthetic;
 const CONF = { original: Buffer.from('{"SCREENS":{"KOMBI_DISPLAY":{"DENSITY":160}}}\n'), patched: Buffer.from('{"SCREENS":{"KOMBI_DISPLAY":{"DENSITY":180}}}\n') };
 
 /* A backup as the patchers write it: the original and its record. */
@@ -116,7 +109,7 @@ function writeInmem(fields) {
 }
 function clearInmem() {
     fs.readdirSync(INMEM_DIR).forEach((f) => { try { fs.unlinkSync(path.join(INMEM_DIR, f)); } catch (e) {} });
-    cp.execFileSync('rm', ['-rf', RUN_DIR]);
+    fs.rmSync(RUN_DIR, { recursive: true, force: true });
 }
 const armedNow = () => fs.existsSync(IP.env);
 
@@ -150,7 +143,7 @@ function makeWorld(opts) {
             Object.assign(s, { pid: 0, state: 'inactive', result: 'success', code, status });
         };
         /* The head unit goes down: /run (this boot's arming) with it. */
-        s.down = () => { s.alive.clear(); Object.assign(s, { run: '', pid: 0, state: 'inactive', result: 'success' }); if (name === 'carplay') cp.execFileSync('rm', ['-rf', RUN_DIR]); };
+        s.down = () => { s.alive.clear(); Object.assign(s, { run: '', pid: 0, state: 'inactive', result: 'success' }); if (name === 'carplay') fs.rmSync(RUN_DIR, { recursive: true, force: true }); };
     });
     /* What the service runs at its next start: the patch (in its file, or
      * the original with this boot's start armed) or the original. */
@@ -214,6 +207,21 @@ function makeWorld(opts) {
         log: (l) => w.logs.push(l),
     }, extra || {}));
     w.state = (name) => readJson(T[name].state);
+    if (opts.memory && process.env.WOC_SCANS) {
+        // A new boot step and watcher share only serialized state. Keep the
+        // real store for persistence, concurrency, error and restore tests.
+        const open = w.recovery, states = new Map();
+        w.recovery = (name, boot, extra) => {
+            const r = open(name, boot, extra);
+            r._readState = () => {
+                if (!states.has(name)) throw Object.assign(Error('no state'), { code: 'ENOENT' });
+                return states.get(name);
+            };
+            r._writeState = (_, text) => states.set(name, text);
+            return r;
+        };
+        w.state = name => states.has(name) ? JSON.parse(states.get(name)) : null;
+    }
     /* The patch's record, the fields the tests read: carplay's in memory
      * while one is there, else the file's (patch_record.js). */
     w.rec = (name) => {
@@ -255,7 +263,9 @@ async function bootUp(w, bootId, names) {
 
 /* shutdown_mark.sh as var-opt-ro.service runs it at an NSM shutdown of boot:
  * each service's state as systemctl shows it (running | failed | stopped |
- * null, unreadable), and, when crash, the restart recmgr asked for. */
+ * null, unreadable), and, when crash, the restart recmgr asked for.
+ * systemctl's answers go to RAM (WOC_RUN_DIR here), never the state folder
+ * on flash. */
 function nsmShutdown(w, boot, states, crash, up) {
     const started = '\\nExecMainStartTimestampMonotonic=1234567';
     const d = w.dir, show = { running: 'ActiveState=active\\nResult=success' + started, failed: 'ActiveState=failed\\nResult=core-dump\\nExecMainCode=3\\nExecMainStatus=11' + started,
@@ -265,13 +275,20 @@ function nsmShutdown(w, boot, states, crash, up) {
     fs.writeFileSync(path.join(d, 'uptime'), (up || 20) + '.00 50.00\n');
     fs.writeFileSync(path.join(d, 'stat'), 'cpu 1 2 3\nbtime ' + Math.floor(Date.now() / 1000 - (up || 20)) + '\n');
     const unit = (u, s) => u + ') ' + (s ? 'printf "' + show[s] + '\\n"' : 'exit 1') + ' ;;';
-    fs.writeFileSync(path.join(d, 'systemctl'), '#!/bin/sh\ncase "$2" in\n' + unit('carplay.service', states.carplay) + '\n' + unit('aapd.service', states.aapd) + '\nesac\n', { mode: 0o755 });
+    const run = path.join(d, 'run'), where = path.join(d, 'where');
+    fs.mkdirSync(run, { recursive: true });
+    try { fs.unlinkSync(where); } catch (e) {}
+    fs.writeFileSync(path.join(d, 'systemctl'), '#!/bin/sh\no=$(readlink /proc/$$/fd/1 2>/dev/null) && echo "$o" >> ' + where + '\ncase "$2" in\n' + unit('carplay.service', states.carplay) + '\n' + unit('aapd.service', states.aapd) + '\nesac\n', { mode: 0o755 });
     const info = path.join(d, 'sin', 'recmgr', 'restartInfo.xml');
     if (crash) fs.writeFileSync(info, '<restartInfo/>\n'); else try { fs.unlinkSync(info); } catch (e) {}
     const r = cp.spawnSync('sh', [MARK_SH], { env: Object.assign({}, process.env, { WOC_STATE_DIR: path.join(d, 'var'), WOC_BOOT_ID: path.join(d, 'boot_id'),
         WOC_SYSTEMCTL: path.join(d, 'systemctl'), WOC_MARK_WAIT: '2', WOC_SIN_DIR: path.join(d, 'sin'), WOC_UPTIME: path.join(d, 'uptime'),
-        WOC_PROC_STAT: path.join(d, 'stat') }), stdio: 'ignore' });
+        WOC_PROC_STAT: path.join(d, 'stat'), WOC_RUN_DIR: run }), stdio: 'ignore' });
     assert.strictEqual(r.status, 0);
+    if (fs.existsSync('/proc/self/fd/1')) {
+        const outs = fs.readFileSync(where, 'utf8').trim().split('\n');
+        assert(outs.length === 2 && outs.every((o) => o.indexOf(run + path.sep) === 0) && fs.readdirSync(run).length === 0, outs.join(' '));
+    }
     /* recmgr deletes its restart record when it starts at the next boot. */
     try { fs.unlinkSync(info); } catch (e) {}
     Object.keys(w.svc).forEach((n) => w.svc[n].down());
@@ -312,6 +329,33 @@ async function loop(w, name, kind, end, max, names) {
 }
 
 /* ---- thresholds ---- */
+
+test('a clock tick either side of one healthy minute separates a crash loop from short trips', async () => {
+    for (const ms of [59999, 60000, 60001]) {
+        const w = makeWorld({ memory: true });
+        w.runs = true;
+        w.install('carplay', 'proven');
+        const { watcher } = await bootUp(w, 'A');
+        w.now.advance(ms);
+        await tick(watcher);
+        END.powerCut(w);
+        await bootUp(w, 'B');
+        assert.strictEqual(w.state('carplay').unknown, ms < 60000 ? 1 : 0, String(ms));
+    }
+});
+
+test('restore limits distinguish service crashes, missing shutdown records and unwriteable state', () => {
+    for (const [kind, limit] of [['proven', 5], ['unproven', 3]]) {
+        let st = { fails: 0, unknown: 0 };
+        for (let i = 1; i <= 2 * limit; i++) {
+            st = recovery.tally(st, {}, {});
+            assert.strictEqual(recovery.restoreReason(st, kind, 1, true), i === 2 * limit ? 'boot' : null);
+        }
+        const crash = recovery.tally({ fails: 0, unknown: 0 }, {}, { state: 'failed' });
+        assert.strictEqual(recovery.restoreReason({ fails: crash.fails, prev: crash }, kind, 1, true), 'crash');
+        assert.strictEqual(recovery.restoreReason({ fails: 0 }, kind, 1, false), 'boot');
+    }
+});
 
 /* aapd's own crash restores at once, whatever the patch (crashThreshold). */
 for (const name of ['carplay', 'aapd']) {
@@ -362,7 +406,7 @@ test('a process runs a file by its exe, or by mapping it (a translator such as R
     } finally {
         delete process.env.WOC_PROC;
         delete require.cache[require.resolve('../remount_lock.js')];
-        cp.execFileSync('rm', ['-rf', dir]);
+        fs.rmSync(dir, { recursive: true, force: true });
     }
 });
 
@@ -583,16 +627,21 @@ test('a switch-off after the healthy window, every boot, never restores, even un
     assert.strictEqual(w.state('carplay').fails, 0);
 });
 
+async function checkUnknownBoot(kind, at, end) {
+    const w = makeWorld();
+    assert.strictEqual(await loop(w, 'carplay', kind, end, 12), at, kind + ': a loop that leaves no record is still caught');
+    const x = makeWorld();
+    x.install('carplay', kind);
+    await bootUp(x, 'A');
+    end(x, 'A');
+    assert.strictEqual((await bootUp(x, 'B')).step.action, 'armed', kind + ': one restores nothing');
+    assert.deepStrictEqual([x.state('carplay').fails, x.state('carplay').unknown], [0, 1]);
+    return x;
+}
+
 test('a shutdown within the healthy window with no restart record is a boot with no record: a loop whose records are missed is still caught', async () => {
     for (const [kind, at] of [['unproven', 7], ['proven', 11]]) {
-        const w = makeWorld();
-        assert.strictEqual(await loop(w, 'carplay', kind, END.shortOff, 12), at, kind);
-        const x = makeWorld();
-        x.install('carplay', kind);
-        await bootUp(x, 'A');
-        END.shortOff(x, 'A');
-        assert.strictEqual((await bootUp(x, 'B')).step.action, 'armed', kind + ': one restores nothing');
-        assert.deepStrictEqual([x.state('carplay').fails, x.state('carplay').unknown], [0, 1]);
+        await checkUnknownBoot(kind, at, END.shortOff);
     }
 });
 
@@ -672,14 +721,7 @@ test('the Store\'s restarts (the deploy tool\'s restart-requested) never count, 
 
 test('a boot that ends with no record is unknown: one restores nothing, two in a row count one failure', async () => {
     for (const [kind, at] of [['unproven', 7], ['proven', 11]]) {
-        const w = makeWorld();
-        assert.strictEqual(await loop(w, 'carplay', kind, END.powerCut, 12), at, kind + ': a loop that leaves no record is still caught');
-        const x = makeWorld();
-        x.install('carplay', kind);
-        await bootUp(x, 'A');
-        END.powerCut(x);
-        assert.strictEqual((await bootUp(x, 'B')).step.action, 'armed', kind + ': one power cut restores nothing');
-        assert.deepStrictEqual([x.state('carplay').fails, x.state('carplay').unknown], [0, 1]);
+        const x = await checkUnknownBoot(kind, at, END.powerCut);
         END.switchOff(x, 'B');
         await bootUp(x, 'C');
         END.powerCut(x);
@@ -709,19 +751,16 @@ test('with no shutdown mark, a restart record written after this boot started, o
     for (const where of ['this boot', 'future']) {
         const w = makeWorld();
         w.install('carplay', 'unproven');
-        const info = path.join(w.dir, 'sin', 'recmgr', 'restartInfo.xml'), stat = path.join(w.dir, 'stat');
+        const info = path.join(w.dir, 'sin', 'recmgr', 'restartInfo.xml');
         await bootUp(w, 'A');
         END.powerCut(w);
+        w.now.advance(10000);
+        w.bootAt = where === 'future' ? null : w.now.wall() - 5000;
+        const t = (w.now.wall() + (where === 'future' ? 600000 : -2000)) / 1000;
         fs.writeFileSync(info, '<x/>');
-        if (where === 'future') { const t = Date.now() / 1000 + 600; fs.utimesSync(info, t, t); }
-        fs.writeFileSync(stat, 'btime ' + Math.floor(Date.now() / 1000 - (where === 'future' ? 30 : 0) - 1) + '\n');
-        const was = process.env.WOC_PROC_STAT;
-        process.env.WOC_PROC_STAT = stat;
-        try {
-            if (where === 'this boot') { const t = Date.now() / 1000 + 0.5; fs.utimesSync(info, t, t); fs.writeFileSync(stat, 'btime ' + Math.floor(Date.now() / 1000 - 2) + '\n'); }
-            const { step } = await bootUp(w, 'B');
-            assert.deepStrictEqual([step.action, w.state('carplay').unknown], ['armed', 1], where);
-        } finally { process.env.WOC_PROC_STAT = was; }
+        fs.utimesSync(info, t, t);
+        const { step } = await bootUp(w, 'B');
+        assert.deepStrictEqual([step.action, w.state('carplay').unknown], ['armed', 1], where);
     }
 });
 
@@ -803,29 +842,17 @@ async function runFor(w, boot, runMs, end) {
     return step.action;
 }
 
-/* The head unit off for ms; the next boot starts then, by the wall clock. */
-function offFor(w, ms) {
-    w.now.advance(ms);
-    w.bootAt = w.now.wall();
-}
-
-/* Boots of runMs each, ended as end does, each followed by offMs off: the
- * boot at which the patch was turned off, or 0 within max. */
-async function trips(w, kind, runMs, end, offMs, max) {
-    w.install('carplay', kind);
-    for (let i = 1; i <= max; i++) {
-        if (await runFor(w, 'boot-' + i, runMs, end) === 'restored') return i;
-        offFor(w, offMs);
-    }
-    return 0;
-}
-
 test('trips that run healthy and end with no record never turn the patch off, whatever the time off or the clock', async () => {
     for (const kind of ['proven', 'unproven']) {
         for (const [what, offMs, wallBase] of [['3 hours off', 3 * 3600000], ['30 s off', 30000], ['a clock before 2025', 30000, Date.UTC(2023, 7, 18)]]) {
-            const w = makeWorld({ wallBase });
+            const w = makeWorld({ wallBase, memory: true });
             w.runs = true;
-            assert.strictEqual(await trips(w, kind, 2 * 60000, END.powerCut, offMs, 8), 0, kind + ', ' + what + ': 2-minute trips');
+            w.install('carplay', kind);
+            for (let i = 1; i <= 8; i++) {
+                assert.strictEqual(await runFor(w, 'boot-' + i, 2 * 60000, END.powerCut), 'armed', kind + ', ' + what + ': trip ' + i);
+                w.now.advance(offMs);
+                w.bootAt = w.now.wall();
+            }
             assert.strictEqual((await bootUp(w, 'last')).step.action, 'armed', kind + ', ' + what + ': still on');
             assert.deepStrictEqual([w.state('carplay').fails, w.state('carplay').unknown], [0, 0], kind + ', ' + what + ': nothing counted');
             assert(/\(ran healthy; ended with no record\)$/.test(w.state('carplay').log.slice(-1)[0]), w.state('carplay').log.slice(-1)[0]);
@@ -1252,7 +1279,7 @@ test('recmgr\'s crash table read at the count only for a healthy start that ende
 
 test('recmgrCrashKey reads recmgr\'s newest crash key with sqlite3, read-only; a missing or unreadable table is null', () => {
     const has = cp.spawnSync('sqlite3', ['-version'], { stdio: 'ignore' });
-    if (has.error || has.status !== 0) { process.stdout.write('     (skipped: no sqlite3)\n'); return; }
+    if (has.error || has.status !== 0) return { skip: 'no sqlite3' };
     const d = fs.mkdtempSync(path.join(ROOT, 'db-')), db = path.join(d, 'recmgr_stats.db');
     cp.execFileSync('sqlite3', [db, 'CREATE TABLE Crash(CrashKey INTEGER PRIMARY KEY AUTOINCREMENT, Timestamp DATETIME, AppID INTEGER, UserID VARCHAR (7), CrashID VARCHAR (256), LC INTEGER);']);
     assert.strictEqual(recovery.recmgrCrashKey(db), 0, 'an empty table');
@@ -1285,7 +1312,7 @@ test('the state keeps a log of how each start was counted and of the restore, th
     assert.strictEqual((await bootUp(w, 'crash-8')).step.action, 'restored');
     log = w.state('carplay').log;
     assert(/boot boot-3 mark "running crash ran up 20"; healthy: failed 0 -> 1, no record 0 -> 0 \(ended in a restart for a crash\)$/.test(log[2]), log[2]);
-    assert(/^\S+Z boot crash-8 .*: carplay: boot crash-7 mark "running crash ran up 20"; ran: failed 4 -> 5/.test(log[6]), log[6]);
+    assert(/^\S+Z boot crash-8(?: up \d+ s)?: carplay: boot crash-7 mark "running crash ran up 20"; ran: failed 4 -> 5/.test(log[6]), log[6]);
     assert(/carplay: patch turned off after 5 failed starts or crashes$/.test(log[7]), log[7]);
     const st = JSON.parse(fs.readFileSync(w.T.carplay.state, 'utf8'));
     st.log = Array.from({ length: 40 }, (x, i) => 'old ' + i);
@@ -1309,21 +1336,18 @@ test('the state keeps a log of how each start was counted and of the restore, th
 
 test('the newest release reads and writes a state this version left, log and all, and counts its starts', async () => {
     const tags = require('./release_tags.js');
-    if (tags.list() === null) { process.stdout.write('     (skipped: not in a git checkout)\n'); return; }
-    tags.fetch('waze-on-cluster@*');
+    if (tags.list() === null) return { skip: 'not in a git checkout' };
+    if (!process.env.WOC_HISTORY) tags.fetch('waze-on-cluster@*');
     const list = tags.list();
     /* the newest release that keeps no log */
     const rels = list.filter((t) => /^waze-on-cluster@\d+\.\d+\.\d+$/.test(t)).sort((a, b) => {
         const x = a.split('@')[1].split('.').map(Number), y = b.split('@')[1].split('.').map(Number);
         return x[0] - y[0] || x[1] - y[1] || x[2] - y[2];
     }).reverse();
-    let d = null, newest = null;
-    for (const tag of rels) {
-        const dir = fs.mkdtempSync(path.join(ROOT, 'rel-'));
-        cp.execSync('git archive "' + tag + '" native/waze-on-cluster/patch | tar -x -C "' + dir + '" --strip-components=3', { cwd: path.join(PATCH, '..', '..', '..') });
-        if (!/LOG_MAX/.test(fs.readFileSync(path.join(dir, 'recovery.js'), 'utf8'))) { d = dir; newest = tag; break; }
-    }
-    assert(d, 'a release without the log');
+    const scripts = require('./history.js').batch(rels.map(tag => tag + ':native/waze-on-cluster/patch/recovery.js'));
+    const newest = rels.find((tag, i) => scripts[i] !== null && !/LOG_MAX/.test(scripts[i]));
+    assert(newest, 'a release without the log');
+    const d = earlier.dir(newest);
     const w = makeWorld();
     w.runs = true;
     w.install('carplay', 'proven');
@@ -1344,7 +1368,7 @@ test('the newest release reads and writes a state this version left, log and all
 });
 
 test('a plan still to make is made again only for the build it was for: after a car software update the service runs as it ships', async () => {
-    if (!fs.existsSync(CARPLAY_BIN)) { console.log('     (skipped: CARPLAY_BIN not set)'); return; }
+    if (!fs.existsSync(CARPLAY_BIN)) return { skip: 'CARPLAY_BIN not set' };
     makeWorld();
     const bin = fs.readFileSync(CARPLAY_BIN);
     fs.writeFileSync(CARPLAY, bin, { mode: 0o755 });
@@ -1368,7 +1392,7 @@ test('a plan still to make is made again only for the build it was for: after a 
 });
 
 test('a plan still to make waits for a readable coding at the boot step, and the watcher plans it whatever the coding reads', async () => {
-    if (!fs.existsSync(CARPLAY_BIN)) { console.log('     (skipped: CARPLAY_BIN not set)'); return; }
+    if (!fs.existsSync(CARPLAY_BIN)) return { skip: 'CARPLAY_BIN not set' };
     makeWorld();
     fs.writeFileSync(CARPLAY, fs.readFileSync(CARPLAY_BIN), { mode: 0o755 });
     const args = ['--panel', 'high'];
@@ -1395,7 +1419,7 @@ test('a plan still to make waits for a readable coding at the boot step, and the
 const moved = (name) => new Promise((resolve) => recovery.codingMoved(name, resolve));
 
 test('the boot step waits for a coding published late, and a passing rewrite of the folder turns nothing off: a plan made for high_4_1 is planned again once the folder names another cluster', async () => {
-    if (!fs.existsSync(CARPLAY_BIN)) { console.log('     (skipped: CARPLAY_BIN not set)'); return; }
+    if (!fs.existsSync(CARPLAY_BIN)) return { skip: 'CARPLAY_BIN not set' };
     makeWorld();
     fs.writeFileSync(CARPLAY, fs.readFileSync(CARPLAY_BIN), { mode: 0o755 });
     try {
@@ -1433,7 +1457,7 @@ test('the boot step waits for a coding published late, and a passing rewrite of 
 });
 
 test('a plan records the coding it was made for; one made for another coding than the car reads is planned again for it, which refuses a coding the patch is not made for', async () => {
-    if (!fs.existsSync(CARPLAY_BIN)) { console.log('     (skipped: CARPLAY_BIN not set)'); return; }
+    if (!fs.existsSync(CARPLAY_BIN)) return { skip: 'CARPLAY_BIN not set' };
     makeWorld();
     fs.writeFileSync(CARPLAY, fs.readFileSync(CARPLAY_BIN), { mode: 0o755 });
     const args = ['--panel', 'high'];
@@ -1580,7 +1604,6 @@ test('both patched: a failure no record explains counts for both; a crash of one
     const b = await bootUp(w, 'B', ['carplay', 'aapd']);
     assert.deepStrictEqual([b.steps.carplay.action, b.steps.aapd.action], ['restored', 'armed'], 'each at its own threshold');
     assert.strictEqual(w.state('aapd').fails, 1);
-    w.events.length = 0;
 
     const x = makeWorld();
     x.install('carplay', 'proven');
@@ -1666,12 +1689,9 @@ test('recovery under umask 077 sets 0755 even with a restrictive temporary file 
     const file = w.T.carplay.target, owner = fs.statSync(file);
     fs.chmodSync(file, 0o700);
     fs.writeFileSync(file + '.woc-tmp', 'interrupted restore', { mode: 0o600 });
-    const mask = process.umask(0o077);
-    try {
-        await new Promise((res) => recovery.restoreTarget(w.T.carplay, true, 1, (err, outcome) => {
-            assert.ifError(err); assert.strictEqual(outcome, 'restored'); res();
-        }));
-    } finally { process.umask(mask); }
+    await underUmask077(() => new Promise((res) => recovery.restoreTarget(w.T.carplay, true, 1, (err, outcome) => {
+        assert.ifError(err); assert.strictEqual(outcome, 'restored'); res();
+    })));
     const after = fs.statSync(file);
     assert.strictEqual(after.mode & 0o7777, 0o755);
     assert.strictEqual(after.uid, owner.uid);
@@ -1777,13 +1797,11 @@ test('the aapd restore under umask 077 writes aapd 0755 and aapd.conf 0644 over 
     assert(ro());
 });
 
-test('the real boot step under umask 077 repairs an original carplay at 0700 before carplay starts', () => {
+test('the real boot step under umask 077 repairs an original carplay at 0700 before carplay starts', async () => {
     const w = makeWorld();
     w.install('carplay', 'file-original');
     fs.chmodSync(w.T.carplay.target, 0o700);
-    const mask = process.umask(0o077);
-    let r;
-    try { r = runBootStep(w, 'carplay', 'A'); } finally { process.umask(mask); }
+    const r = await underUmask077(() => runBootStep(w, 'carplay', 'A'));
     assert.strictEqual(r.status, 0, r.stdout + r.stderr);
     assert(/carplay boot check: idle, mode and owner set on 1 file/.test(r.stdout), r.stdout);
     assert.strictEqual(fs.statSync(w.T.carplay.target).mode & 0o7777, 0o755);
@@ -1881,7 +1899,7 @@ test('the restore defers to patchd\'s remount lock, and the boot step waits for 
 
 /* A process runs file: a fake /proc/<pid>/exe holding its inode. */
 function runs(pid, file) { fs.mkdirSync(path.join(ROOT, 'proc', pid)); fs.linkSync(file, path.join(ROOT, 'proc', pid, 'exe')); }
-function noProcs() { fs.readdirSync(path.join(ROOT, 'proc')).forEach((p) => cp.execFileSync('rm', ['-rf', path.join(ROOT, 'proc', p)])); }
+function noProcs() { fs.readdirSync(path.join(ROOT, 'proc')).forEach((p) => fs.rmSync(path.join(ROOT, 'proc', p), { recursive: true, force: true })); }
 
 test('the patched binary a process runs stays linked so / can go read-only; the watcher links it always', async () => {
     for (const [onlyIfRunning, running] of [[true, true], [false, false], [true, false]]) {
@@ -2325,7 +2343,7 @@ test('systemctl is asked every 60 s while the service\'s main PID is in /proc, e
     assert.strictEqual(probes, 1, 'a new run found within 5 s');
 });
 
-test('the state is read for a run\'s healthy minute until it is settled, then not again in that run', async () => {
+test('a failed confirmation is retried and a saved one avoids state reads for the next 30 seconds', async () => {
     const w = makeWorld();
     w.runs = true;
     w.install('carplay', 'proven');
@@ -2347,7 +2365,7 @@ test('the state is read for a run\'s healthy minute until it is settled, then no
     assert.strictEqual(w.state('carplay').arm.confirmed, true);
     loads = 0;
     for (let i = 0; i < 30; i++) { w.now.advance(1000); await tick(watcher); }
-    assert.strictEqual(loads, 0, 'saved: no more reads this run');
+    assert.strictEqual(loads, 0, 'saved: no reads for 30 seconds');
     w.svc.carplay.crashes();
     await tick(watcher);
     w.svc.carplay.starts();
@@ -2458,7 +2476,9 @@ function runMark(show, opts) {
     fs.writeFileSync(path.join(dir, 'uptime'), (opts.uptime || '125.50') + ' 300.00\n');
     fs.writeFileSync(path.join(dir, 'stat'), 'cpu 1 2 3\nbtime ' + Math.floor(Date.now() / 1000 - parseFloat(opts.uptime || '125.50')) + '\n');
     const sc = path.join(dir, 'systemctl');
-    fs.writeFileSync(sc, '#!/bin/sh\n' + (show === null ? 'exit 1\n' : show === 'hang' ? 'exec sleep 30\n' : 'printf "%s\\n" "' + show.join('" "') + '"\n'), { mode: 0o755 });
+    const hang = 'trap "" TERM\nexec sleep 30\n';
+    const slow = opts.hang ? 'if [ "$2" = "' + opts.hang + '" ]; then\n' + hang + 'fi\n' : '';
+    fs.writeFileSync(sc, '#!/bin/sh\n' + slow + (show === null ? 'exit 1\n' : show === 'hang' ? hang : 'printf "%s\\n" "' + show.join('" "') + '"\n'), { mode: 0o755 });
     const state = path.join(dir, 'state');
     if (!opts.noDir) fs.mkdirSync(state);
     const sin = path.join(dir, 'sin');
@@ -2469,11 +2489,14 @@ function runMark(show, opts) {
         fs.writeFileSync(f, '<x/>');
         if (i.ageS) { const t = Date.now() / 1000 - i.ageS; fs.utimesSync(f, t, t); }
     });
-    const t0 = Date.now();
-    const r = cp.spawnSync('sh', [MARK_SH], { env: Object.assign({}, process.env, { WOC_STATE_DIR: state, WOC_BOOT_ID: path.join(dir, 'boot_id'),
-        WOC_SYSTEMCTL: sc, WOC_MARK_WAIT: '1', WOC_SIN_DIR: sin, WOC_UPTIME: path.join(dir, 'uptime'), WOC_PROC_STAT: path.join(dir, 'stat') }), stdio: 'ignore' });
+    const t0 = process.hrtime();
+    const r = cp.spawnSync('sh', [MARK_SH], { env: Object.assign({}, process.env, { WOC_STATE_DIR: state, WOC_BOOT_ID: path.join(dir, 'boot_id'), WOC_RUN_DIR: dir,
+        WOC_SYSTEMCTL: sc, WOC_MARK_WAIT: '', WOC_SIN_DIR: sin, WOC_UPTIME: path.join(dir, 'uptime'), WOC_PROC_STAT: path.join(dir, 'stat') }), stdio: 'ignore' });
     const read = (f) => { try { return fs.readFileSync(path.join(state, f), 'utf8'); } catch (e) { return null; } };
-    if (opts.ms) opts.ms.v = Date.now() - t0;
+    if (opts.ms) {
+        const elapsed = process.hrtime(t0);
+        opts.ms.v = elapsed[0] * 1000 + elapsed[1] / 1e6;
+    }
     return { status: r.status, mark: read('shutdown'), aa: read('shutdown-aapd') };
 }
 
@@ -2488,8 +2511,10 @@ test('shutdown_mark.sh records running, failed or stopped, and nothing it cannot
     assert.deepStrictEqual(runMark(null), { status: 0, mark: null, aa: null });
     assert.deepStrictEqual(runMark(up, { noDir: true }), { status: 0, mark: null, aa: null });
     const ms = {};
-    assert.strictEqual(runMark('hang', { ms }).mark, null, 'a hung systemctl writes nothing');
-    assert(ms.v < 5000, 'and holds the remount up WAIT seconds at most: ' + ms.v);
+    assert.deepStrictEqual(runMark('hang', { ms }), { status: 0, mark: null, aa: null });
+    assert(ms.v < 950, 'both hung queries share one half-second wait: ' + ms.v);
+    assert.deepStrictEqual(runMark(up, { hang: 'carplay.service' }), { status: 0, mark: null, aa: 'boot-X running up 125\n' });
+    assert.deepStrictEqual(runMark(up, { hang: 'aapd.service' }), { status: 0, mark: 'boot-X running up 125\n', aa: null });
 });
 
 test('shutdown_mark.sh adds crash for a restart recmgr or crashhandler asked for this boot, not for an older record', () => {
@@ -2505,14 +2530,14 @@ test('shutdown_mark.sh adds crash for a restart recmgr or crashhandler asked for
 
 /* ---- the boot step as the unit runs it ---- */
 
-function runBootStep(w, name, bootId, env) {
+function runBootStep(w, name, bootId, env, repeat) {
     fs.writeFileSync(path.join(w.dir, 'boot_id'), bootId + '\n');
     const t0 = Date.now();
-    const r = cp.spawnSync(process.execPath, [RECOVERY_PATH, 'boot', name], {
-        env: Object.assign({}, process.env, { WOC_CARPLAY: w.T.carplay.target, WOC_AAPD: w.T.aapd.target, WOC_AAPD_CONF: w.T.aapd.files[1],
-            WOC_RECOVERY_STATE: w.T.carplay.state, WOC_PATCH_SOCK: path.join(w.dir, 'shm', 'patch.sock'), WOC_BOOT_ID: path.join(w.dir, 'boot_id') }, env || {}),
-        encoding: 'utf8', timeout: 60000,
-    });
+    const vars = Object.assign({}, process.env, { WOC_CARPLAY: w.T.carplay.target, WOC_AAPD: w.T.aapd.target, WOC_AAPD_CONF: w.T.aapd.files[1],
+        WOC_RECOVERY_STATE: w.T.carplay.state, WOC_PATCH_SOCK: path.join(w.dir, 'shm', 'patch.sock'), WOC_BOOT_ID: path.join(w.dir, 'boot_id') }, env || {});
+    const r = repeat && process.env.WOC_SCANS && !require('./fast_cli.js').first(RECOVERY_PATH, repeat)
+        ? require('./hook_worker.js')({ boot: name }, vars, 60000)
+        : cp.spawnSync(process.execPath, [RECOVERY_PATH, 'boot', name], { env: vars, encoding: 'utf8', timeout: 60000 });
     r.ms = Date.now() - t0;
     r.own = Number((/ in (\d+) ms,/.exec(r.stdout) || [])[1]);
     return r;
@@ -2558,6 +2583,11 @@ function bootStepAsync(w, name, bootId, during) {
     if (during) during();
     return new Promise((resolve) => child.on('exit', (code) => resolve({ code, out, ms: Date.now() - t0 })));
 }
+function preparePatch(argv, env) {
+    const r = require('./fast_cli.js').invoke(argv, env);
+    assert.strictEqual(r.code, 0, r.out);
+}
+
 test('the real boot step waits for a cluster coding not published yet only with an enabled plan, and compares it once it is there', async () => {
     try {
         let w = makeWorld();
@@ -2588,17 +2618,30 @@ test('the real boot step waits for a cluster coding not published yet only with 
     } finally { headUnit.coding(7); clearInmem(); }
 });
 
+/* Reading the binary fails here (mode 000), so a decision made without it
+ * is the proof that the step does not read it. The time bound catches a
+ * wait: nothing in this world changes while the step runs and nothing else
+ * holds the state lock, so each wait the step can make (the cluster coding,
+ * BOOT_CODING_WAIT_MS, and its settle, a second as on the car; the coding a
+ * plan waits for, polled every second; the wall clock, CLOCK_WAIT_MS) ends
+ * at once or lasts a second or more. systemctl, which arming asks for
+ * carplay's unit, answers from a script and recmgr's records are the
+ * world's, so the time is the step's own: tens of milliseconds, more on a
+ * busy test runner. */
 test('the boot step decides from stat and small files: an unreadable binary is armed or left alone, in milliseconds', () => {
     for (const kind of ['unproven', 'original', 'none']) {
         const w = makeWorld();
         w.install('carplay', kind);
+        const sc = path.join(w.dir, 'systemctl');
+        fs.writeFileSync(sc, '#!/bin/sh\ncase "$*" in *Environment*) echo Environment=LD_PRELOAD=/usr/lib/libschedconfig.so.1;; esac\ncase "$*" in *User*) echo User=cia_13002;; esac\n', { mode: 0o755 });
         fs.chmodSync(w.T.carplay.target, 0o000);   /* reading it would fail */
         try {
-            const r = runBootStep(w, 'carplay', 'A');
+            const r = runBootStep(w, 'carplay', 'A', { WOC_SYSTEMCTL: sc, WOC_CODING_SETTLE_MS: '1000', WOC_SIN_DIR: path.join(w.dir, 'sin') });
             assert.strictEqual(r.status, 0, r.stdout + r.stderr);
             assert(new RegExp('carplay boot check: ' + (kind === 'unproven' ? 'armed \\(unproven patch, 0 failed\\)' : 'idle')).test(r.stdout), kind + ': ' + r.stdout);
-            assert(r.own < 100, kind + ': its own work took ' + r.own + ' ms');
-            console.log(`     (${kind}: boot step ${r.ms} ms in all, ${r.own} ms after node started)`);
+            assert.strictEqual(armedNow(), kind === 'unproven', kind + ': the next start armed: ' + r.stdout);
+            assert(r.own < 1000, kind + ': its own work took ' + r.own + ' ms');
+            console.log(`     (${kind}: boot step ${r.ms} ms in all, ${r.own} ms its own work)`);
         } finally { fs.chmodSync(w.T.carplay.target, 0o755); }
     }
 });
@@ -2701,7 +2744,7 @@ test('a backup without its record: restored when it is the proven build\'s shipp
     if (!fs.existsSync(CARPLAY_BIN) || !fs.existsSync(AAPD_BIN) || !fs.existsSync(AAPD_CONF)) { console.log('     (the proven builds skipped: CARPLAY_BIN, AAPD_BIN, AAPD_CONF not set)'); return synthetic; }
     const x = makeWorld(), tgt = x.T.carplay.target;
     fs.copyFileSync(CARPLAY_BIN, tgt);
-    cp.execFileSync(process.execPath, [earlier.scriptFor(['apply'], CARPLAY_PATCH), 'apply', '--panel', 'high', '--yes', '--target', tgt], { stdio: 'ignore' });
+    preparePatch([earlier.scriptFor(['apply'], CARPLAY_PATCH), 'apply', '--panel', 'high', '--yes', '--target', tgt]);
     fs.unlinkSync(tgt + '.woc-orig.json');
     aapdPatcher(x)(['apply', '--dpi', '170', '--yes']);
     fs.unlinkSync(x.T.aapd.target + '.woc-orig.json');
@@ -2718,10 +2761,10 @@ test('a backup without its record: restored when it is the proven build\'s shipp
 });
 
 test('a carplay backup whose record names another build-id is refused (the patcher\'s own check)', () => {
-    if (!fs.existsSync(CARPLAY_BIN)) { console.log('     (skipped: CARPLAY_BIN not set)'); return; }
+    if (!fs.existsSync(CARPLAY_BIN)) return { skip: 'CARPLAY_BIN not set' };
     const w = makeWorld(), tgt = w.T.carplay.target;
     fs.copyFileSync(CARPLAY_BIN, tgt);
-    cp.execFileSync(process.execPath, [earlier.script(), 'apply', '--panel', 'high', '--yes', '--target', tgt], { stdio: 'ignore' });
+    preparePatch([earlier.script(), 'apply', '--panel', 'high', '--yes', '--target', tgt]);
     const meta = JSON.parse(fs.readFileSync(tgt + '.woc-orig.json', 'utf8'));
     meta.buildId = '00' + meta.buildId.slice(2);
     fs.writeFileSync(tgt + '.woc-orig.json', JSON.stringify(meta));
@@ -2763,9 +2806,9 @@ function unprovenCarplay(buf) {
 }
 
 test('an earlier release\'s patch of carplay (its record on trial) is put back at the boot step at once, never proven; this version\'s revert records a healthy run, and the record goes with the backup', async () => {
-    if (!fs.existsSync(CARPLAY_BIN)) { console.log('     (skipped: CARPLAY_BIN not set)'); return; }
+    if (!fs.existsSync(CARPLAY_BIN)) return { skip: 'CARPLAY_BIN not set' };
     const w = makeWorld();
-    const tgt = w.T.carplay.target, patcher = (args) => cp.execFileSync(process.execPath, [earlier.scriptFor(args, CARPLAY_PATCH)].concat(args, ['--target', tgt]), { encoding: 'utf8' });
+    const tgt = w.T.carplay.target, patcher = (args) => preparePatch([earlier.scriptFor(args, CARPLAY_PATCH)].concat(args, ['--target', tgt]));
     fs.copyFileSync(CARPLAY_BIN, tgt);
     patcher(['apply', '--panel', 'high', '--yes']);
     assert.deepStrictEqual([record.current(tgt).patched, record.current(tgt).proven, record.current(tgt).trial], [true, false, true], 'the earlier release\'s first patch is on trial');
@@ -2798,12 +2841,12 @@ function aapdPatcher(w) {
     fs.copyFileSync(AAPD_BIN, w.T.aapd.target);
     fs.copyFileSync(AAPD_CONF, w.T.aapd.files[1]);
     /* an apply is an earlier release's (this version writes no patch) */
-    return (args) => cp.execFileSync(process.execPath, [earlier.aaScriptFor(args, AAPD_PATCH)].concat(args, ['--target', w.T.aapd.target, '--conf', w.T.aapd.files[1], '--coding', coding]),
-        { encoding: 'utf8', env: Object.assign({}, process.env, { WOC_DF: path.join(w.dir, 'df') }) });
+    return (args) => preparePatch([earlier.aaScriptFor(args, AAPD_PATCH)].concat(args, ['--target', w.T.aapd.target, '--conf', w.T.aapd.files[1], '--coding', coding]),
+        Object.assign({}, process.env, { WOC_DF: path.join(w.dir, 'df') }));
 }
 
 test('an earlier release\'s aapd patch is recorded (its proven build), and this version\'s revert records the put-back', () => {
-    if (!fs.existsSync(AAPD_BIN) || !fs.existsSync(AAPD_CONF)) { console.log('     (skipped: AAPD_BIN, AAPD_CONF not set)'); return; }
+    if (!fs.existsSync(AAPD_BIN) || !fs.existsSync(AAPD_CONF)) return { skip: 'AAPD_BIN, AAPD_CONF not set' };
     const w = makeWorld();
     const patcher = aapdPatcher(w);
     patcher(['apply', '--yes']);
@@ -2813,13 +2856,13 @@ test('an earlier release\'s aapd patch is recorded (its proven build), and this 
 });
 
 test('the real boot step puts back an earlier release\'s patch of a carplay copy and of an aapd copy at once, in about a second, byte for byte, no backup left, / read-only', () => {
-    if (!fs.existsSync(CARPLAY_BIN) || !fs.existsSync(AAPD_BIN) || !fs.existsSync(AAPD_CONF)) { console.log('     (skipped: CARPLAY_BIN, AAPD_BIN, AAPD_CONF not set)'); return; }
+    if (!fs.existsSync(CARPLAY_BIN) || !fs.existsSync(AAPD_BIN) || !fs.existsSync(AAPD_CONF)) return { skip: 'CARPLAY_BIN, AAPD_BIN, AAPD_CONF not set' };
     const w = makeWorld();
     const cpt = w.T.carplay.target;
     fs.writeFileSync(cpt, unprovenCarplay(fs.readFileSync(CARPLAY_BIN)));
     fs.chmodSync(cpt, 0o755);
     const unpatched = fs.readFileSync(cpt);
-    cp.execFileSync(process.execPath, [earlier.script(), 'apply', '--panel', 'high', '--unproven', '--yes', '--target', cpt], { stdio: 'ignore' });
+    preparePatch([earlier.script(), 'apply', '--panel', 'high', '--unproven', '--yes', '--target', cpt]);
     aapdPatcher(w)(['apply', '--dpi', '170', '--yes']);
     assert(!fs.readFileSync(w.T.aapd.target).equals(fs.readFileSync(AAPD_BIN)) && !fs.readFileSync(w.T.aapd.files[1]).equals(fs.readFileSync(AAPD_CONF)), 'both patched');
 
@@ -2844,7 +2887,7 @@ test('the real boot step puts back an earlier release\'s patch of a carplay copy
 
 for (const confLeft of [true, false]) test('the boot step over patchd\'s put-back of an earlier aapd patch cut short (aapd as it ships, ' +
     (confLeft ? 'aapd.conf still patched' : 'aapd.conf as it ships too') + ', our backups beside them, a record still to plan): put back, no backup left, the patch kept on', () => {
-    if (!fs.existsSync(AAPD_BIN) || !fs.existsSync(AAPD_CONF)) { console.log('     (skipped: AAPD_BIN, AAPD_CONF not set)'); return; }
+    if (!fs.existsSync(AAPD_BIN) || !fs.existsSync(AAPD_CONF)) return { skip: 'AAPD_BIN, AAPD_CONF not set' };
     const w = makeWorld();
     aapdPatcher(w)(['apply', '--dpi', '170', '--yes']);
     const target = w.T.aapd.target, conf = w.T.aapd.files[1];
@@ -2870,15 +2913,15 @@ for (const confLeft of [true, false]) test('the boot step over patchd\'s put-bac
 
 test('the boot step restores what an older release patched where the locator now refuses a site', () => {
     if (!fs.existsSync(CARPLAY_BIN) || sha(fs.readFileSync(CARPLAY_BIN)) !== 'ddb33e33161387c6479c391684b3d019b0de54ecfcee8d6877eca94aa62f3e50') {
-        console.log('     (skipped: carplay 22.28.3 not found)'); return;
+        return { skip: 'carplay 22.28.3 not found' };
     }
     require('./carplay_mutations.js')(fs.readFileSync(CARPLAY_BIN)).oldRelease().forEach((f) => {
         const w = makeWorld();
         fs.writeFileSync(w.T.carplay.target, f.patched);
         fs.chmodSync(w.T.carplay.target, 0o755);
         backup(w.T.carplay.target, f.original);
-        fs.writeFileSync(w.T.carplay.state, JSON.stringify({ fails: 1, unknown: 0, arm: { boot: 'A', patch: 'unknown', crashes: 1 } }));
-        const r = runBootStep(w, 'carplay', 'B');
+        fs.writeFileSync(w.T.carplay.state, JSON.stringify({ fails: THRESHOLD.unknown - 1, unknown: 0, arm: { boot: 'A', patch: 'unknown', crashes: 1 } }));
+        const r = runBootStep(w, 'carplay', 'B', null, 'old-release');
         assert(/carplay boot check: restored/.test(r.stdout), f.name + ': ' + r.stdout + r.stderr);
         assert(fs.readFileSync(w.T.carplay.target).equals(f.original), f.name + ': the original');
         assert(ro(), f.name);
@@ -2897,38 +2940,31 @@ test('a service systemd started in that boot ran, even when it died before the w
 
 /* ---- a head unit that refuses our parts ---- */
 
-test('a refused head unit: a patch of ours is restored before its service starts, whatever the count, no patcher run', async () => {
-    for (const [name, kind] of [['carplay', 'unproven'], ['carplay', 'proven'], ['carplay', 'file-proven'], ['carplay', 'unknown'], ['aapd', 'proven']]) {
+async function checkRefusedBoot(cases, refuse, restore, reason) {
+    for (const [name, kind] of cases) {
         const w = makeWorld();
         w.install(name, kind);
         fs.writeFileSync(w.T[name].state, JSON.stringify({ fails: 0, unknown: 0, arm: { boot: 'A', at: Date.now(), patch: kind.replace(/^file-/, ''), crashes: 0, ran: true, confirmed: true, clean: false } }));
-        headUnit.set(headUnit.NONE);
+        refuse();
         try {
             const { steps } = await bootUp(w, 'B', [name]);
             assert.strictEqual(steps[name].action, 'restored', name + ' ' + kind);
-        } finally { headUnit.set(headUnit.HIGH); }
-        assert(w.logs.some((l) => l === headUnit.REFUSED + '; restoring the original ' + name), w.logs.join('\n'));
+        } finally { restore(); }
+        assert(w.logs.some((l) => l === reason + '; restoring the original ' + name), w.logs.join('\n'));
         assert.deepStrictEqual(w.events.slice(-1), [name + '-start:original'], 'restored before it starts');
         assert.deepStrictEqual([w.state(name).fails, w.state(name).arm], [0, null], 'nothing armed');
         assert.strictEqual(w.rec(name).by, 'refused', 'not a restore after errors');
     }
+}
+
+test('a refused head unit: a patch of ours is restored before its service starts, whatever the count, no patcher run', async () => {
+    await checkRefusedBoot([['carplay', 'unproven'], ['carplay', 'proven'], ['carplay', 'file-proven'], ['carplay', 'unknown'], ['aapd', 'proven']],
+        () => headUnit.set(headUnit.NONE), () => headUnit.set(headUnit.HIGH), headUnit.REFUSED);
 });
 
 test('head-unit software without vsomeip 3: a patch of ours is restored before its service starts, as on any refused head unit', async () => {
     const NO3 = 'head unit: software without vsomeip 3 is not supported (no libvsomeip3.so.3)';
-    for (const [name, kind] of [['carplay', 'unproven'], ['aapd', 'proven']]) {
-        const w = makeWorld();
-        w.install(name, kind);
-        fs.writeFileSync(w.T[name].state, JSON.stringify({ fails: 0, unknown: 0, arm: { boot: 'A', at: Date.now(), patch: kind, crashes: 0, ran: true, confirmed: true, clean: false } }));
-        headUnit.vsomeip3(false);
-        try {
-            const { steps } = await bootUp(w, 'B', [name]);
-            assert.strictEqual(steps[name].action, 'restored', name + ' ' + kind);
-        } finally { headUnit.vsomeip3(true); }
-        assert(w.logs.some((l) => l === NO3 + '; restoring the original ' + name), w.logs.join('\n'));
-        assert.deepStrictEqual(w.events.slice(-1), [name + '-start:original'], 'restored before it starts');
-        assert.strictEqual(w.rec(name).by, 'refused', 'not a restore after errors');
-    }
+    await checkRefusedBoot([['carplay', 'unproven'], ['aapd', 'proven']], () => headUnit.vsomeip3(false), () => headUnit.vsomeip3(true), NO3);
 });
 
 test('a refused head unit: the original, no backup or an untrusted backup leave the binary and / alone; a deferred restore keeps the count', async () => {
@@ -3004,6 +3040,24 @@ test('remount lock: mutual exclusion, live PID protection, PID reuse detection, 
     delete require.cache[key];
     try {
         const lock = require('../remount_lock.js');
+        const write = fs.writeSync;
+        let fd;
+        try {
+            fs.writeSync = (f) => { fd = f; throw new Error('disk full'); };
+            assert.strictEqual(lock.tryAcquire(), false, 'failed lock write');
+        } finally { fs.writeSync = write; }
+        assert.throws(() => fs.fstatSync(fd), { code: 'EBADF' });
+        assert(!fs.existsSync(lockPath), 'failed write leaves the lock free');
+        try {
+            fs.writeSync = () => {
+                fs.unlinkSync(lockPath);
+                fs.closeSync(fs.openSync(lockPath, 'wx'));
+                return 0;
+            };
+            assert.strictEqual(lock.tryAcquire(), false, 'short lock write');
+        } finally { fs.writeSync = write; }
+        assert(fs.existsSync(lockPath), 'the next holder keeps its lock');
+        fs.unlinkSync(lockPath);
         assert.strictEqual(lock.tryAcquire(), true, 'first acquire');
         assert.strictEqual(lock.tryAcquire(), false, 'held: second acquire fails');
         /* A live holder PID is never broken on a wall-clock jump (old mtime). */
@@ -3035,7 +3089,8 @@ test('boot step unlocks state lock cleanly before exiting and does not load aapd
     w.install('carplay', 'unproven');
     const r = runBootStep(w, 'carplay', 'A');
     assert.strictEqual(r.status, 0, r.stdout + r.stderr);
-    assert(!fs.existsSync(w.T.carplay.state + '.lock'), 'no leaked state.lock after boot step');
+    assert(!fs.existsSync(w.T.carplay.stateLock), 'no leaked state lock after boot step');
+    assert(!fs.existsSync(w.T.carplay.state + '.lock'), 'no lock in the state directory');
     /* Verify requiring recovery.js + coding path does not eagerly load aapd_patch.js. */
     const check = cp.spawnSync(process.execPath, ['-e',
         'var r = require(' + JSON.stringify(RECOVERY_PATH) + '); ' +
@@ -3120,18 +3175,50 @@ test('the watcher service stays up without a patch to watch, and stops on SIGTER
     } finally { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); }
 });
 
-/* TEST_ONLY=<part of a name> runs only the tests it names. */
-const run = tests.filter((t) => !process.env.TEST_ONLY || t.name.indexOf(process.env.TEST_ONLY) >= 0);
+/* The parent gives each process a contiguous range to preserve output
+ * order. Keep the range out of the environment so a filtered invocation
+ * cannot populate the shared cache for the whole suite. */
+const PARTS = 6;
+const part = process.argv[2] === '--part' ? Number(process.argv[3]) : null;
+if (part !== null) assert(Number.isInteger(part) && part >= 0 && part < PARTS);
+const run = part === null
+    ? tests.filter(t => !process.env.TEST_ONLY || t.name.includes(process.env.TEST_ONLY))
+    : tests.slice(Math.floor(tests.length * part / PARTS), Math.floor(tests.length * (part + 1) / PARTS));
+
+async function parts() {
+    let failed = false;
+    const share = (i) => new Promise((resolve) => {
+        const c = cp.spawn(process.execPath, [__filename, '--part', String(i)], { env: GIVEN_ENV, stdio: ['ignore', 'pipe', 'pipe'] });
+        let out = '';
+        c.stdout.on('data', (d) => { out += d; });
+        c.stderr.on('data', (d) => { out += d; });
+        c.on('close', (code, signal) => resolve({ out, ok: code === 0, how: signal || code }));
+    });
+    for await (const [i, r] of require('./in_turn.js').inTurn([...Array(PARTS).keys()], share)) {
+        process.stdout.write(r.out);
+        if (!r.ok) { failed = true; console.log(`FAIL share ${i + 1} of ${PARTS} exited with ${r.how}`); }
+    }
+    process.exitCode = failed ? 1 : 0;
+}
 
 async function main() {
-    let failed = 0;
+    if (part === null && !process.env.TEST_ONLY) return parts();
+    let failed = 0, skipped = 0;
     try {
         for (const t of run) {
-            try { await t.fn(); console.log(`ok   ${t.name}`); }
-            catch (err) { failed++; console.log(`FAIL ${t.name}\n     ${err && err.stack}`); }
+            try {
+                const result = await t.fn();
+                if (result && result.skip) {
+                    skipped++;
+                    console.log(`SKIP ${t.name} (${result.skip})`);
+                } else {
+                    console.log(`ok   ${t.name}`);
+                }
+            } catch (err) { failed++; console.log(`FAIL ${t.name}\n     ${err && err.stack}`); }
         }
-    } finally { cp.execFileSync('rm', ['-rf', ROOT]); }
-    console.log(`${run.length - failed}/${run.length} passed`);
+    } finally { fs.rmSync(ROOT, { recursive: true, force: true }); }
+    const ran = run.length - skipped;
+    console.log(`${ran - failed}/${ran} passed, ${skipped} skipped`);
     process.exit(failed ? 1 : 0);
 }
 

@@ -39,6 +39,7 @@
 #include <vector>
 
 #include "config.h"
+#include "governor.h"
 #include "slots.h"
 
 namespace crs {
@@ -49,6 +50,11 @@ namespace crs {
 const uint64_t kWidgetCategory = 43100301;
 const uint64_t kWidgetContentFirst = 43202001, kWidgetContentLast = 43205000;
 const uint64_t kHeadUnitContentFirst = 43202020, kHeadUnitContentLast = 43202120;
+inline bool dynamic_widget_content(uint64_t content)
+{
+    return content >= kWidgetContentFirst && content <= kWidgetContentLast &&
+           (content < kHeadUnitContentFirst || content > kHeadUnitContentLast);
+}
 const uint64_t kOurScenes = 0x4d4755000000ull;
 const size_t kMaxDropInTargets = 8;
 /* A widget's menu picture (id8_<name>_preview) is at most this. */
@@ -57,6 +63,11 @@ const size_t kMaxPreview = 1024 * 1024;
 /* Every key this service reads beyond the shared Config's, with its
  * built-in default, and the id8_<name>_<field> family (above). */
 void define_keys(cld::Config *cfg);
+
+/* -c loads a file and its local_conf, -s a single pair. Only a cap from
+ * local_conf or -s overrides the remembered ceiling. */
+bool load_option(cld::Config *cfg, bool file, const std::string &arg, bool *ceiling_set, std::string *err);
+bool load_budget(const cld::Config &cfg, GovernorConfig *budget, std::string *err);
 
 /* Generation 7's targets, or 8's from the id8_ keys: a category in place
  * of the slot, a content, no content class and no take-over. False, with

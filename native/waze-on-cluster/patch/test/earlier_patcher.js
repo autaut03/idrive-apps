@@ -4,8 +4,8 @@
  * an earlier release patched it in the file: waze-on-cluster 0.10.12, the
  * last release whose carplay_patch.js has `apply`, and 0.12.1, the last
  * whose aapd_patch.js has it. Each patch folder comes from its release tag
- * (fetched when missing) into a temporary folder, once per process, removed
- * at exit.
+ * (fetched when missing). A suite shares immutable release trees. A
+ * standalone invocation extracts just what it needs to a temporary folder.
  *
  *   var earlier = require('./earlier_patcher.js');
  *   earlier.script()             0.10.12's carplay_patch.js
@@ -33,6 +33,10 @@ var dirs = {};
 function patchDir(tag) {
     tag = tag || TAG;
     if (dirs[tag]) return dirs[tag];
+    if (process.env.WOC_HISTORY) {
+        var shared = require('./history.js').read().dirs[tag.split('@')[1]];
+        if (shared) return dirs[tag] = shared;
+    }
     if (!tags.has(tag)) {
         var why = tags.fetch(tag);
         if (!tags.has(tag)) throw new Error('earlier_patcher: no ' + tag + ' tag, and fetching it failed' + (why ? ': ' + why : ''));
@@ -51,9 +55,19 @@ function aaScriptFor(args, cur) { return args[0] === 'apply' ? aaScript() : cur;
  * none), cur for every other command. */
 function scriptFor(args, cur) { return args[0] === 'apply' ? script() : cur; }
 
+/* `apply`: an earlier release's patch of the file (this version has none). */
+function patcher(cur, forwardStderr, args) {
+    var argv = [scriptFor(args, cur)].concat(args);
+    if (!process.env.WOC_SCANS) return cp.execFileSync(process.execPath, argv, { encoding: 'utf8' });
+    var r = require('./fast_cli.js').run(argv);
+    if (forwardStderr) process.stderr.write(r.stderr);
+    if (r.code) throw new Error('Command failed: ' + argv.join(' ') + '\n' + r.stderr);
+    return r.stdout;
+}
+
 function run(args, env) {
     var r = cp.spawnSync(process.execPath, [script()].concat(args), { encoding: 'utf8', env: env || process.env });
     return { code: r.status, out: (r.stdout || '') + (r.stderr || '') };
 }
 
-module.exports = { TAG: TAG, AA_TAG: AA_TAG, dir: patchDir, script: script, scriptFor: scriptFor, run: run, aaScript: aaScript, aaScriptFor: aaScriptFor };
+module.exports = { TAG: TAG, AA_TAG: AA_TAG, dir: patchDir, script: script, scriptFor: scriptFor, patcher: patcher, run: run, aaScript: aaScript, aaScriptFor: aaScriptFor };

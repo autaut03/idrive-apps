@@ -15,15 +15,9 @@
 #include <thread>
 
 #include "../src/packet_queue.h"
+#include "check.h"
 
 using namespace woc;
-
-static int failures;
-static void ok(const char *name, bool cond)
-{
-    std::printf("%-4s %s\n", cond ? "ok" : "FAIL", name);
-    if (!cond) failures++;
-}
 
 static void push_n(PacketQueue &q, uint32_t from, uint32_t n, size_t len, int source)
 {
@@ -120,7 +114,6 @@ int main()
         ok("the rest follow with none", rest);
     }
     {
-        /* The byte bound: 3 packets of 400 B fit in 1000 B. */
         PacketQueue q(64, 1000);
         push_n(q, 0, 4, 400, 1);
         PacketQueue::Packet p;
@@ -131,8 +124,7 @@ int main()
            q.overflows() == 4 && q.pop(&p, 0) && id(p) == 11 && p.dropped == 2 && !q.pop(&p, 0));
     }
     {
-        /* A consumer that stalls 200 ms against 1,100 packets a second of
-         * 1,400 B: the queue holds what arrives meanwhile. */
+        /* A 200 ms consumer stall during a 1,100-packet burst. */
         PacketQueue q(4096, 6 << 20);
         const uint32_t total = 1100;
         std::thread producer([&] {
@@ -192,15 +184,16 @@ int main()
     }
     {
         PacketQueue q(8, 1 << 20);
-        bool popped = true;
+        bool woke = false;
         std::thread waiter([&] {
             PacketQueue::Packet p;
-            popped = q.pop(&p, 5000);
+            const int64_t t0 = PacketQueue::now_us();
+            woke = !q.pop(&p, 5000) && PacketQueue::now_us() - t0 < 2000000;
         });
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
         q.close();
         waiter.join();
-        ok("close wakes a waiting pop, which returns nothing", !popped);
+        ok("close wakes a waiting pop, which returns nothing", woke);
     }
     {
         PacketQueue q(8, 1 << 20);

@@ -82,7 +82,8 @@ def run(name):
     control(4)   # a capture: the default level INFO
     time.sleep(6)
     control(0)   # the capture over: OFF again
-    p.wait(timeout=60)
+    code = p.wait(timeout=60)
+    ok(name + ' exited successfully', code == 0, 'return code %d' % code)
     log.close()
     return rows(report)
 

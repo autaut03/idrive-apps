@@ -11,7 +11,9 @@
  * same {n} placeholders and no other; src/locales.js and the RHMI text
  * files are as the tool writes them, one for each HMI display language;
  * the HMI's display language picks the locale, English for any other; a
- * word a language lacks is its English; arguments are data.
+ * word a language lacks is its English; arguments are data; each preview
+ * text fits the preview's three lines in every language (tools/preview_fit.js:
+ * glyph widths with BMW_FONT, estimated without).
  *
  *   node tools/test_i18n.js
  */
@@ -30,10 +32,21 @@ const ok = (cond, msg) => { checks += 1; assert(cond, msg); };
 const eq = (got, want, msg) => { checks += 1; assert.deepStrictEqual(got, want, msg); };
 
 /* ---- the words the app shows ---- */
-const used = new Set();
+const { MAIN, LOGS, HINTS } = require('../src/previews.js');
+const choiceLabels = new Set();
+const previewWords = new Set(Object.values(LOGS).concat(Object.values(HINTS)));
+for (const item of Object.values(MAIN)) {
+    previewWords.add(item.text);
+    for (const choice of item.choices || []) {
+        choiceLabels.add(choice.label);
+        previewWords.add(choice.text);
+    }
+}
+const used = new Set([...previewWords, ...choiceLabels]);
 const literal = /\bt\(\s*(['"])((?:\\.|(?!\1)[^\\])*)\1\s*[,)]/g;
 // t() given an element of a list: the list's words are keys
 const DYNAMIC = {
+    'robertn_waze_cluster.js': ['t(choice.label)', 't(text)', 't(text)'],
     'waze_cluster_control.js': ['t(RESTART_FAILED[r.code] || RESTART_FAILED.error)'],
     'logs_control.js': ['t(ERRORS[s.error] || ERRORS.failed)']
 };
@@ -131,7 +144,7 @@ ok(!i18n.setHmiLanguage('DEUTSCH'), 'the same language: no change');
 eq(i18n.t('Status: {0}', i18n.t('Patched')), 'Zustand: Gepatcht', 'the name and the value each translated');
 eq(i18n.t('Status: {0}', '{1} Failed'), 'Zustand: {1} Failed', 'arguments are data');
 eq(i18n.t('Possible in {0} min', 8), 'Möglich in 8 Min.', 'a number in its place');
-eq(i18n.t('Zoom out'), 'Zoom out', 'a word the language lacks: its English');
+eq(i18n.t('Turn card'), 'Turn card', 'a word the language lacks: its English');
 eq(i18n.t('Not a word the app has'), 'Not a word the app has', 'an unknown word: itself');
 [['FLAEMISCH', 'nl'], ['KANTONESISCH_SIMPLE', 'zh-CN'], ['KANTONESISCH_TRADITIONELL', 'zh-TW'], ['PORTUGIESISCH__BR', 'pt-BR'],
     ['SPANISCH__US', 'es-US'], ['FRANZOESISCH__CA', 'fr-CA'], ['NORWEGISCH', 'nb'], ['ARABISCH', 'ar']].forEach(([h, code]) => {
@@ -145,6 +158,24 @@ eq(i18n.t('Not a word the app has'), 'Not a word the app has', 'an unknown word:
 });
 de.words = deWords;
 
-console.log(`i18n: ${all.length} locales, ${used.size} words, ${checks} checks pass`);
+/* ---- the preview's texts: three lines at most (src/previews.js, tools/preview_fit.js) ---- */
+const fit = require('./preview_fit.js');
+const measure = fit.measure();
+for (const { code, words } of [{ code: 'en', words: {} }, ...all]) {
+    // A native value list has a single line beside its radio button.
+    for (const key of choiceLabels) {
+        const label = words[key] || key;
+        ok(measure(label) * 52 / fit.SIZE <= 748, `${code}: "${label}" overflows the open list`);
+    }
+    for (const key of previewWords) {
+        const text = words[key] || key;
+        const lines = fit.lines(text, measure);
+        ok(lines.length <= fit.LINES && lines.every((line) => measure(line) <= fit.WIDTH),
+            `${code}: "${text}" overflows the preview (${process.env.BMW_FONT ? 'measured' : 'estimated'})`);
+    }
+}
+
+console.log(`i18n: ${all.length} locales, ${used.size} words, ${checks} checks pass` +
+    `${process.env.BMW_FONT ? '' : ' (the preview\'s lines estimated: BMW_FONT measures them)'}`);
 assert(!untranslated.length, `every locale needs a translation of every word:\n  ${untranslated.join('\n  ')}`);
 console.log('i18n: every locale has every word');

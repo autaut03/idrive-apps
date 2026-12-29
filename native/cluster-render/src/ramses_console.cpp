@@ -246,7 +246,7 @@ bool console_interesting(const std::string &line, const std::vector<uint64_t> &s
     return interesting_with_tokens(line, tokens);
 }
 
-RamsesConsole::RamsesConsole(const std::vector<uint64_t> &scenes) : scenes_(scenes)
+RamsesConsole::RamsesConsole(const std::vector<uint64_t> &scenes)
 {
     scene_tokens_.reserve(scenes.size() * 3);
     append_scene_tokens(scenes, &scene_tokens_);
@@ -395,17 +395,36 @@ void RamsesConsole::run()
 
 void RamsesConsole::feed(const char *s, size_t n, int64_t now_ms)
 {
-    if (is_periodic_raw(s, n)) {
-        static const std::string kPeriodic("ramses.Periodic");
-        std::lock_guard<std::mutex> lock(mutex_);
-        contexts_[contexts_.count(kPeriodic) || contexts_.size() < kMaxContexts ? kPeriodic : "other"]++;
+    const auto count_line = [&](const std::string &context, bool ramses) {
+        contexts_[contexts_.count(context) || contexts_.size() < kMaxContexts ? context : "other"]++;
         lines_++;
         last_ms_ = now_ms;
+        if (!ramses)
+            return;
         if (ramses_ms_ < 0 || now_ms - ramses_ms_ > kQuietMs) {
+            /* Every context was quiet: the DLT daemon's default level, which
+             * set ramses.Client off with the others, set it on again (its line
+             * is never printed: ramses.Ramsh, which prints them, gets the new
+             * level after ramses.Client). */
             live_since_ = now_ms;
             client_off_ = false;
         }
         ramses_ms_ = now_ms;
+    };
+    if (is_periodic_raw(s, n)) {
+        static const std::string kPeriodic("ramses.Periodic");
+        std::lock_guard<std::mutex> lock(mutex_);
+        count_line(kPeriodic, true);
+        if (periodic_since_ms_ < 0 || now_ms - periodic_since_ms_ >= kPeriodicEveryMs)
+            periodic_since_ms_ = now_ms;
+        if (now_ms - periodic_since_ms_ < kPeriodicBurstMs) {
+            raw_.push_back(strip_colours(s, n));
+            if (wake_[1] >= 0) {
+                const char c = 0;
+                const ssize_t w = write(wake_[1], &c, 1);
+                (void)w;
+            }
+        }
         return;
     }
     const std::string line = strip_colours(s, n);
@@ -416,20 +435,9 @@ void RamsesConsole::feed(const char *s, size_t n, int64_t now_ms)
         write_all(out_, s, n);
     const std::string context = ramses ? line_context(line) : "other";
     std::lock_guard<std::mutex> lock(mutex_);
-    contexts_[contexts_.count(context) || contexts_.size() < kMaxContexts ? context : "other"]++;
-    lines_++;
-    last_ms_ = now_ms;
+    count_line(context, ramses);
     if (!ramses)
         return;
-    if (ramses_ms_ < 0 || now_ms - ramses_ms_ > kQuietMs) {
-        /* Every context was quiet: the DLT daemon's default level, which
-         * set ramses.Client off with the others, set it on again (its line
-         * is never printed: ramses.Ramsh, which prints them, gets the new
-         * level after ramses.Client). */
-        live_since_ = now_ms;
-        client_off_ = false;
-    }
-    ramses_ms_ = now_ms;
     const int level = level_change(line, "ramses.Client");
     if (level >= 0 || (context == "ramses.Client" && client_off_)) {
         const bool off = level >= 0 && level < 4;   /* below INFO */
@@ -437,30 +445,26 @@ void RamsesConsole::feed(const char *s, size_t n, int64_t now_ms)
             live_since_ = now_ms;
         client_off_ = off;
     }
-    bool raw = interesting_with_tokens(line, scene_tokens_);
-    if (context != "ramses.Periodic" && first_ < kFirstLines) {
-        first_++;
-        raw = true;
-    }
-    if (!event && !raw)
-        return;
+    const bool ours = interesting_with_tokens(line, scene_tokens_);
     if (event) {
         e.ms = now_ms;
         events_.push_back(e);
     }
-    if (raw) {
-        if (raw_since_ms_ < 0 || now_ms - raw_since_ms_ >= 60000) {
-            raw_since_ms_ = now_ms;
-            raw_minute_ = 0;
-        }
-        if (raw_minute_ < kRawPerMinute) {
-            raw_minute_++;
-            raw_.push_back(line);
-        } else {
-            raw_dropped_++;
-        }
+    if (raw_since_ms_ < 0 || now_ms - raw_since_ms_ >= 60000) {
+        raw_since_ms_ = now_ms;
+        raw_minute_ = 0;
+        other_minute_ = 0;
     }
-    if (wake_[1] >= 0) {
+    unsigned &minute = ours ? raw_minute_ : other_minute_;
+    bool kept = false;
+    if (minute < (ours ? kRawPerMinute : kOtherPerMinute)) {
+        minute++;
+        raw_.push_back(line);
+        kept = true;
+    } else {
+        raw_dropped_++;   /* told with the next line kept or event */
+    }
+    if ((event || kept) && wake_[1] >= 0) {
         const char c = 0;
         const ssize_t w = write(wake_[1], &c, 1);
         (void)w;

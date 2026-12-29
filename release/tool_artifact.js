@@ -9,9 +9,15 @@
  * runsInSafeMode, drop-ins by name), files/<path>, units/<name> and dropins/<unit>.d/<name>, sorted,
  * owner 0:0, one mtime
  * (SOURCE_DATE_EPOCH, else oap_pack's fixed one). A component.json `build`
- * command runs in the folder first.
+ * command runs in the folder first. A tool whose shipped script requires a
+ * local module the artifact does not ship is refused.
  *
- *   node release/tool_artifact.js <dir> --out <dir>
+ *   node release/tool_artifact.js <dir> --out <dir> [--catalog]
+ *
+ * With --catalog it also writes <out>/catalog.json (schema 2) listing the
+ * kit with its component.json's requires, mguHmi and uninstallable, for a
+ * tool this repository does not release (an example): mgu-store's
+ * `mgu-install.js usb-repo <stick> <out>` takes the folder as a catalog.
  */
 const fs = require('fs');
 const path = require('path');
@@ -43,6 +49,25 @@ function mtime() {
 
 function byName(a, b) {
     return a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
+}
+
+/* Each shipped script's require('./x') or require('../x') that names no file
+ * the artifact ships (x, x.js, x.json or x/index.js, as node resolves it),
+ * as "<script> requires <x>". */
+function unshippedRequires(entries) {
+    const shipped = new Set(entries.map((e) => e.name));
+    const out = [];
+    entries.filter((e) => e.name.endsWith('.js')).forEach((e) => {
+        const re = /\brequire\(\s*(['"])(\.\.?\/[^'"]+)\1\s*\)/g;
+        const text = e.data.toString('utf8');
+        for (let m = re.exec(text); m; m = re.exec(text)) {
+            const p = path.posix.join(path.posix.dirname(e.name), m[2]);
+            if (![p, `${p}.js`, `${p}.json`, `${p}/index.js`].some((x) => shipped.has(x))) {
+                out.push(`${e.name.slice('files/'.length)} requires ${m[2]}`);
+            }
+        }
+    });
+    return out;
 }
 
 function buildArtifact(compDir, outDir) {
@@ -79,6 +104,10 @@ function buildArtifact(compDir, outDir) {
         entries.push({ name: `files/${f.path}`, data, mode: parseInt(f.mode, 8) });
         return { path: f.path, mode: f.mode, sha256: sha256(data) };
     });
+    const missing = unshippedRequires(entries);
+    if (missing.length) {
+        throw new Error(`${id}: ${missing.join(', ')}, not in ${rel}/component.json files`);
+    }
     const units = (c.units || []).map((u) => {
         if (!safeRel(u.name) || u.name.includes('/')) {
             throw new Error(`${rel}/component.json: bad unit name ${u.name}`);
@@ -138,14 +167,39 @@ function buildArtifact(compDir, outDir) {
     return out;
 }
 
+/* <outDir>/catalog.json listing the kit at file, built from compDir. */
+function writeCatalog(compDir, file, outDir) {
+    const c = JSON.parse(fs.readFileSync(path.join(compDir, 'component.json'), 'utf8'));
+    const data = fs.readFileSync(file);
+    const entry = { id: c.id, kind: 'tool', title: c.title || c.id, description: c.description || '', version: c.version,
+        artifact: { name: path.basename(file), size: data.length, sha256: sha256(data) } };
+    if (c.requires) {
+        entry.requires = c.requires;
+    }
+    if (c.mguHmi) {
+        entry.mguHmi = c.mguHmi;
+    }
+    if (c.uninstallable === true) {
+        entry.uninstallable = true;
+    }
+    const out = path.join(outDir, 'catalog.json');
+    fs.writeFileSync(out, JSON.stringify({ schema: 2, components: [entry] }, null, 2) + '\n');
+    return out;
+}
+
 if (require.main === module) {
     const args = process.argv.slice(2);
-    if (args.length !== 3 || args[1] !== '--out') {
-        console.error('usage: node release/tool_artifact.js <dir> --out <dir>');
+    const catalog = args[3] === '--catalog';
+    if (args.length !== (catalog ? 4 : 3) || args[1] !== '--out') {
+        console.error('usage: node release/tool_artifact.js <dir> --out <dir> [--catalog]');
         process.exitCode = 2;
     } else {
         try {
-            console.log(buildArtifact(args[0], args[2]));
+            const file = buildArtifact(args[0], args[2]);
+            console.log(file);
+            if (catalog) {
+                console.log(writeCatalog(args[0], file, args[2]));
+            }
         } catch (e) {
             console.error(`tool_artifact: ${e.message}`);
             process.exitCode = 1;
@@ -153,4 +207,4 @@ if (require.main === module) {
     }
 }
 
-module.exports = { buildArtifact };
+module.exports = { buildArtifact, writeCatalog };

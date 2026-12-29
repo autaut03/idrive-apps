@@ -211,13 +211,22 @@ def psnr(a, b, mask=None):
     d = (a.astype(np.float64) - b.astype(np.float64)) ** 2
     if mask is not None:
         d = d[mask]
+    if not d.size:
+        return None
     mse = d.mean()
-    return float('inf') if mse == 0 else 10 * np.log10(255 * 255 / mse)
+    return 'lossless' if mse == 0 else round(10 * np.log10(255 * 255 / mse), 2)
 
 
 def save_png(path, img):
     from PIL import Image
     Image.fromarray(img, 'RGBA').save(path)
+
+
+def save_info(path, info):
+    text = json.dumps(info, indent=1, allow_nan=False)
+    with open(path, 'w') as f:
+        f.write(text)
+    print(text)
 
 
 def cmd_frame(atlas_rgba, atlas_json, outdir):
@@ -244,13 +253,12 @@ def cmd_frame(atlas_rgba, atlas_json, outdir):
     vis = frame[..., 3] > 0
     info = {'source': os.path.abspath(atlas_rgba), 'frame_index': n, 'at': [x, y], 'frame': [fw, fh],
             'padded': [pw, ph], 'rgba_bytes': int(frame.size), 'etc2_bytes': len(data),
-            'psnr_alpha_db': round(psnr(frame[..., 3], back[..., 3]), 2),
-            'psnr_rgb_visible_db': round(psnr(frame[..., :3], back[..., :3], vis), 2),
+            'psnr_alpha_db': psnr(frame[..., 3], back[..., 3]),
+            'psnr_rgb_visible_db': psnr(frame[..., :3], back[..., :3], vis),
             'encoder': 'tools/etc2_test/etc2_encode.py: ETC1 individual/differential colour modes '
                        '(alpha-weighted, 3x3x3 base search, 2 flips, 8 tables), EAC alpha '
                        '(16 tables, multipliers 1-15, 7 bases each)'}
-    json.dump(info, open(os.path.join(outdir, 'frame.json'), 'w'), indent=1)
-    print(json.dumps(info, indent=1))
+    save_info(os.path.join(outdir, 'frame.json'), info)
 
 
 def cmd_atlas(atlas_rgba, atlas_json, outdir):
@@ -271,10 +279,7 @@ def cmd_atlas(atlas_rgba, atlas_json, outdir):
     img[1024 - 12:1024 - 4, 1024:2044] = (0, 255, 0, 255)
     img[:4], img[-4:], img[:, :4], img[:, -4:] = 255, 255, 255, 255
     os.makedirs(outdir, exist_ok=True)
-    # Each half encoded on its own: their bars and frame edges differ.
-    left = np.frombuffer(encode(img[:, :1024]), np.uint8).reshape(256, 256, 16)
-    right = np.frombuffer(encode(img[:, 1024:]), np.uint8).reshape(256, 256, 16)
-    data = np.concatenate([left, right], 1).tobytes()
+    data = encode(img)
     open(os.path.join(outdir, 'atlas.etc2'), 'wb').write(data)
     back = decode(data, 2048, 1024)
     save_png(os.path.join(outdir, 'atlas.png'), img)
@@ -282,10 +287,9 @@ def cmd_atlas(atlas_rgba, atlas_json, outdir):
     vis = img[..., 3] > 0
     info = {'source': os.path.abspath(atlas_rgba), 'atlas': [aw, ah], 'size': [2048, 1024],
             'etc2_bytes': len(data), 'rgba_bytes': 2048 * 1024 * 4,
-            'psnr_alpha_db': round(psnr(img[..., 3], back[..., 3]), 2),
-            'psnr_rgb_visible_db': round(psnr(img[..., :3], back[..., :3], vis), 2)}
-    json.dump(info, open(os.path.join(outdir, 'atlas.json'), 'w'), indent=1)
-    print(json.dumps(info, indent=1))
+            'psnr_alpha_db': psnr(img[..., 3], back[..., 3]),
+            'psnr_rgb_visible_db': psnr(img[..., :3], back[..., :3], vis)}
+    save_info(os.path.join(outdir, 'atlas.json'), info)
 
 
 def main(argv):

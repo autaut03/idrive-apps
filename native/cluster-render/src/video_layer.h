@@ -11,8 +11,9 @@
  *   whole atlas when most do, in place with setData;
  * - fast motion whose exact write the byte budget cannot cover at once goes
  *   as 4x4 colour blocks into one of two persistent RGBA8 buffers drawn by a
- *   second quad (block_pack.h), and the exact atlas comes back with the next
- *   update the budget covers, or kRefineMs after the last packed one; with
+ *   second quad (block_pack.h). A 1088x480 map with map_updates keeps the
+ *   packed picture through a pan, until kRefineMs without a large change.
+ *   Other videos can return to the atlas on the next affordable update. With
  *   always_packed the atlas is never written or shown: each update is
  *   planned as an exact one would be (the noise filter, settle time and
  *   tiles), and only the 4x4 blocks in its tiles that pack otherwise than
@@ -22,8 +23,8 @@
  * - updates go on the frame clock's grid (frame_clock.h) and within the
  *   service's one byte budget (upload_pacer.h), shared by every layer;
  * - only the newest frame waits: a frame not yet written is replaced by each
- *   newer one, so the picture skips ahead and memory stays four atlases, a
- *   rectangle scratch and, with packed blocks, the packing;
+ *   newer one, so the picture skips ahead. Maps also keep the last upload
+ *   of each packed bank for comparison (map_upload.h);
  * - setData and the flush are checked: on a refusal the newest frame stays
  *   pending and the next write is whole.
  *
@@ -58,8 +59,12 @@
 #ifndef CRS_VIDEO_LAYER_H
 #define CRS_VIDEO_LAYER_H
 
+#include <memory>
+
 #include "layer.h"
+#include "map_upload.h"
 #include "occlusion.h"
+#include "stage_times.h"
 
 namespace crs {
 
@@ -77,6 +82,7 @@ struct VideoParams {
     /* Its target on screen again (on_screen_again): a frame that came before
      * waits up to this long for a newer one before it is written (0: none). */
     int fresh_ms = 0;
+    bool map_updates = false;
 };
 
 /* A host's edge (PROTOCOL.md "host"): the picture's rows kEdgeInset in
@@ -96,7 +102,7 @@ struct VideoEdge {
 };
 /* The edge quads' effects: the atlas's colour and the packed blocks'. */
 extern const char *const kEdgeAtlasFragmentShader;
-extern const char *const kEdgeBlockFragmentShader;
+std::string edge_block_shader(bool indexed);
 
 class VideoLayer : public Layer {
 public:
@@ -110,15 +116,17 @@ public:
     static const size_t kPackedRects = 64;
 
     VideoLayer(uint32_t id, int target, uint64_t seq, crk::UploadPacer &pacer, int atlas_effect, int block_effect,
-               const VideoParams &p, int64_t now_ms);
+               const VideoParams &p, int64_t now_ms, bool dictionary = false);
     LayerKind layer_kind() const override { return LayerKind::Video; }
     const char *kind() const override { return "video"; }
     static const char *size_error(uint32_t w, uint32_t h);
     size_t frame_bytes() const { return atlas_bytes_; }
 
     /* A frame's atlas, frame_bytes() long; its levels are rounded on the
-     * way in. Replaces a frame not yet written. */
-    void offer(const uint8_t *atlas, int64_t now_ms);
+     * way in. With a shared slot the mapping stays live until the frame
+     * is copied for use or superseded. */
+    void offer(const uint8_t *atlas, int64_t now_ms, std::shared_ptr<uint32_t> slot = {});
+    ~VideoLayer() override { release_slot(); }
     /* A frame that is the last one offered again, byte for byte: staged,
      * counted and kept live as that frame would be, with nothing to copy and
      * no plan to make unless tiles are due to settle. */
@@ -136,6 +144,7 @@ public:
     Stage stage(int64_t now_ms) override;
     void committed(bool ok, int64_t now_ms) override;
     size_t staged_bytes() const override { return staged_.raw; }
+    bool staged_frame() const { return staged_.fresh && !staged_.settle_only; }
     bool holds_flush() const override { return parked_ && drawn_; }
     int64_t wake_in_ms(int64_t now_ms) const override;
     std::string stats() const override;
@@ -145,6 +154,9 @@ public:
     bool fades() const override { return true; }
 
     const VideoParams &video() const { return p_; }
+    bool dictionary() const { return dictionary_; }
+    /* Its upload's steps are timed into t (stage_times.h); null: not. */
+    void time_steps(StageTimes *t) { times_ = t; }
 
     /* Another client's layer asks for this one's bandwidth (PROTOCOL.md
      * "Bandwidth for a layer"): updates at most cap a second while cap is
@@ -243,11 +255,13 @@ protected:
     bool blocks_shown_ = false, opaque_ = false;
 
 private:
-    enum class Kind { None, Exact, Blocks };
+    enum class Kind { None, Exact, Blocks, Refining };
     /* A write staged into the scene, awaiting the flush's outcome. */
     struct Staged {
         Kind kind = Kind::None;
         bool fresh = false, whole = false, refine = false, was_shown = false, was_parked = false;
+        bool settle_only = false;
+        bool small_motion = false;   /* a packed update that leaves the refinement deadline in place */
         bool packed = false;   /* an exact plan written as packed blocks (always_packed) */
         int next_bank = 0;
         size_t raw = 0, accepted = 0;
@@ -255,6 +269,7 @@ private:
         std::vector<crk::PixelRect> rects;
     };
 
+    Stage stage_write(int64_t now_ms, bool paced);
     Stage stage_exact(int64_t now_ms, bool fresh);
     Stage stage_blocks(int64_t now_ms, bool fresh);
     bool ensure_block_resources();
@@ -277,7 +292,12 @@ private:
      * the buffer holds, the reference the next frame is diffed against, and
      * outlives the scene so the next one starts from it. */
     std::vector<uint8_t> front_, shown_, rect_scratch_;
+    std::shared_ptr<uint32_t> slot_;
+    const uint8_t *shared_frame_ = nullptr;
+    void release_slot();
+    void take_slot();
     bool front_pending_ = false;
+    bool packed_front_ = false;   /* the last packed picture still lives in front_ */
     /* repeated_: front_ waits as a repeat of the picture last staged.
      * front_stale_: a whole write swapped the newest frame into shown_. */
     bool repeated_ = false, front_stale_ = false;
@@ -299,6 +319,9 @@ private:
      * target holds its flushes until the next whole write. first_: the
      * scene's first write is still to go. source_: drawn by the composite. */
     bool buffer_stale_ = false, parked_ = false, first_ = false, source_ = false;
+    bool dictionary_;
+    MapUpload map_;
+    bool map_banks() const { return p_.map_updates && p_.w == 1088 && p_.h == 480; }
     std::vector<uint8_t> block_src_, packed_;
     std::vector<uint8_t> block_mask_, block_scratch_;   /* always_packed's blocks to write, packed */
     std::vector<crk::PixelRect> packed_out_;
@@ -315,7 +338,16 @@ private:
     uint32_t held_n_ = 0;
     uint64_t hidden_tiles_ = 0, uncovers_ = 0, forced_ = 0;
     int64_t refine_due_ms_ = -1;
+    int64_t spacing_due_ms_ = -1;
+    uint32_t refined_rows_ = 0;   /* committed prefix of the hidden atlas for this picture */
     Staged staged_;
+    StageTimes *times_ = nullptr;
+    StageTimes::Mark step_start() const { return times_ ? StageTimes::now() : StageTimes::Mark(); }
+    void step_end(Step s, const StageTimes::Mark &m, uint64_t helpers_ns = 0)
+    {
+        if (times_)
+            times_->end(s, m, helpers_ns);
+    }
 
     uint64_t age_ms_ = 0;   /* the sent frames' ages at their flush, summed */
     uint64_t sent_ = 0, same_ = 0, quiet_ = 0, superseded_ = 0, settled_ = 0, failed_ = 0, refused_ = 0,

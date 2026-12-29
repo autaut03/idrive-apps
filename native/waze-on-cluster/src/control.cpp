@@ -3,6 +3,7 @@
 #include "control.h"
 
 #include <cerrno>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -76,7 +77,7 @@ bool parse_flat_json(const std::string &s, std::map<std::string, std::string> *o
                 return false;
         } else {
             size_t start = i;
-            while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ' ')
+            while (i < s.size() && s[i] != ',' && s[i] != '}' && s[i] != ' ' && s[i] != '\t' && s[i] != '\r')
                 i++;
             value = s.substr(start, i - start);
             if (value.empty())
@@ -92,6 +93,19 @@ bool parse_flat_json(const std::string &s, std::map<std::string, std::string> *o
     }
     skip_ws(s, &i);
     return i == s.size();
+}
+
+bool parse_control_integer(const std::string &s, long *out)
+{
+    if (s.empty() || std::isspace((unsigned char)s.front()))
+        return false;
+    char *end;
+    errno = 0;
+    const long v = std::strtol(s.c_str(), &end, 10);
+    if (errno == ERANGE || end != s.c_str() + s.size())
+        return false;
+    *out = v;
+    return true;
 }
 
 std::string json_escape(const std::string &s)
@@ -187,7 +201,6 @@ void Control::drop_owner()
     owner_fd_ = -1;
     inbuf_.clear();
     log_info("control: owner disconnected");
-    handler_->on_owner_gone();
 }
 
 void Control::on_owner_readable()
@@ -202,7 +215,7 @@ void Control::on_owner_readable()
         return;
     inbuf_.append(buf, (size_t)n);
     size_t nl;
-    while (owner_fd_ >= 0 && (nl = inbuf_.find('\n')) != std::string::npos) {
+    while (owner_fd_ >= 0 && (nl = inbuf_.find('\n')) <= MAX_LINE) {
         std::string line = inbuf_.substr(0, nl);
         inbuf_.erase(0, nl + 1);
         std::map<std::string, std::string> msg;

@@ -22,7 +22,8 @@ runs:
         node-version: 22.12.0
     # a tool's build is its make target: the head-unit binaries in Docker,
     # every import checked against the unit's libraries
-    - uses: ./.github/actions/build-image
+    - if: inputs.components != 'robertn_waze_cluster'
+      uses: ./.github/actions/build-image
     - id: build
       shell: bash
       env:

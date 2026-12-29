@@ -10,21 +10,19 @@
  * step down a removal took holds the cap 10 min; a removal stepping it down
  * from above 4000 KB/s bars that level for the run, at or below 4000 KB/s it
  * comes back; evidence with no upload going is not counted; the reason names
- * the evidence. */
+ * the evidence; evidence of one kind every frame is logged once every 10 s,
+ * saying how many were not, and still counted each time; the display link
+ * lost (the display service gone just after a heartbeat silence with writes
+ * going, and away 2 min of the head unit awake) is a removal, nothing else
+ * around a loss is. */
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "../src/governor.h"
+#include "test_ok.h"
 
 using namespace crs;
-
-static int failures;
-
-static void ok(const char *name, bool cond)
-{
-    std::printf("%-4s %s\n", cond ? "ok" : "FAIL", name);
-    if (!cond) failures++;
-}
 
 static const uint64_t KB = 1024;
 
@@ -49,6 +47,14 @@ struct Rig {
     {
         g.evidence(Evidence::LinkStall, now);
         g.evidence(Evidence::LinkStall, now);
+    }
+    void lower_to_4000()
+    {
+        for (int i = 0; i < 3; i++) {
+            stall();
+            run(16000, true);
+        }
+        ok("three stall pairs bring the cap to 4000 KB/s before removal", kb() == 4000);
     }
 };
 
@@ -101,8 +107,9 @@ static void evidence_adds_up()
     r.g.evidence(Evidence::SlowFlush, r.now);
     r.run(29000, true);
     r.g.evidence(Evidence::SlowFlush, r.now);
+    ok("two slow flushes 29 s apart both count", r.g.score(r.now) == 2);
     r.run(2000, true);
-    ok("events further apart than the window do not add up", r.kb() == 4500);
+    ok("at 31 s only the second slow flush counts", r.g.score(r.now) == 1 && r.kb() == 4500);
     Rig q;
     q.g.evidence(Evidence::FlushFailure, q.now);
     q.g.evidence(Evidence::WriteRefused, q.now);
@@ -195,10 +202,7 @@ static void removal_holds()
     r.run(60000, true);
     ok("after 10 min it stays: 5500 is barred", r.kb() == 5000);
     Rig h;   /* at or below 4000 KB/s the hold ends with a step up */
-    while (h.kb() > 4000) {
-        h.stall();
-        h.run(16000, true);
-    }
+    h.lower_to_4000();
     h.g.evidence(Evidence::Removal, h.now);
     h.run(100, true);
     const bool lowered = h.kb() == 3500;
@@ -263,10 +267,7 @@ static void barred()
     ok("so the cap stays at 4000", b.kb() == 4000);
 
     Rig l;   /* at or below 4000 nothing is barred */
-    while (l.kb() > 4000) {
-        l.stall();
-        l.run(16000, true);
-    }
+    l.lower_to_4000();
     l.g.evidence(Evidence::Removal, l.now);
     l.run(16000, true);
     l.g.evidence(Evidence::Removal, l.now);
@@ -315,6 +316,118 @@ static void idle_link()
     ok("while writes go it is", r.kb() == 5000);
 }
 
+/* The display service gone with a target shown within 5 s of a counted
+ * heartbeat silence, and not back within 2 min of the head unit awake: the
+ * link lost, a removal. */
+static void link_lost()
+{
+    Rig r;
+    r.g.evidence(Evidence::LinkStall, r.now);
+    r.run(700, true);
+    r.g.display_gone(r.now);
+    r.run(119000, false);
+    const bool waited = r.kb() == 5500 && r.g.lost_level() / KB == 5500;
+    r.run(1100, false);
+    ok("a link loss: nothing for 2 min, then a removal at 5500: cap and run's ceiling 5000",
+       waited && r.kb() == 5000 && r.g.ceiling() / KB == 5000 && r.g.removal_level() / KB == 5500 &&
+           r.g.reason().find("1 x display link lost") != std::string::npos &&
+           r.g.reason().find("held 10 min") != std::string::npos);
+    r.g.display_back(r.now);
+    r.run(100, true);
+    ok("the display back after it: still counted, nothing waiting", r.kb() == 5000 && r.g.lost_level() == 0);
+
+    Rig b;   /* back within 2 min: a KOMBI restart */
+    b.g.evidence(Evidence::LinkStall, b.now);
+    b.run(700, true);
+    b.g.display_gone(b.now);
+    b.run(90000, false);
+    b.g.display_back(b.now);
+    b.run(120000, false);
+    ok("back within 2 min: not counted, nothing waiting", b.kb() == 5500 && b.g.removal_level() == 0 &&
+                                                              b.g.lost_level() == 0);
+
+    Rig z;   /* the head unit asleep while it waits */
+    z.g.evidence(Evidence::LinkStall, z.now);
+    z.run(700, true);
+    z.g.display_gone(z.now);
+    z.run(40000, false);
+    z.g.slept();
+    z.run(180000, false);
+    ok("the head unit slept with the display away: not counted", z.kb() == 5500 && z.g.removal_level() == 0);
+
+    Rig o;   /* heartbeats silent with no writes going: a switch-off */
+    o.run(2000, false);
+    o.g.evidence(Evidence::LinkStall, o.now);
+    o.run(300, false);
+    o.g.display_gone(o.now);
+    o.run(180000, false);
+    ok("heartbeats silent with no writes going, then gone: not counted", o.kb() == 5500 && o.g.removal_level() == 0);
+
+    Rig n;   /* heartbeats answered up to the loss */
+    n.run(2000, true);
+    n.g.display_gone(n.now);
+    n.run(180000, false);
+    ok("gone with heartbeats answered: not counted", n.kb() == 5500 && n.g.removal_level() == 0);
+
+    Rig e;   /* the silence too long before */
+    e.g.evidence(Evidence::LinkStall, e.now);
+    e.run(6000, true);
+    e.g.display_gone(e.now);
+    e.run(180000, false);
+    ok("gone 6 s after the silence: not counted", e.kb() == 5500 && e.g.removal_level() == 0);
+
+    Rig f;   /* a stall that stepped the cap down still marks the silence */
+    f.stall();
+    f.run(500, true);
+    const bool stepped = f.kb() == 5000;
+    f.g.display_gone(f.now);
+    f.run(121000, false);
+    ok("a silence whose stalls stepped the cap down, then gone 2 min: the loss counted at 5500, one step in all",
+       stepped && f.kb() == 5000 && f.g.ceiling() / KB == 5000 && f.g.removal_level() / KB == 5500);
+}
+
+/* A second of the link slow is 3 points: one never steps the cap down, two
+ * within the window do, and nothing is barred or held. */
+static void link_slow()
+{
+    Rig r;
+    r.g.evidence(Evidence::LinkSlow, r.now, "a heartbeat reply took 700 ms");
+    r.run(20000, true);
+    const bool one = r.kb() == 5500;
+    r.g.evidence(Evidence::LinkSlow, r.now, "window probes for 600 ms");
+    r.run(100, true);
+    const bool two = r.kb() == 5000 && r.g.reason().find("2 x display link slow") != std::string::npos &&
+                     r.g.ceiling() / KB == 5500 && r.g.removal_level() == 0;
+    r.run(61000, true);
+    ok("the link slow: one second does nothing, two within 30 s step down, back up after a healthy minute",
+       one && two && r.kb() == 5500);
+    Rig h;   /* the link slow as the KOMBI stops, then the link lost: one step in all, counted at 5500 */
+    h.g.evidence(Evidence::LinkSlow, h.now);
+    h.run(500, true);
+    h.g.evidence(Evidence::LinkStall, h.now);
+    h.run(500, true);
+    const bool slowed = h.kb() == 5000;
+    h.g.display_gone(h.now);
+    h.run(121000, false);
+    ok("the link slow, a silence, then the link lost: 5000 in all, the loss counted at 5500, 5000 the ceiling",
+       slowed && h.kb() == 5000 && h.g.ceiling() / KB == 5000 && h.g.removal_level() / KB == 5500);
+    Rig v;   /* a removal's step before the loss: the loss counts at the cap it came at */
+    v.g.evidence(Evidence::Removal, v.now);
+    v.run(500, true);
+    v.g.evidence(Evidence::LinkStall, v.now);
+    v.run(500, true);
+    v.g.display_gone(v.now);
+    v.run(121000, false);
+    ok("a removal's step, then the link lost: the loss counted at 5000, the cap 4500",
+       v.kb() == 4500 && v.g.removal_level() / KB == 5000);
+    Rig i;
+    i.run(2000, false);
+    i.g.evidence(Evidence::LinkSlow, i.now);
+    i.g.evidence(Evidence::LinkSlow, i.now);
+    i.run(100, false);
+    ok("the link slow with no writes going: not counted", i.kb() == 5500);
+}
+
 static void unlimited()
 {
     GovernorConfig c;
@@ -328,8 +441,40 @@ static void unlimited()
     ok("no ceiling (0): stays unlimited", g.cap() == 0);
 }
 
+/* A flush refused every frame for 15 s: two lines, the second saying how
+ * many were not logged; every one still counted. */
+static void evidence_logged_every_10_s()
+{
+    Governor g{GovernorConfig()};
+    uint64_t seq = 0;
+    std::vector<std::string> before;
+    cld::log_lines_since(&seq, &before);
+    const int64_t t0 = 5000000;
+    const uint64_t cap0 = g.cap();
+    g.activity(t0);
+    for (int64_t t = t0; t < t0 + 15000; t += 33) {
+        g.activity(t);
+        g.evidence(Evidence::FlushFailure, t, "map");
+    }
+    g.tick(t0 + 15000);
+    std::vector<std::string> lines;
+    cld::log_lines_since(&seq, &lines);
+    int refused = 0;
+    bool more = false;
+    for (const std::string &l : lines)
+        if (l.find("upload: flush refused: map") != std::string::npos) {
+            refused++;
+            more = more || l.find("more not logged") != std::string::npos;
+        }
+    ok(("a flush refused every frame for 15 s: logged twice, the second with how many were not (" +
+        std::to_string(refused) + ")")
+           .c_str(),
+       refused == 2 && more && g.cap() < cap0);
+}
+
 int main()
 {
+    evidence_logged_every_10_s();
     no_single_error();
     removal_steps_down();
     evidence_adds_up();
@@ -340,6 +485,8 @@ int main()
     removal_holds();
     barred();
     idle_link();
+    link_lost();
+    link_slow();
     unlimited();
     std::printf(failures ? "%d FAILED\n" : "all ok\n", failures);
     return failures ? 1 : 0;

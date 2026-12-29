@@ -2,6 +2,8 @@
  * Copyright (C) 2026 Robert Nisipeanu */
 #include "link_trace.h"
 
+#include "link_probe.h"   /* parse_tcp_rows */
+
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -113,6 +115,81 @@ int64_t deepest_send_queue(const std::string &table, std::string *peer)
     return best;
 }
 
+int64_t retrans_segs(const std::string &snmp)
+{
+    /* "Tcp: <names>" then "Tcp: <values>" */
+    const size_t h = snmp.find("\nTcp: ");
+    if (h == std::string::npos)
+        return -1;
+    const size_t v = snmp.find("\nTcp: ", h + 1);
+    if (v == std::string::npos)
+        return -1;
+    auto words = [&snmp](size_t from) {
+        std::vector<std::string> w;
+        size_t p = from + 6;
+        const size_t e = snmp.find('\n', p);
+        const std::string line = snmp.substr(p, e == std::string::npos ? std::string::npos : e - p);
+        size_t q = 0;
+        while (q < line.size()) {
+            const size_t sp = line.find(' ', q);
+            const size_t end = sp == std::string::npos ? line.size() : sp;
+            if (end > q)
+                w.push_back(line.substr(q, end - q));
+            q = end + 1;
+        }
+        return w;
+    };
+    const std::vector<std::string> names = words(h), values = words(v);
+    for (size_t i = 0; i < names.size() && i < values.size(); i++)
+        if (names[i] == "RetransSegs")
+            return std::strtoll(values[i].c_str(), nullptr, 10);
+    return -1;
+}
+
+void parse_tcp_rows(const std::string &table, std::vector<TcpRow> *out)
+{
+    const char *p = table.data(), *const end = p + table.size();
+    const char *nl = static_cast<const char *>(std::memchr(p, '\n', (size_t)(end - p)));
+    if (!nl)
+        return;
+    p = nl + 1;   /* past the header */
+    while (p < end) {
+        nl = static_cast<const char *>(std::memchr(p, '\n', (size_t)(end - p)));
+        const char *lend = nl ? nl : end;
+        const char *cur = p;
+        p = nl ? nl + 1 : end;
+        /* sl local remote st tx:rx tr:when retrnsmt uid timeout inode refcnt ptr rto ato qack cwnd */
+        const char *tok[16];
+        size_t len[16];
+        int n = 0;
+        while (n < 16 && next_tok(cur, lend, &tok[n], &len[n]))
+            n++;
+        if (n < 10 || len[3] != 2 || tok[3][0] != '0' || tok[3][1] != '1' || loopback(tok[2], len[2]))
+            continue;
+        TcpRow r;
+        r.peer = peer_text(tok[2], len[2]);
+        r.key = std::string(tok[1], len[1]) + ">" + std::string(tok[2], len[2]) + "#" + std::string(tok[9], len[9]);
+        const char *colon = static_cast<const char *>(std::memchr(tok[4], ':', len[4]));
+        r.queue = parse_hex(tok[4], colon ? (size_t)(colon - tok[4]) : len[4]);
+        r.timer = (unsigned)parse_hex(tok[5], 2);
+        r.timeouts = (unsigned)parse_hex(tok[6], len[6]);
+        if (n == 16)
+            r.cwnd = std::atoi(std::string(tok[15], len[15]).c_str());
+        out->push_back(r);
+    }
+}
+
+std::string link_slow(const LinkTrace::Second &s)
+{
+    if (s.heartbeat_ms >= kSlowReplyMs && s.heartbeat_ms < kSilentReplyMs)
+        return "a heartbeat reply took " + std::to_string((long long)s.heartbeat_ms) + " ms";
+    if (s.timeouts >= 1)
+        return "a retransmission timeout on the writes' connection";
+    if (s.probe_ms >= kSlowProbeMs)
+        return "window probes for " + std::to_string((long long)s.probe_ms) + " ms";
+    return "";
+}
+
 void LinkTrace::add(const Second &s)
 {
     recent_.push_back(s);
@@ -134,6 +211,22 @@ std::string LinkTrace::recent_text() const
             deepest = &x;
     if (deepest)
         s += " (deepest to " + deepest->peer + ")";
+    bool probed = false, counted = false;
+    for (const Second &x : recent_) {
+        probed = probed || x.low_kb >= 0;
+        counted = counted || x.retrans >= 0 || x.heartbeat_ms >= 0;
+    }
+    if (probed) {
+        series(&s, "; queue low KB", recent_, [](const Second &x) { return x.low_kb; });
+        series(&s, "; not drained ms", recent_, [](const Second &x) { return x.undrained_ms; });
+        series(&s, "; timeouts", recent_, [](const Second &x) { return x.timeouts; });
+        series(&s, "; window probe ms", recent_, [](const Second &x) { return x.probe_ms; });
+        series(&s, "; cwnd", recent_, [](const Second &x) { return x.cwnd; });
+    }
+    if (counted) {
+        series(&s, "; retransmitted", recent_, [](const Second &x) { return x.retrans; });
+        series(&s, "; heartbeat ms", recent_, [](const Second &x) { return x.heartbeat_ms; });
+    }
     return s;
 }
 
@@ -141,8 +234,15 @@ std::string LinkTrace::minute_text()
 {
     uint64_t kb = 0, top = 0, holds = 0;
     int64_t queue = -1, queue_sum = 0, queue_n = 0;
+    int64_t undrained = -1, timeouts = -1, probe = 0, retrans = -1, heartbeat = -1;
     std::string peer;
     for (const Second &x : minute_) {
+        undrained = x.undrained_ms > undrained ? x.undrained_ms : undrained;
+        timeouts = x.timeouts > timeouts ? x.timeouts : timeouts;
+        probe += x.probe_ms > 0 ? x.probe_ms : 0;
+        if (x.retrans >= 0)
+            retrans = (retrans > 0 ? retrans : 0) + x.retrans;
+        heartbeat = x.heartbeat_ms > heartbeat ? x.heartbeat_ms : heartbeat;
         kb += x.kb;
         top = x.kb > top ? x.kb : top;
         holds += x.holds;
@@ -165,10 +265,27 @@ std::string LinkTrace::minute_text()
                   n, (unsigned long long)(kb / n), (unsigned long long)top, (unsigned long long)holds);
     std::string s = b;
     if (queue < 0)
-        return s + "not read";
-    std::snprintf(b, sizeof b, "%lld KB at most (to %s), %lld on average", (long long)queue, peer.c_str(),
-                  (long long)(queue_sum / queue_n));
-    return s + b;
+        s += "not read";
+    else {
+        std::snprintf(b, sizeof b, "%lld KB at most (to %s), %lld on average", (long long)queue, peer.c_str(),
+                      (long long)(queue_sum / queue_n));
+        s += b;
+    }
+    if (undrained >= 0) {
+        std::snprintf(b, sizeof b, "; its queue not drained %lld ms at most, %lld timeouts in a row at most, window "
+                                   "probes %lld ms",
+                      (long long)undrained, (long long)timeouts, (long long)probe);
+        s += b;
+    }
+    if (retrans >= 0) {
+        std::snprintf(b, sizeof b, "; %lld segments retransmitted", (long long)retrans);
+        s += b;
+    }
+    if (heartbeat >= 0) {
+        std::snprintf(b, sizeof b, "; heartbeat replies %lld ms at most", (long long)heartbeat);
+        s += b;
+    }
+    return s;
 }
 
 }  // namespace crs

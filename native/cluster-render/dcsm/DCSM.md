@@ -23,7 +23,7 @@ dcsm.onAvailability = ...;              // then fetch()
 dcsm.onFetchStatus  = ...;              // E_FETCH_STATUS_FETCHED -> map()
 dcsm.onMapStatus    = ...;              // final E_MAP_STATUS_MAPPED_FOREGROUND
 dcsm.onSlots        = ...;              // slot E_SLOT_STATUS_OCCUPIED
-dcsm.onReply        = ...;              // (method id, ok, EDcsm2Status)
+dcsm.onReply        = ...;              // (method id, SOME/IP session, ok, EDcsm2Status, text)
 dcsm.onHeartbeat    = ...;              // kRequest: first reply, bad reply, silence, resumed
 dcsm.start();
 std::thread([app] { app->start(); });   // vsomeip's loop
@@ -36,6 +36,14 @@ interface's name of every `EDcsm2Status`. The client sends
 `reqSlotStatusUpdate` each time the service becomes available. Requests sent
 while the service is unavailable are dropped, so wait for
 `onAvailability(true)` before sending.
+
+`fetch`, `map`, `unmap` and `unfetch` return the session assigned by
+vsomeip. The render thread records that session before it drains replies.
+Dcsm2 replies identify the request by method and session even though the
+reply payload contains only a status. If the same pair is still outstanding
+at wrap, neither reply is used. Scene IDs in notifications are separate.
+The reply text names the status or gives the SOME/IP message type and
+return code or the incorrect payload length.
 
 ## Protocol
 

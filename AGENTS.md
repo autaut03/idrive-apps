@@ -3,6 +3,26 @@
 Tools and apps for the iDrive 7 head unit (MGU) of a BMW, installed from the
 mgu Store. Versions and CHANGELOG rules: `CONTRIBUTING.md`.
 
+## Maps on cluster verification
+
+In `native/waze-on-cluster`, use `make test-fast` between edits. It
+runs affected tests and shares successful checks across worktrees. For a
+fresh final check use `make test`. Both compare rollback with the latest
+release. Fetch the release tags when updating the checkout.
+
+Use `make test-history` or `HISTORY=all` for an explicit historical audit.
+The scheduled workflow already covers all tags on synthetic inputs.
+Check for a running equivalent suite before starting another on the same
+host.
+
+## HMI pages
+
+Before building or changing anything on an app's page on the head unit,
+look through the native components available (the stock BMW apps' pages
+and the SDK show them) and pick the best one for each job, as a UI/UX
+designer would, rather than copying the nearest existing row or making
+everything labels and buttons.
+
 ## Pull requests by AI agents
 
 A pull request opened, or mostly written, by an AI agent says in its

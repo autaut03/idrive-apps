@@ -1,7 +1,9 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Robert Nisipeanu
-/* Every released carplay and aapd patcher against this version (PATCH.md
+/* The default is the latest release. Use make test-history or set
+ * HISTORY=all for the complete matrix described below.
+ * Every released carplay and aapd patcher against this version (PATCH.md
  * "Rollback"): each release's own patchers and boot recovery, taken from its
  * release tag, acting on carplay and aapd as this version leaves them (stock
  * on disk, the patches in memory), and this version acting on files each
@@ -28,14 +30,16 @@
  *                  knows F's URL too
  *   H 0.10.4-0.10.12 G, writing F's URL again, and the ShowUI URL edit;
  *                  0.10.6 writes the safe area 476x306 at 306,72, every
- *                  other release and this version's plan 504x368 at 286,72
+ *                  other release 504x368 at 286,72, and this version's
+ *                  plan 8x368 at 534,72
  *   I 0.11.0-      as this version: the patch planned in memory, carplay
  *                  stock on disk; an earlier patch in the file put back
  * Groups A-D know four edits, E-G five, H, I and this version six. E and F
  * write and know the map URL (`maps:/car/instrumentcluster/map`) only, G
  * writes the URL with `?showETA=yes` and restores either, H writes the map
  * URL and the ShowUI URL, and H, I and this version restore either form of
- * the map URL. Only H, I and this version know the ShowUI URL edit. The app's
+ * the map URL. Only H, I and this version know the ShowUI URL edit; H and I
+ * ask for the URL with ETA there, this version for the map alone. The app's
  * patch on disk is the one the last of H (earlier_patcher.js) writes; I and
  * this version write none.
  *
@@ -88,11 +92,11 @@ var tmp = require('./tmp.js');
 var cp = require('child_process');
 var synthetic = require('./synthetic_carplay.js');
 var earlier = require('./earlier_patcher.js');
-var releaseTags = require('./release_tags.js');
+var history = require('./history.js').read();
+if (!history) { process.stdout.write('SKIP: not in a git checkout\n'); process.exit(0); }
 var locator = require('../carplay_locate.js');
 
 var NEW = path.join(__dirname, '..');
-var REPO = path.join(__dirname, '..', '..', '..', '..');
 var BIN = process.env.CARPLAY_BIN || '';
 
 var PART = 0, PARTS = 1;
@@ -111,11 +115,9 @@ function take() { return units++ % PARTS === PART; }
 function unit(fn) { if (!take()) return; inUnit++; try { fn(); } finally { inUnit--; } }
 async function unitAsync(fn) { if (!take()) return; inUnit++; try { await fn(); } finally { inUnit--; } }
 
-var fails = 0;
+var check = require('./checks.js')(), workerErrors = 0;
 function ok(name, cond, detail) {
-    if (PART !== 0 && !inUnit) return;   /* part 0 reports what every part works out alike */
-    process.stdout.write((cond ? 'ok   ' : 'FAIL ') + name + (detail !== undefined && !cond ? '  — ' + detail : '') + '\n');
-    if (!cond) fails++;
+    if (PART === 0 || inUnit) check(name, cond, detail);
 }
 
 /* ---- the releases ------------------------------------------------------- */
@@ -131,6 +133,12 @@ function group(v) {
 var SITES_DECIDE = '0.14.3';
 /* The first release that reads a v 2 record (inmem.js readRecord). */
 var READS_V2 = '0.14.19';
+/* The first release whose plan lays the app's patch with this version's
+ * safe area and the ShowUI URL asking for the map alone (PLAN_MAP_ALONE). */
+var PLANS_MAP_ALONE = '0.15.0';
+/* The first release whose plan also gives the cluster display a max FPS of
+ * 30 (Edit 7, PLAN_PATCH). */
+var PLANS_MAX_FPS = '0.16.2';
 /* The first release that reads a v 3 record (inmem.js readRecord), whose
  * preload library applies the plan's redirect (preload/wocpatch.c). */
 var READS_V3 = '0.14.20';
@@ -138,21 +146,8 @@ var READS_V3 = '0.14.20';
  * bytes at its sites to decide: the locator's checks alone (part 6b). */
 var LOCATOR_DECIDES = '0.14.7';
 
-var list = releaseTags.list(), fetchWhy = '';
-if (list === null) { process.stdout.write('SKIP: not in a git checkout\n'); process.exit(0); }
-/* none, or only those earlier_patcher.js fetched */
-if (list.indexOf('waze-on-cluster@0.5.0') < 0) { fetchWhy = releaseTags.fetch('waze-on-cluster@*'); list = releaseTags.list() || []; }
-ok('the release tags are at hand', list.indexOf('waze-on-cluster@0.5.0') >= 0, 'no waze-on-cluster@0.5.0 tag, and fetching the tags failed: ' + fetchWhy);
-if (!list.length) process.exit(1);
-
 var dir = tmp.dir();
-var RELEASES = list.map(function (t) { return t.slice('waze-on-cluster@'.length); }).filter(function (v) { return /^\d+\.\d+\.\d+$/.test(v); })
-    .sort(cmp).filter(function (v) { return BIN || group(v) !== 'A'; });
-RELEASES.forEach(function (v) {
-    var d = path.join(dir, 'rel', v);
-    fs.mkdirSync(d, { recursive: true });
-    cp.execSync('git archive "waze-on-cluster@' + v + '" native/waze-on-cluster/patch | tar -x -C "' + d + '" --strip-components=3', { cwd: REPO });
-});
+var RELEASES = history.selected.filter(function (v) { return BIN || group(v) !== 'A'; });
 
 /* This version as the release it becomes: unless the newest release ships
  * this version's patch folder, it joins RELEASES as that release's version
@@ -167,11 +162,13 @@ function shippedFiles(d, sub) {
     });
     return out;
 }
-var NEWEST = RELEASES[RELEASES.length - 1], NEXT = null;
-if (NEWEST && shippedFiles(path.join(dir, 'rel', NEWEST)).join('\n') !== shippedFiles(NEW).join('\n')) {
+var NEWEST = RELEASES[RELEASES.length - 1], NEXT = null, NEW_FILES = shippedFiles(NEW).join('\n');
+function reusable(d) {
+    return d === NEW || (d === history.dirs[NEWEST] && cmp(NEWEST, '0.18.7') >= 0);
+}
+if (NEWEST && shippedFiles(history.dirs[NEWEST]).join('\n') !== NEW_FILES) {
     NEXT = semver(NEWEST).map(function (n, i) { return i === 2 ? n + 1 : n; }).join('.');
-    fs.mkdirSync(path.join(dir, 'rel', NEXT), { recursive: true });
-    cp.execFileSync('cp', ['-R', NEW + '/.', path.join(dir, 'rel', NEXT)]);
+    history.dirs[NEXT] = NEW;
     RELEASES.push(NEXT);
 }
 process.stdout.write('releases: ' + RELEASES[0] + ' to ' + NEWEST + (NEXT ? ', and this version as ' + NEXT : ', the newest this version') + '\n');
@@ -197,8 +194,8 @@ function snapshot() { var o = {}; FILES.forEach(function (s) { try { o[s] = fs.r
 function put(snap) { clear(); Object.keys(snap).forEach(function (s) { fs.writeFileSync(TGT + s, snap[s], { mode: s ? 0o600 : 0o755 }); }); }
 
 function patcher(d, args) {
-    var r = cp.spawnSync(process.execPath, [path.join(d, 'carplay_patch.js')].concat(args), { encoding: 'utf8', env: ENV });
-    return { code: r.status, out: (r.stdout || '') + (r.stderr || '') };
+    var argv = [path.join(d, 'carplay_patch.js')].concat(args);
+    return require('./fast_cli.js').invoke(argv, ENV, reusable(d));
 }
 /* The patch each version writes: the app's (high panel, stock AVB sink),
  * --unproven on a synthetic build (Patch button). */
@@ -224,7 +221,12 @@ fs.writeFileSync(DRIVER, [
     '    if (!restorable) { process.stdout.write("RESULT not restorable\\n"); process.exit(0); }',
     '    if (rec.realRestore.length >= 2) rec.realRestore(false, done); else rec.realRestore(done);',
     '}'].join('\n'));
+// The boot drivers before the current restore API need their own process.
+function reuseRestore(d, name) {
+    return reusable(d) && process.env.WOC_SCANS && !require('./fast_cli.js').first(d + '/recovery.js', name);
+}
 function recover(d, g) {
+    if (reuseRestore(d, 'carplay')) return require('./hook_worker.js')({ restore: 'carplay', release: d }, ENV, 60000).restore;
     var r = cp.spawnSync(process.execPath, [DRIVER, d, g], { encoding: 'utf8', env: ENV, timeout: 60000 });
     var m = /^RESULT (.*)$/m.exec(r.stdout || '');
     return m ? m[1] : 'no result: ' + ((r.stdout || '') + (r.stderr || '')).slice(-200);
@@ -233,7 +235,20 @@ function recover(d, g) {
 
 /* ---- what carplay holds ------------------------------------------------- */
 
-var LOC = locator.locate(STOCK), REF = LOC.mapurl, SHOW = LOC.showui;
+/* The locator's report of stock carplay and the app's patch as the last
+ * release that patched the file wrote it, made once a run. */
+var LAST = history.dirs[earlier.TAG.split('@')[1]];
+var ONCE = require('./run_once.js')('rollback-' + require('crypto').createHash('sha256')
+    .update(STOCK).update([LAST, BIN ? '' : '--unproven', NEW_FILES].join('\0')).digest('hex'), function (d) {
+    var loc = locator.locate(STOCK);
+    fs.writeFileSync(path.join(d, 'loc.json'), JSON.stringify(loc));
+    if (!loc.mapurl.ok || !loc.showui.ok) return;
+    clear(); fs.writeFileSync(TGT, STOCK, { mode: 0o755 });
+    var a = apply(LAST), snap = snapshot();
+    fs.writeFileSync(path.join(d, 'apply.json'), JSON.stringify({ code: a.code, out: a.out, target: TGT }));
+    Object.keys(snap).forEach(function (s) { fs.writeFileSync(path.join(d, 'carplay' + s), snap[s]); });
+});
+var LOC = JSON.parse(fs.readFileSync(path.join(ONCE, 'loc.json'), 'utf8')), REF = LOC.mapurl, SHOW = LOC.showui;
 if (!REF.ok || !SHOW.ok) { process.stdout.write('FAIL the URL edits are not located in the build the test runs on: ' + (REF.reason || SHOW.reason) + '\n'); process.exit(1); }
 var MAPURL = [[REF.slot, REF.len], [REF.lea, 7]], SHOWUI = [[SHOW.str, SHOW.len], [SHOW.call, SHOW.callLen]];
 function inRanges(R, i) { return R.some(function (m) { return i >= m[0] && i < m[0] + m[1]; }); }
@@ -260,19 +275,39 @@ var SD = path.join(W, 'var');
 fs.mkdirSync(SD, { recursive: true });
 var IENV = Object.assign({}, ENV, { WOC_STATE_DIR: SD, WOC_PRELOAD_DIR: path.join(W, 'run'), WOC_CODING: car.CODING });
 function clearInmem() { fs.readdirSync(SD).forEach(function (f) { try { fs.unlinkSync(path.join(SD, f)); } catch (e) {} }); }
-/* The in-memory patch's kind ('proven', 'unproven', 'null') and a plan of
- * the app's patch, by the inmem.js in folder d (default this version's). */
-function inmemKind(d) {
-    var r = cp.spawnSync(process.execPath, ['-e', 'console.log(String(require(process.argv[1]).kind("carplay")))', path.join(d || NEW, 'inmem.js')], { encoding: 'utf8', env: IENV });
-    return (r.stdout || '').trim();
+/* Each worker owns a world. Bind its record readers before loading any
+ * overlay, which also imports inmem.js. kind() reads the live files each
+ * time. Recovery always runs in a separate process. */
+Object.assign(process.env, {
+    WOC_CARPLAY: TGT, WOC_STATE_DIR: SD, WOC_PRELOAD_DIR: IENV.WOC_PRELOAD_DIR,
+    WOC_AAPD: path.join(W, 'aapd'), WOC_AAPD_CONF: path.join(W, 'aapd.conf'),
+    WOC_AAPD_RUN_CONF: path.join(W, 'run-aapd.conf')
+});
+function recordKind(d, name) { return String(require(path.join(d || NEW, 'inmem.js')).kind(name)); }
+function inmemKind(d) { return recordKind(d, 'carplay'); }
+function planFor(d, name, args, env) {
+    var file = path.join(d || NEW, 'inmem.js');
+    if (process.env.WOC_SCANS && (!d || reusable(d)) && !require('./fast_cli.js').first(file, name)) {
+        try {
+            return require('./hook_worker.js')({ plan: name, args: args, release: d || NEW }, env, 120000).plan;
+        } catch (e) {
+            // An infrastructure error can also fail the calling assertion.
+            workerErrors++;
+            process.stderr.write('FAIL ' + name + ' plan worker: ' + e.message + '\n');
+            return 'ERR ' + e.message;
+        }
+    }
+    var r = cp.spawnSync(process.execPath, ['-e',
+        'require(process.argv[1]).makePlan(process.argv[2], JSON.parse(process.argv[3]), 60000, function (e) { console.log(e ? "ERR " + e.message : "OK"); })',
+        file, name, JSON.stringify(args)], { encoding: 'utf8', env: env, timeout: 120000 });
+    return (r.stdout || '').trim() || (r.stderr || '').trim().slice(-200);
 }
 /* A release's plan with the arguments its patchd gives (the coding image
  * by --coding); this version's with patchd's, which name no coding. */
 function makePlan(d) {
     var args = d && d !== NEW ? ['--panel', 'high', '--coding', car.CODING] : ['--panel', 'high'];
-    var r = cp.spawnSync(process.execPath, ['-e', 'require(process.argv[1]).makePlan("carplay", JSON.parse(process.argv[2]).concat(process.argv[3] ? ["--unproven"] : []), 60000, function (e) { console.log(e ? "ERR " + e.message : "OK"); })',
-        path.join(d || NEW, 'inmem.js'), JSON.stringify(args), BIN ? '' : '1'], { encoding: 'utf8', env: IENV });
-    return (r.stdout || '').trim();
+    if (!BIN) args.push('--unproven');
+    return planFor(d, 'carplay', args, IENV);
 }
 /* This version's plan turned into one still to make (inmem.js planFailed,
  * as a car software update or a failed plan leaves it), with its own
@@ -314,7 +349,6 @@ function activateIn(d) {
     if (mp !== 'OK') return 'plan: ' + mp;
     return holds() === 'stock' && !fs.existsSync(TGT + '.woc-orig') && inmemKind(d) !== 'null' ? 'planned' : 'not stock: ' + holds();
 }
-function activateNew() { return activateIn(NEW); }
 /* Stock carplay with the plan of the version in folder d, its record
  * describing that very file (a record describes the file by its inode, so
  * each case plans afresh): 'planned' or what failed. */
@@ -322,24 +356,42 @@ function plannedBy(d) { clear(); clearInmem(); fs.writeFileSync(TGT, STOCK, { mo
 
 /* ---- the patches -------------------------------------------------------- */
 
-/* The app's patch as the last release that patched the file wrote it. */
-var LAST = earlier.dir();
-clear(); clearInmem(); fs.writeFileSync(TGT, STOCK, { mode: 0o755 });
-var r = apply(LAST);
+var r = JSON.parse(fs.readFileSync(path.join(ONCE, 'apply.json'), 'utf8')), APP_PATCH = {};
+FILES.forEach(function (s) { try { APP_PATCH[s] = fs.readFileSync(path.join(ONCE, 'carplay' + s)); } catch (e) {} });
+/* the backup's record names the file it was made of: this world's */
+if (APP_PATCH['.woc-orig.json']) APP_PATCH['.woc-orig.json'] = Buffer.from(String(APP_PATCH['.woc-orig.json']).split(JSON.stringify(r.target)).join(JSON.stringify(TGT)));
+put(APP_PATCH);
 ok(earlier.TAG + ', the last release that patches the file, patches the build, the map URL and ShowUI URL edits included', r.code === 0 && mapUrlIn() && showUiIn(), r.out);
-var APP_PATCH = snapshot();
 /* The patch 0.10.4-0.10.5 wrote, as run on the car (carplay 22.28.3). */
 var CAR_PATCH_SHA = 'a241b0e9af9ac1eada5c5ebcf9fab06669a155376b0a5c70cd85f3c1459a88b5';
 if (BIN) ok('that patch is byte for byte the one 0.10.4-0.10.5 wrote', require('crypto').createHash('sha256').update(APP_PATCH['']).digest('hex') === CAR_PATCH_SHA);
-clear(); fs.writeFileSync(TGT, STOCK, { mode: 0o755 });
-(function () {
+/* The plan of the app's patch laid over stock of the releases from
+ * PLANS_MAP_ALONE: that patch with the safe area 8x368 at (534,72) and the
+ * ShowUI URL asking for the map alone (PATCH.md, Edits 4 and 6); that of
+ * the releases from PLANS_MAX_FPS, also with the cluster display's max FPS
+ * 30 (Edit 7), where the build has its site. */
+var PLAN_MAP_ALONE = (function () {
+    var b = Buffer.from(APP_PATCH['']);
+    Buffer.from('0000000008000000', 'hex').copy(b, LOC.res.safe1);
+    Buffer.from('7001000016024800', 'hex').copy(b, LOC.res.safe2);
+    Buffer.from(SHOW.strBytes, 'hex').copy(b, SHOW.str);
+    return b;
+})();
+var PLAN_PATCH = (function () {
+    var b = Buffer.from(PLAN_MAP_ALONE);
+    if (LOC.fps.ok) Buffer.from(LOC.fps.patchedBytes, 'hex').copy(b, LOC.fps.site);
+    return b;
+})();
+unit(function () {
+    clear(); fs.writeFileSync(TGT, STOCK, { mode: 0o755 });
     var mp = makePlan(), laid = null;
     try { laid = require(path.join(NEW, 'carplay_patch.js')).overlay(STOCK, fs.readFileSync(path.join(SD, 'inmem-carplay.plan'), 'utf8')); } catch (e) { laid = { err: e.message }; }
-    ok('this version\'s plan of the app\'s patch laid over stock is that patch, carplay untouched', mp === 'OK' && !laid.err && laid.buf.equals(APP_PATCH['']) && holds() === 'stock',
+    ok('this version\'s plan of the app\'s patch laid over stock is that patch with its safe area, the ShowUI URL the map alone and the max FPS 30, carplay untouched',
+        mp === 'OK' && !laid.err && laid.buf.equals(PLAN_PATCH) && holds() === 'stock',
         mp + ' ' + (laid.err || ''));
     clearInmem();
-})();
-ok('every release from ' + (BIN ? '0.5.0' : '0.7.0') + ' to ' + earlier.TAG.split('@')[1] + ' is tested', RELEASES.indexOf(BIN ? '0.5.0' : '0.7.0') >= 0 && RELEASES.indexOf('0.10.6') >= 0 &&
+});
+if (history.all) ok('rollback fixtures from ' + (BIN ? '0.5.0' : '0.7.0') + ' to ' + earlier.TAG.split('@')[1] + ' are present', RELEASES.indexOf(BIN ? '0.5.0' : '0.7.0') >= 0 && RELEASES.indexOf('0.10.6') >= 0 &&
     RELEASES.indexOf(earlier.TAG.split('@')[1]) >= 0, RELEASES.join(' '));
 var R = LOC.res, SAFE_OFFS = [R.safe1, R.safe2];
 function imm(buf, o) { return buf.slice(o, o + 8); }
@@ -374,7 +426,7 @@ function leftBy(q, p) {
 function wholeBackup(q) { return /^[DEFGHIN]$/.test(relGroup(q)); }
 
 RELEASES.forEach(function (v) { unit(function () {
-    var d = path.join(dir, 'rel', v), g = group(v);
+    var d = history.dirs[v], g = group(v);
     if (g === 'I') { inMemRelease(v, d); return; }
 
     /* 1. The deploy tool's rollback, downgrade or removal of this version:
@@ -400,7 +452,7 @@ RELEASES.forEach(function (v) { unit(function () {
     var newRec = holds() === 'stock';
     put(relPatch); r = removePatch(NEW); var newRm = r.code === 0 && holds() === 'stock';
     put(relPatch); r = uninstall(NEW); var newUn = r.code === 0 && holds() === 'stock';
-    put(relPatch); clearInmem(); var newUp = activateNew();
+    put(relPatch); clearInmem(); var newUp = activateIn(NEW);
     ok(v + ' (' + g + ')\'s patch under this version: a crash loop ends stock, Remove patch and removal stock, its activate puts carplay back to stock and plans in memory',
         newRec && newRm && newUn && newUp === 'planned', [rec, newRec, newRm, newUn, newUp].join(' '));
     if (g === 'H') {
@@ -415,6 +467,45 @@ RELEASES.forEach(function (v) { unit(function () {
     }
 }); });
 
+// A plan is bound to the exact stock inodes. Keep the executable in place
+// only while both its identity and its bytes match. Give each consumer
+// private copies of the release's original plan, record and side files.
+function repeatPlan(up, reset, files, stock, family) {
+    if (!process.env.WOC_SCANS || up !== 'planned') return reset;
+    function stamp() {
+        return files.map(function (f) {
+            var st = fs.statSync(f, { bigint: true });
+            return [st.dev, st.ino, st.ctimeNs, st.mtimeNs, st.size].join(':');
+        }).join('/');
+    }
+    var initial = stamp();
+    var restore = require('./snapshot.js')(fs.readdirSync(SD).filter(function (n) {
+        return !family || n.includes(family);
+    }).map(function (n) { return path.join(SD, n); }));
+    return function () {
+        if (!stock() || stamp() !== initial) return reset();
+        fs.readdirSync(SD).forEach(function (n) {
+            if (!family || n.includes(family)) fs.unlinkSync(path.join(SD, n));
+        });
+        restore();
+        return 'planned';
+    };
+}
+
+function stockPlan(plan, kind, files, stock, family) {
+    var again;
+    function reset() { return plan() === 'OK' ? 'planned' : 'failed'; }
+    return function () {
+        var up = again ? again() : reset();
+        if (!again) again = repeatPlan(up, reset, files, stock, family);
+        return up === 'planned' && kind() !== 'null';
+    };
+}
+
+function cleanCarplay() {
+    return holds() === 'stock' && FILES.slice(1).every(function (x) { return !fs.existsSync(TGT + x); });
+}
+
 /* 1 and 2 for a release that plans the patch in memory (I), as this
  * version does. 1: after this version's deactivate (carplay stock, no
  * plan), its activate plans the app's patch in memory over stock; its boot
@@ -426,19 +517,20 @@ RELEASES.forEach(function (v) { unit(function () {
  * over stock. */
 function inMemRelease(v, d) {
     var up = plannedBy(d), relPlan = readPlan(), relKind = inmemKind(d), newKind = inmemKind();
+    var again = repeatPlan(up, function () { return plannedBy(d); }, [TGT], cleanCarplay);
     var rec = recover(d, 'I'), recH = holds(), recKind = inmemKind(d);
-    var live = plannedBy(d) === 'planned'; r = removePatch(d); var rmH = r.code ? 'refused-' + holds() : holds(), rmKind = inmemKind(d);
-    live = plannedBy(d) === 'planned' && live; r = uninstall(d); var unH = r.code ? 'refused-' + holds() : holds(), unKind = inmemKind(d);
+    var live = again() === 'planned'; r = removePatch(d); var rmH = r.code ? 'refused-' + holds() : holds(), rmKind = inmemKind(d);
+    live = again() === 'planned' && live; r = uninstall(d); var unH = r.code ? 'refused-' + holds() : holds(), unKind = inmemKind(d);
     var laid = null;
     try { laid = require(path.join(d, 'carplay_patch.js')).overlay(STOCK, relPlan); } catch (e) { laid = { err: e.message }; }
-    var isApp = !!laid && !laid.err && laid.buf.equals(APP_PATCH['']);
+    var isApp = !!laid && !laid.err && laid.buf.equals(cmp(v, PLANS_MAX_FPS) >= 0 ? PLAN_PATCH : cmp(v, PLANS_MAP_ALONE) >= 0 ? PLAN_MAP_ALONE : APP_PATCH['']);
     ok(v + ' (I) after this version\'s deactivate: its activate plans the app\'s patch in memory over stock carplay; its file restore, revert and removal leave carplay stock and the plan in place',
         up === 'planned' && isApp && live && relKind !== 'null' && recH === 'stock' && recKind !== 'null' && /stock$/.test(rmH) && rmKind !== 'null' && /stock$/.test(unH) && unKind !== 'null',
         [up, laid && laid.err || isApp, live, relKind, rec, recH, recKind, rmH, rmKind, unH, unKind].join(' '));
     clearInmem(); var ours = makePlan(), backKind = inmemKind(d);
-    live = plannedBy(d) === 'planned'; rec = recover(NEW, 'N'); var nRecH = holds(), nRecKind = inmemKind();
-    live = plannedBy(d) === 'planned' && live; r = removePatch(NEW); var nRmH = r.code ? 'refused-' + holds() : holds(), nRmKind = inmemKind();
-    live = plannedBy(d) === 'planned' && live; var nUp = activateNew();
+    live = again() === 'planned'; rec = recover(NEW, 'N'); var nRecH = holds(), nRecKind = inmemKind();
+    live = again() === 'planned' && live; r = removePatch(NEW); var nRmH = r.code ? 'refused-' + holds() : holds(), nRmKind = inmemKind();
+    live = again() === 'planned' && live; var nUp = activateIn(NEW);
     ok(v + ' (I)\'s patch in memory under this version: each reads the other\'s record; this version\'s file restore and revert leave carplay stock and the plan in place, its activate plans again over stock',
         live && ours === 'OK' && newKind !== 'null' && backKind !== 'null' &&
         nRecH === 'stock' && nRecKind !== 'null' && /stock$/.test(nRmH) && nRmKind !== 'null' && nUp === 'planned',
@@ -478,7 +570,7 @@ var REPS = [];
     if (inG.length) REPS.push(inG[0]);
     if (inG.length > 1) REPS.push(inG[inG.length - 1]);
 });
-function relDir(v) { return v === 'this' ? NEW : path.join(dir, 'rel', v); }
+function relDir(v) { return v === 'this' ? NEW : history.dirs[v]; }
 REPS.forEach(function (p) { unit(function () {
     var pIn = inMem(p), pPatch = null;
     if (pIn) {
@@ -492,7 +584,7 @@ REPS.forEach(function (p) { unit(function () {
     }
     /* each case from P's patch: its file, or stock carplay with its plan */
     function start() { if (pIn) return plannedBy(relDir(p)) === 'planned'; put(pPatch); return true; }
-    REPS.concat(['this']).forEach(function (q) {
+    (history.all ? REPS.concat(['this']) : ['this']).forEach(function (q) {
         var qd = relDir(q), live = start();
         var rec = recover(qd, relGroup(q)), recH = holds();
         live = start() && live; r = removePatch(qd); var rmH = r.code ? (pIn ? 'refused-' + holds() : 'refused') : holds();
@@ -504,6 +596,27 @@ REPS.forEach(function (p) { unit(function () {
     });
 }); });
 
+function interruptions(cases, outcome) {
+    cases.forEach(function (c) { unit(function () {
+        put(APP_PATCH);
+        var b = fs.readFileSync(TGT);
+        c[1](b);
+        fs.writeFileSync(TGT, b);
+        var cut = snapshot(), name = c[0], want = outcome(b);
+        var rec = recover(NEW, 'N'), recH = holds();
+        put(cut); var r = removePatch(NEW); var rmH = r.code ? 'refused' : holds();
+        put(cut); r = uninstall(NEW); var unH = r.code ? 'refused' : holds();
+        put(cut); clearInmem(); var up = activateIn(NEW);
+        var upOk = want === 'patch' ? up === 'planned' : up === 'left' && fs.readFileSync(TGT).equals(cut['']) && inmemKind() === 'null';
+        ok(name + ', this version: a crash loop, Remove patch and removal end stock, its activate ' + (want === 'patch' ? 'puts carplay back to stock and plans in memory' : 'leaves it'),
+            recH === 'stock' && rmH === 'stock' && unH === 'stock' && upOk, [rec, recH, rmH, unH, up].join(' '));
+        RELEASES.filter(function (v) { return history.all && wholeBackup(v); }).forEach(function (v) {
+            put(cut); var rr = recover(history.dirs[v], group(v));
+            ok(name + ', ' + v + ' (' + group(v) + '): a crash loop ends stock', holds() === 'stock', rr + ' ' + holds());
+        });
+    }); });
+}
+
 /* 4. An earlier release's write of the URL edits cut short: a file left
  * with one map URL site of a patched form and the other stock, or the two
  * of different forms, the ShowUI URL edit written; and with the map URL
@@ -513,7 +626,7 @@ REPS.forEach(function (p) { unit(function () {
  * every release from D on a crash loop ends stock. */
 (function () {
     function form(n) { return REF.forms.filter(function (f) { return f.name === n; })[0]; }
-    var call = Buffer.from(SHOW.callBytes, 'hex'), callStock = STOCK.slice(SHOW.call, SHOW.call + SHOW.callLen), str = Buffer.from(SHOW.strBytes, 'hex');
+    var call = Buffer.from(SHOW.callBytes, 'hex'), callStock = STOCK.slice(SHOW.call, SHOW.call + SHOW.callLen), str = Buffer.from(SHOW.strEtaBytes, 'hex');
     var CUT = [['current', null], [null, 'current'], ['eta', 'current'], ['current', 'eta'], ['eta', null], [null, 'eta']].map(function (c) {
         return ['map URL cut short (log string ' + (c[0] || 'stock') + ', lea ' + (c[1] || 'stock') + ')', function (b) {
             STOCK.copy(b, REF.slot, REF.slot, REF.slot + REF.len); STOCK.copy(b, REF.lea, REF.lea, REF.lea + 7);
@@ -530,23 +643,7 @@ REPS.forEach(function (p) { unit(function () {
             STOCK.copy(b, SHOW.str, SHOW.str, SHOW.str + SHOW.len); str.copy(b, SHOW.str, 0, 40); callStock.copy(b, SHOW.call); }],
         ['ShowUI URL cut short (the log text\'s first 40 bytes stock, call site written)', function (b) { STOCK.copy(b, SHOW.str, SHOW.str, SHOW.str + 40); }],
     ]);
-    CUT.forEach(function (c) { unit(function () {
-        put(APP_PATCH);
-        var b = fs.readFileSync(TGT);
-        c[1](b);
-        fs.writeFileSync(TGT, b);
-        var cut = snapshot(), name = c[0];
-        var rec = recover(NEW, 'N'), recH = holds();
-        put(cut); r = removePatch(NEW); var rmH = r.code ? 'refused' : holds();
-        put(cut); r = uninstall(NEW); var unH = r.code ? 'refused' : holds();
-        put(cut); clearInmem(); var up = activateNew(), upLeft = up === 'left' && fs.readFileSync(TGT).equals(cut['']) && inmemKind() === 'null';
-        ok(name + ', this version: a crash loop, Remove patch and removal end stock, its activate leaves it',
-            recH === 'stock' && rmH === 'stock' && unH === 'stock' && upLeft, [rec, recH, rmH, unH, up].join(' '));
-        RELEASES.filter(function (v) { return wholeBackup(v); }).forEach(function (v) {
-            put(cut); var rr = recover(path.join(dir, 'rel', v), group(v));
-            ok(name + ', ' + v + ' (' + group(v) + '): a crash loop ends stock', holds() === 'stock', rr + ' ' + holds());
-        });
-    }); });
+    interruptions(CUT, function () { return 'left'; });
 })();
 
 /* 5. An earlier release's write of the geometry edit cut short, or one it
@@ -585,24 +682,7 @@ REPS.forEach(function (p) { unit(function () {
             imm(STOCK, R.safe2).copy(b, R.safe2); imm(APPB, R.safe2).copy(b, R.safe2, 0, 2); }],
         ['geometry cut short (the safe x,y written, the safe height stock)', function (b) { imm(STOCK, R.safe2).copy(b, R.safe2, 0, 4); }],
     ];
-    CUT.forEach(function (c) { unit(function () {
-        put(APP_PATCH);
-        var b = fs.readFileSync(TGT);
-        c[1](b);
-        fs.writeFileSync(TGT, b);
-        var cut = snapshot(), name = c[0], want = outcome(b);
-        var rec = recover(NEW, 'N'), recH = holds();
-        put(cut); r = removePatch(NEW); var rmH = r.code ? 'refused' : holds();
-        put(cut); r = uninstall(NEW); var unH = r.code ? 'refused' : holds();
-        put(cut); clearInmem(); var up = activateNew();
-        var upOk = want === 'patch' ? up === 'planned' : up === 'left' && fs.readFileSync(TGT).equals(cut['']);
-        ok(name + ', this version: a crash loop, Remove patch and removal end stock, its activate ' + (want === 'patch' ? 'puts carplay back to stock and plans in memory' : 'leaves it'),
-            recH === 'stock' && rmH === 'stock' && unH === 'stock' && upOk, [rec, recH, rmH, unH, up].join(' '));
-        RELEASES.filter(function (v) { return wholeBackup(v); }).forEach(function (v) {
-            put(cut); var rr = recover(path.join(dir, 'rel', v), group(v));
-            ok(name + ', ' + v + ' (' + group(v) + '): a crash loop ends stock', holds() === 'stock', rr + ' ' + holds());
-        });
-    }); });
+    interruptions(CUT, outcome);
 })();
 
 /* 6. The patch in memory (PATCH.md "In memory"): this version leaves
@@ -616,13 +696,13 @@ REPS.forEach(function (p) { unit(function () {
  * layout: the file restore and the revert leave carplay stock and the plan
  * in place, and the activate plans again over stock. */
 (function () {
-    clear(); clearInmem(); fs.writeFileSync(TGT, STOCK, { mode: 0o755 });
-    var mp = makePlan();
-    ok('this version plans the patch in memory over stock carplay, writing nothing to it', mp === 'OK' && fs.readFileSync(TGT).equals(STOCK) && inmemKind() !== 'null', mp);
-    var inmemState = snapshot();
-    /* Each case starts from carplay as this version leaves it, its record
-     * describing that very file (planned again after the file is put). */
-    function fresh() { put(inmemState); return makePlan() === 'OK' && inmemKind() !== 'null'; }
+    unit(function () {
+        clear(); clearInmem(); fs.writeFileSync(TGT, STOCK, { mode: 0o755 });
+        var mp = makePlan();
+        ok('this version plans the patch in memory over stock carplay, writing nothing to it', mp === 'OK' && fs.readFileSync(TGT).equals(STOCK) && inmemKind() !== 'null', mp);
+    });
+    var fresh = stockPlan(function () { clearInmem(); put({ '': STOCK }); return makePlan(); },
+        inmemKind, [TGT], cleanCarplay);
     RELEASES.forEach(function (v) { unit(function () {
         var vd = relDir(v), g = relGroup(v), live = true;
         if (g === 'I') {
@@ -647,12 +727,14 @@ REPS.forEach(function (p) { unit(function () {
             apH === 'patched' && kind === 'null' && backH === 'stock' && unH === 'stock',
             [live, rec, recH, recKind, rmH, rmKind, apH, kind, thisRec, backH, unH].join(' '));
     }); });
-    var live = fresh(), rec = recover(NEW, 'N'), recH = holds(), recKind = inmemKind();
-    live = fresh() && live; r = removePatch(NEW); var rmH = r.code ? 'refused-' + holds() : holds(), rmKind = inmemKind();
-    live = fresh() && live; var up = activateNew();
-    ok('this version over the patch in memory: a crash loop and Remove patch leave carplay stock and the plan armable, its activate plans again over stock',
-        live && recH === 'stock' && recKind !== 'null' && (rmH === 'stock' || rmH === 'refused-stock') && rmKind !== 'null' && up === 'planned',
-        [live, rec, recH, recKind, rmH, rmKind, up].join(' '));
+    unit(function () {
+        var live = fresh(), rec = recover(NEW, 'N'), recH = holds(), recKind = inmemKind();
+        live = fresh() && live; r = removePatch(NEW); var rmH = r.code ? 'refused-' + holds() : holds(), rmKind = inmemKind();
+        live = fresh() && live; var up = activateIn(NEW);
+        ok('this version over the patch in memory: a crash loop and Remove patch leave carplay stock and the plan armable, its activate plans again over stock',
+            live && recH === 'stock' && recKind !== 'null' && (rmH === 'stock' || rmH === 'refused-stock') && rmKind !== 'null' && up === 'planned',
+            [live, rec, recH, recKind, rmH, rmKind, up].join(' '));
+    });
 })();
 
 /* 6b. carplay 22.28.3's build-id with other bytes than the shipped file:
@@ -694,20 +776,22 @@ if (BIN) [['another debuglink CRC', function (b) { b[0x352448] ^= 0x5a; }, SITES
         return { live: live, out: out, written: out.indexOf('written') >= 0 };
     }
     RELEASES.forEach(function (v) { unit(function () {
-        var g = group(v), x = relOver(path.join(dir, 'rel', v), g, false), plans = cmp(v, variant[2]) >= 0;
+        var g = group(v), x = relOver(history.dirs[v], g, false), plans = cmp(v, variant[2]) >= 0;
         ok(v + ' (' + g + ') over ' + NAME + ': its ' + (g === 'I' ? 'plan' : 'patch') + (plans ? ' made' : ' refused') + ', the file never written',
             x.live && !x.written && x.out[0] === (plans ? 'plan made' : g === 'I' ? 'plan refused' : 'apply refused'), x.out.join(' '));
-        var y = relOver(path.join(dir, 'rel', v), g, true);
+        var y = relOver(history.dirs[v], g, true);
         ok(v + ' (' + g + ') over this version\'s plan of ' + NAME + ': the file never written', y.live && !y.written, y.out.join(' '));
     }); });
-    /* a first plan goes on trial */
-    start(false); makePlan();
-    var trial = null;
-    try { trial = JSON.parse(fs.readFileSync(path.join(SD, 'inmem-carplay.json'), 'utf8')).trial; } catch (e) {}
-    var n = relOver(NEW, 'N', false);
-    ok('this version over ' + NAME + ': plans the patch in memory on trial, the file never written',
-        n.live && !n.written && n.out[0] === 'plan made' && trial === true, n.out.join(' ') + ' trial ' + trial);
-    clear(); clearInmem();
+    unit(function () {
+        /* a first plan goes on trial */
+        start(false); makePlan();
+        var trial = null;
+        try { trial = JSON.parse(fs.readFileSync(path.join(SD, 'inmem-carplay.json'), 'utf8')).trial; } catch (e) {}
+        var n = relOver(NEW, 'N', false);
+        ok('this version over ' + NAME + ': plans the patch in memory on trial, the file never written',
+            n.live && !n.written && n.out[0] === 'plan made' && trial === true, n.out.join(' ') + ' trial ' + trial);
+        clear(); clearInmem();
+    });
 });
 
 /* 7. Android Auto: aapd and aapd.conf, every release from 0.8.0 (its own
@@ -719,10 +803,9 @@ var AAPD_BIN = process.env.AAPD_BIN || '', AAPD_CONF = process.env.AAPD_CONF || 
     var A = path.join(W, 'aapd'), AC = path.join(W, 'aapd.conf'), DF = path.join(W, 'df');
     fs.writeFileSync(DF, '#!/bin/sh\necho "Filesystem 1024-blocks Used Available Capacity Mounted"\necho "/dev/root 999999 1 1048576 1% /"\n', { mode: 0o755 });
     var AENV = Object.assign({}, IENV, { WOC_AAPD: A, WOC_AAPD_CONF: AC, WOC_DF: DF, WOC_AAPD_RUN_CONF: path.join(W, 'run-aapd.conf') });
-    var AFILES = ['', '.woc-orig', '.woc-orig.json', '.woc-patch.json', '.woc-running'];
-    function aClear() { [A, AC].forEach(function (f) { AFILES.forEach(function (x) { try { fs.unlinkSync(f + x); } catch (e) {} }); }); }
+    function aClear() { [A, AC].forEach(function (f) { FILES.forEach(function (x) { try { fs.unlinkSync(f + x); } catch (e) {} }); }); }
     function aStock() { aClear(); fs.writeFileSync(A, AA_STOCK, { mode: 0o755 }); fs.writeFileSync(AC, AA_CONF, { mode: 0o644 }); }
-    function aSnap() { var o = {}; [A, AC].forEach(function (f) { AFILES.forEach(function (x) { try { o[f + x] = fs.readFileSync(f + x); } catch (e) {} }); }); return o; }
+    function aSnap() { var o = {}; [A, AC].forEach(function (f) { FILES.forEach(function (x) { try { o[f + x] = fs.readFileSync(f + x); } catch (e) {} }); }); return o; }
     function aPut(snap) { aClear(); Object.keys(snap).forEach(function (f) { fs.writeFileSync(f, snap[f], { mode: /\.woc-/.test(f) ? 0o600 : f === A ? 0o755 : 0o644 }); }); }
     /* 'stock' (both files as they ship, no backup of ours), else what differs */
     function aHolds() {
@@ -730,8 +813,8 @@ var AAPD_BIN = process.env.AAPD_BIN || '', AAPD_CONF = process.env.AAPD_CONF || 
         return a && c ? (b ? 'stock, backups' : 'stock') : !a && !c ? 'patched' : !a ? 'aapd patched' : 'aapd.conf patched';
     }
     function aPatcher(d, args) {
-        var r = cp.spawnSync(process.execPath, [path.join(d, 'aapd_patch.js')].concat(args, ['--target', A, '--conf', AC, '--coding', car.CODING]), { encoding: 'utf8', env: AENV });
-        return { code: r.status, out: (r.stdout || '') + (r.stderr || '') };
+        var argv = [path.join(d, 'aapd_patch.js')].concat(args, ['--target', A, '--conf', AC, '--coding', car.CODING]);
+        return require('./fast_cli.js').invoke(argv, AENV, reusable(d));
     }
     var ADRIVER = path.join(dir, 'recover-aa.js');
     fs.writeFileSync(ADRIVER, [
@@ -742,19 +825,16 @@ var AAPD_BIN = process.env.AAPD_BIN || '', AAPD_CONF = process.env.AAPD_CONF || 
         'if (rec.restoreTarget) { if (rec.restoreTarget.length >= 5) rec.restoreTarget(t, false, 3, done); else rec.restoreTarget(t, false, done); }',
         'else { var r = new rec.Recovery({ target: t }); if (r._restore.length >= 2) r._restore(3, done); else r._restore(done); }'].join('\n'));
     function aRecover(d) {
+        if (reuseRestore(d, 'aapd')) return require('./hook_worker.js')({ restore: 'aapd', release: d }, AENV, 60000).restore;
         var r = cp.spawnSync(process.execPath, [ADRIVER, d], { encoding: 'utf8', env: AENV, timeout: 60000 });
         var m = /^RESULT (.*)$/m.exec(r.stdout || '');
         return m ? m[1] : 'no result: ' + ((r.stdout || '') + (r.stderr || '')).slice(-200);
     }
     /* The in-memory Android Auto patch by the inmem.js in folder d (default
      * this version's): its kind, and a plan over the files as they are. */
-    function aInmem(fn, d) {
-        var r = cp.spawnSync(process.execPath, ['-e', fn, path.join(d || NEW, 'inmem.js'), car.CODING], { encoding: 'utf8', env: AENV, timeout: 120000 });
-        return (r.stdout || '').trim() || (r.stderr || '').trim().slice(-200);
-    }
-    function aKind(d) { return aInmem('console.log(String(require(process.argv[1]).kind("aapd")))', d); }
+    function aKind(d) { return recordKind(d, 'aapd'); }
     function aPlan(d) {
-        return aInmem('require(process.argv[1]).makePlan("aapd", ["--conf", process.env.WOC_AAPD_CONF, "--coding", process.argv[2]], 60000, function (e) { console.log(e ? "ERR " + e.message : "OK"); })', d);
+        return planFor(d, 'aapd', ['--conf', AC, '--coding', car.CODING], AENV);
     }
     /* The activate of this version or of a release that patches Android Auto
      * in memory (folder d), as patchd's inmemApply steps it: files with
@@ -779,17 +859,22 @@ var AAPD_BIN = process.env.AAPD_BIN || '', AAPD_CONF = process.env.AAPD_CONF || 
     function aaInMem(v) { return cmp(v, '0.13.0') >= 0; }
     function aClearInmem() { fs.readdirSync(SD).filter(function (f) { return /aapd/.test(f); }).forEach(function (f) { try { fs.unlinkSync(path.join(SD, f)); } catch (e) {} }); }
 
-    var AA_RELEASES = RELEASES.filter(function (v) { return fs.existsSync(path.join(dir, 'rel', v, 'aapd_patch.js')); });
-    ok('every release with an aapd patcher is tested: 0.8.0 to 0.12.1 on disk, 0.13.0 on in memory', AA_RELEASES[0] === '0.8.0' && AA_RELEASES.indexOf('0.10.10') >= 0 &&
+    var AA_RELEASES = RELEASES.filter(function (v) { return fs.existsSync(path.join(history.dirs[v], 'aapd_patch.js')); });
+    ok('the newest release includes Android Auto', AA_RELEASES.indexOf(NEWEST) >= 0, NEWEST);
+    if (history.all) ok('Android Auto rollback fixtures: 0.8.0 to 0.12.1 on disk, 0.13.0 on in memory', AA_RELEASES[0] === '0.8.0' && AA_RELEASES.indexOf('0.10.10') >= 0 &&
         AA_RELEASES.indexOf('0.10.11') >= 0 && AA_RELEASES.indexOf('0.12.1') >= 0 && AA_RELEASES.indexOf('0.13.0') >= 0, AA_RELEASES.join(' '));
-    aStock(); aClearInmem();
-    var mp0 = aPlan();
-    ok('this version plans Android Auto in memory over stock files, writing neither', mp0 === 'OK' && aHolds() === 'stock' && aKind() !== 'null', mp0);
-    var inmemState = aSnap();
-    function fresh() { aPut(inmemState); return aPlan() === 'OK' && aKind() !== 'null'; }
-    aClearInmem();
+    unit(function () {
+        aStock(); aClearInmem();
+        var mp0 = aPlan();
+        ok('this version plans Android Auto in memory over stock files, writing neither', mp0 === 'OK' && aHolds() === 'stock' && aKind() !== 'null', mp0);
+        aClearInmem();
+    });
+    function cleanAa() {
+        return aHolds() === 'stock' && FILES.slice(1).every(function (x) { return !fs.existsSync(A + x) && !fs.existsSync(AC + x); });
+    }
+    var fresh = stockPlan(function () { aClearInmem(); aStock(); return aPlan(); }, aKind, [A, AC], cleanAa, 'aapd');
     AA_RELEASES.forEach(function (v) { unit(function () {
-        var d = path.join(dir, 'rel', v);
+        var d = history.dirs[v];
         if (aaInMem(v)) { aaInMemRelease(v, d); return; }
         /* 1. After this version's deactivate (stock, no backup of ours):
          * the release's activate, a crash loop under it, its Remove patch
@@ -850,18 +935,20 @@ var AAPD_BIN = process.env.AAPD_BIN || '', AAPD_CONF = process.env.AAPD_CONF || 
             return { live: live, out: out, written: out.indexOf('written') >= 0 };
         }
         AA_RELEASES.forEach(function (v) { unit(function () {
-            var d = path.join(dir, 'rel', v), x = relOver(d, aaInMem(v), false), y = relOver(d, aaInMem(v), true), plans = cmp(v, SITES_DECIDE) >= 0;
+            var d = history.dirs[v], x = relOver(d, aaInMem(v), false), y = relOver(d, aaInMem(v), true), plans = cmp(v, SITES_DECIDE) >= 0;
             ok(v + ' over aapd 22.39.3 with bytes appended: its ' + (aaInMem(v) ? 'plan' : 'patch') + (plans ? ' made' : ' refused') + ', aapd and aapd.conf never written',
                 x.live && !x.written && (plans ? x.out[0] === 'plan made' : /refused$/.test(x.out[0])), x.out.join(' | '));
             ok(v + ' over this version\'s Android Auto plan of it: aapd and aapd.conf never written', y.live && !y.written, y.out.join(' | '));
         }); });
-        aStart(false); aPlan();
-        var trial = null;
-        try { trial = JSON.parse(fs.readFileSync(path.join(SD, 'inmem-aapd.json'), 'utf8')).trial; } catch (e) {}
-        var n = relOver(NEW, true, false);
-        ok('this version over aapd 22.39.3 with bytes appended: plans Android Auto in memory on trial, aapd and aapd.conf never written',
-            n.live && !n.written && n.out[0] === 'plan made' && trial === true, n.out.join(' | ') + ' | trial ' + trial);
-        aClear(); aClearInmem();
+        unit(function () {
+            aStart(false); aPlan();
+            var trial = null;
+            try { trial = JSON.parse(fs.readFileSync(path.join(SD, 'inmem-aapd.json'), 'utf8')).trial; } catch (e) {}
+            var n = relOver(NEW, true, false);
+            ok('this version over aapd 22.39.3 with bytes appended: plans Android Auto in memory on trial, aapd and aapd.conf never written',
+                n.live && !n.written && n.out[0] === 'plan made' && trial === true, n.out.join(' | ') + ' | trial ' + trial);
+            aClear(); aClearInmem();
+        });
     })();
 
     /* A release that patches Android Auto in memory (0.13.0 on), as this
@@ -873,15 +960,16 @@ var AAPD_BIN = process.env.AAPD_BIN || '', AAPD_CONF = process.env.AAPD_CONF || 
      * its own edits). Neither writes the files. */
     function aaInMemRelease(v, d) {
         var up = aPlannedBy(d), relKind = aKind(d), newKind = aKind();
+        var again = repeatPlan(up, function () { return aPlannedBy(d); }, [A, AC], cleanAa, 'aapd');
         var rec = aRecover(d), recH = aHolds(), recKind = aKind(d);
-        var live = aPlannedBy(d) === 'planned'; var r = aPatcher(d, ['revert', '--yes']); var rmH = r.code === 0 ? aHolds() : 'refused-' + aHolds(), rmKind = aKind(d);
-        live = aPlannedBy(d) === 'planned' && live; r = aPatcher(d, ['revert', '--yes', '--drop-backup']); var unH = r.code === 0 ? aHolds() : 'refused-' + aHolds(), unKind = aKind(d);
+        var live = again() === 'planned'; var r = aPatcher(d, ['revert', '--yes']); var rmH = r.code === 0 ? aHolds() : 'refused-' + aHolds(), rmKind = aKind(d);
+        live = again() === 'planned' && live; r = aPatcher(d, ['revert', '--yes', '--drop-backup']); var unH = r.code === 0 ? aHolds() : 'refused-' + aHolds(), unKind = aKind(d);
         ok(v + ' after this version\'s deactivate: its activate plans Android Auto in memory over stock files; its file restore and its revert, with and without the backups dropped, leave them stock and the plan in place',
             up === 'planned' && live && relKind !== 'null' && recH === 'stock' && recKind !== 'null' && /stock$/.test(rmH) && rmKind !== 'null' && /stock$/.test(unH) && unKind !== 'null',
             [up, live, relKind, rec, recH, recKind, rmH, rmKind, unH, unKind].join(' | '));
-        live = aPlannedBy(d) === 'planned'; rec = aRecover(NEW); var nRecH = aHolds(), nRecKind = aKind();
-        live = aPlannedBy(d) === 'planned' && live; r = aPatcher(NEW, ['revert', '--yes']); var nRmH = r.code === 0 ? aHolds() : 'refused-' + aHolds(), nRmKind = aKind();
-        live = aPlannedBy(d) === 'planned' && live; var nUp = aActivate();
+        live = again() === 'planned'; rec = aRecover(NEW); var nRecH = aHolds(), nRecKind = aKind();
+        live = again() === 'planned' && live; r = aPatcher(NEW, ['revert', '--yes']); var nRmH = r.code === 0 ? aHolds() : 'refused-' + aHolds(), nRmKind = aKind();
+        live = again() === 'planned' && live; var nUp = aActivate();
         ok(v + '\'s Android Auto patch in memory under this version: this version reads its record as the patch for the files; this version\'s file restore and revert leave them stock and the plan in place, its activate plans again',
             live && newKind !== 'null' && nRecH === 'stock' && nRecKind !== 'null' && /stock$/.test(nRmH) && nRmKind !== 'null' && nUp === 'planned',
             [live, newKind, rec, nRecH, nRecKind, nRmH, nRmKind, nUp].join(' | '));
@@ -918,17 +1006,12 @@ var AAPD_BIN = process.env.AAPD_BIN || '', AAPD_CONF = process.env.AAPD_CONF || 
 
 var NEW_PATCHD_UNIT = fs.readFileSync(path.join(NEW, '..', 'systemd', 'waze-on-cluster-patchd.service'), 'utf8');
 var NEW_COMPONENT = JSON.parse(fs.readFileSync(path.join(NEW, '..', 'component.json'), 'utf8'));
-/* A file of release v, or null when the release has none. */
 function relFile(v, f) {
-    var r = cp.spawnSync('git', ['show', 'waze-on-cluster@' + v + ':native/waze-on-cluster/' + f], { cwd: REPO, encoding: 'utf8', maxBuffer: 1 << 26 });
-    return r.status === 0 ? r.stdout : null;
+    return history.blobs[history.refs['waze-on-cluster@' + v + ':native/waze-on-cluster/' + f]];
 }
 function unitLine(text, key) { var m = new RegExp('^' + key + '=(.*)$', 'm').exec(text || ''); return m ? m[1] : null; }
 
-/* The first release that runs the DLT capture in patchd, as this version
- * does: the releases before it have the capture unit checked below. */
-var CAPTURE_IN_PATCHD = '0.14.6';
-/* Each release's files before CAPTURE_IN_PATCHD as a downgrade lays them,
+/* Each release's files before 0.14.6 as a downgrade lays them,
  * and what the process model below runs of them: its capture unit runs
  * current/dlt_capture.js with `restore` in ExecStopPost, which this
  * version's dlt_capture.js keeps (an update cut short runs this version's
@@ -936,16 +1019,16 @@ var CAPTURE_IN_PATCHD = '0.14.6';
  * runs current/patchd.js with no arguments and nothing in ExecStopPost; its
  * patchd.js has no capture code and runs as its daemon with --dlt-capture
  * (a downgrade keeps this version's patchd unit until the next install). */
-var ALL = list.map(function (t) { return t.slice('waze-on-cluster@'.length); }).filter(function (v) {
-    return /^\d+\.\d+\.\d+$/.test(v) && cmp(v, CAPTURE_IN_PATCHD) < 0;
-}).sort(cmp);
 var byBlob = {}, kinds = {};
-ALL.forEach(function (v) {
+history.old.forEach(function (v) {
     var cap = relFile(v, 'systemd/waze-on-cluster-capture.service'), pu = relFile(v, 'systemd/waze-on-cluster-patchd.service');
-    var pd = relFile(v, 'patch/patchd.js') || '', dc = relFile(v, 'patch/dlt_capture.js');
+    var pd = relFile(v, 'patch/patchd.js'), dc = relFile(v, 'patch/dlt_capture.js');
+    (byBlob[dc] = byBlob[dc] || []).push(v);
+    if (!kinds[dc]) kinds[dc] = { v: v, unit: pu };
+    if (PART !== 0) return;
     ok(v + '\'s capture unit runs current/dlt_capture.js, ExecStopPost `restore`, which this version\'s dlt_capture.js keeps',
         unitLine(cap, 'ExecStart') === '/usr/bin/node /var/opt/waze-on-cluster/current/dlt_capture.js' &&
-        unitLine(cap, 'ExecStopPost') === '/usr/bin/node /var/opt/waze-on-cluster/current/dlt_capture.js restore' && dc !== null,
+        unitLine(cap, 'ExecStopPost') === '/usr/bin/node /var/opt/waze-on-cluster/current/dlt_capture.js restore',
         unitLine(cap, 'ExecStart') + ' | ' + unitLine(cap, 'ExecStopPost'));
     ok(v + '\'s patchd unit runs current/patchd.js with no arguments, nothing in ExecStopPost',
         unitLine(pu, 'ExecStart') === '/usr/bin/node /var/opt/waze-on-cluster/current/patchd.js' && unitLine(pu, 'ExecStopPost') === null,
@@ -954,17 +1037,15 @@ ALL.forEach(function (v) {
     ok(v + '\'s patchd.js has no capture code and runs as the daemon with --dlt-capture', argv.length === 1 &&
         /^process\.argv\[2\] === 'activate' \|\| process\.argv\[2\] === 'deactivate'\) oneShot\(process\.argv\[2\]\);$/.test(argv[0]) &&
         /oneShot\(process\.argv\[2\]\);\s*\nelse main\(\);/.test(pd) && !/dlt_capture\.js|--dlt-capture/.test(pd), argv.join(' / '));
-    if (dc === null) return;
-    (byBlob[dc] = byBlob[dc] || []).push(v);
-    if (!kinds[dc]) kinds[dc] = { v: v, unit: pu };
 });
-ok('the releases\' capture scripts are at hand: the two dlt_capture.js the releases ship', Object.keys(byBlob).length >= 2, Object.keys(byBlob).length);
+if (history.all) ok('the releases\' capture scripts are at hand: the two dlt_capture.js the releases ship', Object.keys(byBlob).length >= 2, Object.keys(byBlob).length);
 ok('this version runs the capture in patchd, with no capture unit and its recmgr name kept',
     /^ExecStart=\/usr\/bin\/node \/var\/opt\/waze-on-cluster\/current\/patchd\.js --dlt-capture$/m.test(NEW_PATCHD_UNIT) &&
     !NEW_COMPONENT.units.some(function (u) { return u.name === 'waze-on-cluster-capture.service'; }) &&
     NEW_COMPONENT.recmgr.indexOf('waze-on-cluster-capture') >= 0);
 
 (async function () {
+    if (!history.all) return;
     /* The process model (capture_units_model.js), for each distinct
      * dlt_capture.js the releases ship: every step of an update, an Undo
      * update (also one that starts the capture unit before patchd
@@ -988,22 +1069,21 @@ ok('this version runs the capture in patchd, with no capture unit and its recmgr
     function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
     async function until(fn) { for (var t = 0; t < 5000; t += 20) { if (await fn()) return true; await sleep(20); } return false; }
     function run(args) {
-        var c = cp.spawn(process.execPath, args, { env: CENV, stdio: ['ignore', 'pipe', 'pipe'] });
-        c.out = '';
-        c.stdout.on('data', function (d) { c.out += d; });
-        c.stderr.on('data', function (d) { c.out += d; });
+        var c = cp.spawn(process.execPath, args, { env: CENV, stdio: 'ignore' });
         c.done = new Promise(function (r) { c.on('exit', function (code) { r(code); }); });
         return c;
     }
     async function leaveOpen(args) {
         var c = run(args);
-        await until(async function () { return !!(await dlt.command('status')); });
-        dlt.trace(2);
-        await dlt.command('start');
-        var open = await until(function () { return dlt.state().state === 'open' && dlt.open(); });
-        c.kill('SIGKILL');
-        await c.done;
-        return open;
+        try {
+            await until(async function () { return !!(await dlt.command('status')); });
+            dlt.trace(2);
+            await dlt.command('start');
+            return await until(function () { return dlt.state().state === 'open' && dlt.open(); });
+        } finally {
+            c.kill('SIGKILL');
+            await c.done;
+        }
     }
     async function restoredBy(file) {
         var code = await run([file, 'restore']).done;
@@ -1011,7 +1091,7 @@ ok('this version runs the capture in patchd, with no capture unit and its recmgr
     }
     var HOST = ['-e', 'require(' + JSON.stringify(path.join(NEW, 'dlt_capture.js')) + ').host(function () {});'];
     var blobs = Object.keys(byBlob);
-    for (var i = 0; i < blobs.length; i++) await unitAsync(async function () {
+    async function checkCapture(i) {
         var vs = byBlob[blobs[i]], f = path.join(dir, 'dlt_capture-' + vs[0] + '.js');
         fs.writeFileSync(f, blobs[i]);
         var name = vs[0] + (vs.length > 1 ? '-' + vs[vs.length - 1] : '');
@@ -1021,9 +1101,17 @@ ok('this version runs the capture in patchd, with no capture unit and its recmgr
         open = await leaveOpen(HOST);
         ok('this version\'s capture service in patchd left a capture open: ' + name + '\'s restore puts DLT back', open && await restoredBy(f),
             JSON.stringify(dlt.state()) + ' ' + dlt.modes.join());
-    });
-    await dlt.close();
-})().catch(function (e) { ok('part 8 ran', false, e.stack || e); }).then(function () {
-    process.stdout.write((BIN ? '' : '\n(group A needs CARPLAY_BIN)\n') + (fails ? ('\n' + fails + ' check(s) failed\n') : '\nall checks passed\n'));
-    process.exit(fails ? 1 : 0);
+    }
+    try {
+        for (let i = 0; i < blobs.length; i++) await unitAsync(function () { return checkCapture(i); });
+    } finally { await dlt.close(); }
+})().catch(function (e) {
+    /* unitAsync has unwound by here. Every part must report its own exceptions. */
+    check('part 8 ran', false, e && e.stack || e);
+}).then(function () {
+    if (!BIN && history.all) process.stdout.write('\n(group A needs CARPLAY_BIN)\n');
+    process.exitCode = check.fails || workerErrors ? 1 : 0;
+    if (workerErrors) process.stdout.write('\n' + workerErrors + ' plan worker error(s)\n');
+    if (check.fails) process.stdout.write('\n' + check.fails + ' check(s) failed\n');
+    if (!process.exitCode) process.stdout.write('\nall checks passed\n');
 });

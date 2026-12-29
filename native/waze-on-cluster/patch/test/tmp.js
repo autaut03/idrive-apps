@@ -22,25 +22,24 @@ var spawn = cp.spawn;
 var top = null;
 var children = new Set();
 
-/* Polls for this process; once it is gone, kills the pids in <root>/.pids
- * and removes <root>. */
-var WATCHER = [
-    'var fs = require("fs"), cp = require("child_process");',
-    'var root = process.argv[1], parent = Number(process.argv[2]);',
-    'var t = setInterval(function () {',
-    '    try { process.kill(parent, 0); return; } catch (e) { if (e.code === "EPERM") return; }',
-    '    clearInterval(t);',
-    '    var pids = "";',
-    '    try { pids = fs.readFileSync(root + "/.pids", "utf8"); } catch (e) {}',
-    '    pids.split("\\n").filter(Boolean).forEach(function (p) { try { process.kill(Number(p), "SIGKILL"); } catch (e) {} });',
-    '    try { cp.execFileSync("rm", ["-rf", root]); } catch (e) {}',
-    '}, 200);'
-].join('\n');
+// Only the parent holds the write end, so even SIGKILL delivers EOF.
+var WATCHER = `
+    read -r unused
+    if [ -f "$1/.pids" ]; then
+        while IFS= read -r pid; do
+            case "$pid" in ''|0*|*[!0-9]*) continue ;; esac
+            kill -KILL "$pid" 2>/dev/null || :
+        done < "$1/.pids"
+    fi
+    if [ -d "$1" ]; then exec /bin/rm -rf -- "$1"; fi
+`;
 
 function savePids() {
     var list = [];
-    children.forEach(function (c) { if (c.pid) list.push(c.pid); });
-    try { fs.writeFileSync(path.join(root(), '.pids'), list.join('\n') + '\n'); } catch (e) {}
+    children.forEach(function (c) { list.push(c.pid); });
+    var file = path.join(root(), '.pids');
+    fs.writeFileSync(file + '.new', list.join('\n') + '\n');
+    fs.renameSync(file + '.new', file);
 }
 
 function cleanup() {
@@ -52,7 +51,10 @@ function cleanup() {
 function root() {
     if (!top) {
         top = fs.mkdtempSync(path.join(os.tmpdir(), 'woc-test-'));
-        spawn(process.execPath, ['-e', WATCHER, top, String(process.pid)], { detached: true, stdio: 'ignore' }).unref();
+        var watcher = spawn('/bin/sh', ['-c', WATCHER, 'woc-cleanup', top],
+            { detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
+        watcher.stdin.unref();
+        watcher.unref();
     }
     return top;
 }
@@ -68,6 +70,8 @@ function dir() {
 
 cp.spawn = function () {
     var c = spawn.apply(this, arguments);
+    // Failed spawns can have a handle but no process to signal.
+    if (!c.pid) return c;
     children.add(c);
     c.once('exit', function () { children.delete(c); savePids(); });
     savePids();

@@ -28,6 +28,7 @@
 #include "ceiling_memory.h"
 #include "compositor.h"
 #include "governor.h"
+#include "link_probe.h"
 #include "link_trace.h"
 #include "server.h"
 #include "slots.h"
@@ -59,6 +60,16 @@ struct ServiceConfig {
     /* The TCP tables the send queue is read from (link_trace.h); empty:
      * not read. */
     std::vector<std::string> tcp_tables;
+    /* The connection the writes go over read from tcp_tables every
+     * kProbeMs while writes go (link_probe.h). */
+    bool link_probe = false;
+    /* /proc/net/snmp, for the TCP segments retransmitted; empty: not read. */
+    std::string snmp_path;
+    /* The loss guard (loss_guard.h). */
+    LossGuardConfig loss_guard;
+    /* Shader pacing (Compositor::set_shader_pace_ms); pace 0: none. */
+    int shader_pace_ms = 125;
+    int shader_burst = 16;
 };
 
 class Service {
@@ -83,7 +94,11 @@ public:
     /* Takes everything off the display and unpublishes the scenes, for a
      * clean exit. */
     void shutdown(int64_t now_ms);
+    void heartbeat(bool silent, int64_t now_ms);
 
+    /* The slowest heartbeat reply since the last call, in ms; -1: none.
+     * Unset: not read. */
+    std::function<int64_t()> heartbeat_reply_ms;
     /* Called kTrimMs after the last requested target was released: gives
      * the heap's free pages back to the system (malloc_trim with glibc), so
      * what a session freed does not stay resident while the service idles. */
@@ -121,8 +136,19 @@ private:
     std::unique_ptr<CeilingMemory> memory_;
     LinkTrace trace_;
     int64_t second_ms_ = -1;
+    int64_t sleep_ms_ = -1;   /* CLOCK_BOOTTIME minus the loop clock */
+    void check_sleep(int64_t now_ms);
     WriteStats written_;   /* every target's, at the last sample */
+    bool counters_written_ = false;
     void sample(int64_t now_ms);
+    void write_counters();
+    bool write_beside(const char *name, const std::string &text);
+    static const int64_t kProbeMs = 100;
+    LinkProbe probe_;
+    int64_t probe_ms_ = -1;
+    LinkTrace::Second probe_second_;   /* this second's reads, its connection fields only */
+    int64_t retrans_segs_ = -1;        /* RetransSegs at the last second; -1: not read */
+    void probe(int64_t now_ms);
 };
 
 }  // namespace crs

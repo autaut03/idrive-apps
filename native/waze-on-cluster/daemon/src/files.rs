@@ -308,10 +308,10 @@ pub fn inmem_target(name: &str) -> InmemTarget {
     }
 }
 
-/// readRecord: v 1, 2 or 3
+/// readRecord: v 1 to 7
 pub fn inmem_read_record(name: &str) -> Option<Json> {
     let r = Json::parse(&utf8(&read_file(&inmem_target(name).record).ok()?))?;
-    if !r.object_like() || !(r.get("v").num_is(1.0) || r.get("v").num_is(2.0) || r.get("v").num_is(3.0)) {
+    if !r.object_like() || !(r.get("v").num_is(1.0) || r.get("v").num_is(2.0) || r.get("v").num_is(3.0) || r.get("v").num_is(4.0) || r.get("v").num_is(5.0) || r.get("v").num_is(6.0) || r.get("v").num_is(7.0)) {
         return None;
     }
     Some(r)
@@ -407,6 +407,16 @@ pub fn inmem_disarm(name: &str) -> bool {
     ok
 }
 
+/// the library's hook of the phone's guidance in the service (inmem.js
+/// TARGETS: hook)
+fn guidance_hook(name: &str) -> &'static str {
+    if name == "aapd" {
+        "someip"
+    } else {
+        "cinemo"
+    }
+}
+
 /// armed: this boot's next start is armed with rec and this version's library
 fn inmem_armed(name: &str, rec: &Json, lib: &str) -> bool {
     let t = inmem_target(name);
@@ -422,6 +432,7 @@ fn inmem_armed(name: &str, rec: &Json, lib: &str) -> bool {
     rec.get("planSha256").str_is(&sha256_hex(&plan))
         && first.split(|c: char| c == '=' || is_js_space(c)).any(|x| x == lib)
         && envf.split('\n').any(|l| l == format!("WOC_PATCH_ID={}", inmem_patch_id(rec)))
+        && envf.split('\n').any(|l| l == format!("WOC_GUIDANCE_HOOK={}", guidance_hook(name)))
         && t.copies.iter().all(|(key, run, _)| match read_file(run) {
             Ok(b) => rec.get("copies").get(key).str_is(&sha256_hex(&b)),
             Err(_) => false,
@@ -518,8 +529,16 @@ pub fn inmem_arm(name: &str, lib: &str, systemctl: &str, passwd: &str) -> Arm {
                 std::os::unix::fs::chown(&t.result, Some(uid), Some(gid)).map_err(|e| sys_err(&e, "chown", &t.result, None).message)?;
             }
         }
-        let text = format!("LD_PRELOAD={}{}\nWOC_PATCH_PLAN={}\nWOC_PATCH_RESULT={}\nWOC_PATCH_ID={}\n", if pre.is_empty() { String::new() } else { pre + " " }, lib,
-            t.run_plan, t.result, inmem_patch_id(&rec));
+        let text = format!(
+            "LD_PRELOAD={}{}\nWOC_PATCH_PLAN={}\nWOC_PATCH_RESULT={}\nWOC_PATCH_ID={}\nWOC_GUIDANCE_SOCKET={}\nWOC_GUIDANCE_HOOK={}\n",
+            if pre.is_empty() { String::new() } else { pre + " " },
+            lib,
+            t.run_plan,
+            t.result,
+            inmem_patch_id(&rec),
+            env("WOC_GUIDANCE_SOCKET", "/run/waze-on-cluster/guidance.sock"),
+            guidance_hook(name)
+        );
         write_whole(&t.env, text.as_bytes(), 0o644, false).map_err(|e| e.message)?;
         let _ = fs::remove_file(join(&env("WOC_STATE_DIR", "/var/opt/waze-on-cluster"), &format!("inmem-{}.armerror", name)));
         Ok(())
@@ -615,7 +634,8 @@ fn plan_edits(text: &str) -> Option<Vec<Edit>> {
     if lines.pop() != Some("") || lines.first() != Some(&"wocplan 1") {
         return None;
     }
-    let (mut ended, mut id, mut edits) = (false, false, Vec::new());
+    let (mut ended, mut id, mut edits, mut view, mut lay, mut aa) = (false, false, Vec::new(), false, false, false);
+    let hex = |s: &str| !s.is_empty() && s.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'));
     for l in &lines[1..] {
         let f: Vec<&str> = l.split(' ').collect();
         if ended {
@@ -625,6 +645,16 @@ fn plan_edits(text: &str) -> Option<Vec<Edit>> {
             ("build-id", 2) => id = !f[1].is_empty(),
             ("edit", 5) => edits.push(Edit { va: parse_hex(f[2]), stock: from_hex(f[3]), patched: from_hex(f[4]) }),
             ("redirect", 3) if f[1].starts_with('/') && f[2].starts_with('/') => {}
+            // inmem.js parsePlan: one cp-view line, its two files and the
+            // library's build-id and VIEW_FACTS facts in hex
+            ("cp-view", 34) if !view && f[1].starts_with('/') && f[2].starts_with('/') && f[3..].iter().all(|x| hex(x)) => view = true,
+            // inmem.js parsePlan: one cp-layouts line, its three paths, the
+            // library's build-id and LAYOUTS_NUMS numbers in hex
+            ("cp-layouts", 32) if !lay && f[1..4].iter().all(|x| x.starts_with('/')) && f[4..].iter().all(|x| hex(x)) => lay = true,
+            // inmem.js parsePlan: one aa-layouts line, its three paths, the
+            // library's build-id and AA_LAYOUTS_NUMS (or AA_LAYOUTS_ONE)
+            // numbers of 1 to 40 hex digits
+            ("aa-layouts", 31 | 34) if !aa && f[1..4].iter().all(|x| x.starts_with('/')) && f[4..].iter().all(|x| x.len() <= 40 && hex(x)) => aa = true,
             ("end", 2) => {
                 if js_number_of(f[1]) != edits.len() as f64 {
                     return None;
@@ -708,6 +738,59 @@ mod tests {
         assert!(process_exists(std::process::id() as i64));
         for pid in [0, -1, -(1 << 40), i32::MAX as i64 + 1, 1 << 32, (1 << 32) + std::process::id() as i64, 1 << 40, i64::MAX, i64::MIN] {
             assert!(!process_exists(pid), "{}", pid);
+        }
+    }
+    #[test]
+    fn a_plan_takes_one_cp_view_line_as_inmem_js_does() {
+        let head = "wocplan 1\nbuild-id 5de621\nedit res-mm 20ca32 ea0000006e000000 8a0000003d000000\n";
+        let facts = ["1"; 30].join(" ");
+        let view = format!("cp-view /run/woc-preload/carplay-view /run/woc-preload/carplay-view.state 7eaabb0f {}\n", facts);
+        assert_eq!(plan_edits(&format!("{}{}end 1\n", head, view)).map(|e| e.len()), Some(1));
+        for bad in [
+            format!("{}{}{}end 1\n", head, view, view),
+            format!("{}{}end 1\n", head, view.replace("/run/woc-preload/carplay-view ", "carplay-view ")),
+            format!("{}{}end 1\n", head, view.replace("7eaabb0f", "7eXX")),
+            format!("{}{}end 1\n", head, view.replace(" 1\n", "\n")),
+        ] {
+            assert!(plan_edits(&bad).is_none(), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn a_plan_with_a_cp_layouts_line_reads_as_its_edits() {
+        let head = "wocplan 1\nbuild-id 01\nedit e 10 00 01\n";
+        let nums = ["1f"; 27].join(" ");
+        let lay = format!("cp-layouts /var/opt/l /run/l /run/v.sock 7eaabb0f {}\n", nums);
+        let edits = plan_edits(&format!("{}{}end 1\n", head, lay)).expect("a plan with the line");
+        assert_eq!(edits.len(), 1);
+        let view = format!("cp-view /run/a /run/b 7eaabb0f {}\n", ["1"; 30].join(" "));
+        assert_eq!(plan_edits(&format!("{}{}{}end 1\n", head, view, lay)).map(|e| e.len()), Some(1), "with a cp-view line too");
+        for bad in [
+            format!("{}{}{}end 1\n", head, lay, lay),
+            format!("{}{}end 1\n", head, lay.replace("/run/l ", "run/l ")),
+            format!("{}{}end 1\n", head, lay.replace("7eaabb0f", "7eXX")),
+            format!("{}{}end 1\n", head, lay.replace(" 1f\n", "\n")),
+        ] {
+            assert!(plan_edits(&bad).is_none(), "{}", bad);
+        }
+    }
+
+    #[test]
+    fn a_plan_with_an_aa_layouts_line_reads_as_its_edits() {
+        let head = "wocplan 1\nbuild-id 01\nedit e 10 00 01\n";
+        let nums = ["1f"; 29].join(" ");
+        let lay = format!("aa-layouts /var/opt/l /run/l /run/v.sock 523deb44 {}\n", nums);
+        let edits = plan_edits(&format!("{}{}end 1\n", head, lay)).expect("a plan with the line");
+        assert_eq!(edits.len(), 1);
+        let one = lay.replace(" 1f 1f 1f\n", "\n");
+        assert_eq!(plan_edits(&format!("{}{}end 1\n", head, one)).map(|e| e.len()), Some(1), "one stream (0.18.0 to 0.21.0)");
+        for bad in [
+            format!("{}{}{}end 1\n", head, lay, lay),
+            format!("{}{}end 1\n", head, lay.replace("/run/l ", "run/l ")),
+            format!("{}{}end 1\n", head, lay.replace("523deb44", "52XX")),
+            format!("{}{}end 1\n", head, lay.replace(" 1f\n", "\n")),
+        ] {
+            assert!(plan_edits(&bad).is_none(), "{}", bad);
         }
     }
 }

@@ -17,11 +17,13 @@
 #include <functional>
 #include <deque>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
 #include "cluster_render/protocol.h"
 #include "compositor.h"
+#include "loss_guard.h"
 #include "recv_buffer.h"
 #include "slots.h"
 
@@ -55,7 +57,7 @@ public:
     /* Stable state signature of status_text() (no ticking ages or routine
      * periodic counts), used to avoid rewriting status.txt when unchanged. */
     std::string status_key(int64_t now_ms) const;
-    uint64_t status_generation() const { return status_gen_; }
+    uint64_t status_generation() const { return status_gen_ + guard_.generation(); }
     /* Where the scene files clients name may come from (scene_file.h). */
     void set_scene_files(const SceneFiles &where) { scene_files_ = where; }
     /* The drop-ins' lines for the status (ServiceConfig::drop_ins). */
@@ -66,6 +68,21 @@ public:
     }
     /* The remembered ceiling's line for the status (CeilingMemory). */
     std::function<std::string()> ceiling_text;
+
+    /* The loss guard (loss_guard.h, README.md "Loss guard"). */
+    void set_loss_guard(const LossGuardConfig &cfg) { guard_ = LossGuard(cfg); }
+    /* The display service going away or coming back (SlotManager::on_display). */
+    void on_display(bool up, int64_t now_ms);
+    /* Lets the next app in while the apps come back one at a time; after
+     * the slot manager's tick. */
+    void tick(int64_t now_ms);
+    /* Milliseconds until tick() has work; -1: none. */
+    int64_t wake_in_ms(int64_t now_ms) const;
+    /* A layer of the client owner that waited for its shaders' turn is on
+     * target now (Compositor::on_admitted). */
+    void admitted(uint64_t owner, int target, int64_t now_ms);
+    /* CLOCK_BOOTTIME in ms (-1: none); host tests set their own. */
+    std::function<int64_t()> boot_clock;
 
 private:
     struct Client {
@@ -101,12 +118,20 @@ private:
         std::string budget_reason_sent;
         uint32_t fps_cap_sent = 0;   /* the fps of its last fps_cap event; 0: none or none sent */
         bool closing = false;
+        /* Its first op other than status came (the hello, or anything
+         * else from a client that sends none). */
+        bool greeted = false;
+        /* Its app waits its turn or is quarantined (the loss guard): its
+         * hello is not answered and everything it sends is dropped. */
+        bool parked = false;
+        /* By target: when it last made or showed something there. */
+        std::map<int, int64_t> events;
         /* Descriptors it passed, not taken by an op yet (oldest first). */
         std::deque<int> fds;
         /* By video layer ref: its shared frames (PROTOCOL.md "Shared frames"). */
         struct Shm {
-            uint8_t *map = nullptr;
-            size_t size = 0, slot_bytes = 0;
+            std::shared_ptr<uint8_t> map;
+            size_t slot_bytes = 0;
             unsigned slots = 0;
             uint64_t frames = 0;   /* taken from it */
         };
@@ -118,7 +143,6 @@ private:
     void op_slot(Client &c, uint32_t ref, Layer *l, const cr::Json &j, int64_t now_ms);
     void on_slot(Client &c, const char *body, size_t n, int64_t now_ms);
     void handle_slot(Client &c, uint32_t ref, Layer *l, unsigned k, int64_t now_ms);
-    static void unmap(Client::Shm *m);
 
     void accept_client(int64_t now_ms);
     void read_client(Client &c, int64_t now_ms);
@@ -134,15 +158,17 @@ private:
     /* A layer of c waiting for the scene file on its target ("scene"): the
      * scene's ref when it is c's, else its client's app. */
     std::string scene_reason(const Client &c, uint32_t layer) const;
+    uint32_t required_ref(Client &c, const char *op, const cr::Json &j, bool fresh);
+    int draw_target(Client &c, const char *op, uint32_t ref, const cr::Json &j);
     void op_layer(Client &c, const cr::Json &j, int64_t now_ms);
-    void op_asset(Client &c, const cr::Json &j);
-    void op_canvas(Client &c, const cr::Json &j);
+    void op_asset(Client &c, const cr::Json &j, int64_t now_ms);
+    void op_canvas(Client &c, const cr::Json &j, int64_t now_ms);
     void op_value(Client &c, const cr::Json &j);
     void op_font(Client &c, const cr::Json &j);
     /* A layer in a canvas with a depth-stencil buffer may test the stencil. */
     bool stencil_ok(const LayerParams &p) const;
     /* A scene file on a target (PROTOCOL.md "Scene files"), and its edits. */
-    void op_scene(Client &c, const cr::Json &j);
+    void op_scene(Client &c, const cr::Json &j, int64_t now_ms);
     void op_cutout(Client &c, const cr::Json &j);
     void op_edit(Client &c, uint32_t ref, const cr::Json &j);
     /* The scene ref, or with into the client's layers there, hosts a target
@@ -152,10 +178,39 @@ private:
     /* For the status and the log: owner's host from layers of target
      * hosted, and whether it is live or why not. */
     std::string layer_host_text(int hosted, uint64_t owner) const;
+public:
+    /* A host's layout: <owner>/<name> (PROTOCOL.md "host"). */
+    static bool valid_layout(const std::string &s);
+private:
     /* set, uniform, bind, part, transform, animate and stop. */
     void op_on_layer(Client &c, const std::string &op, uint32_t ref, Layer *l, const cr::Json &j);
-    void op_uniform(Client &c, uint32_t ref, Layer *l, const cr::Json &j);
+    void op_uniform(Client &c, uint32_t ref, Layer *l, uint32_t part, const cr::Json &j);
     bool apply(Layer *l, const cr::Json &j, std::string *err);
+    /* The loss guard's name for c's app: its hello's, "?" for none. */
+    static std::string app_key(const Client &c) { return c.app.empty() ? std::string("?") : c.app; }
+    /* The targets c draws on: a visible layer or scene content there. */
+    std::vector<int> targets_drawn(const Client &c) const;
+    /* c made or showed something on target now. */
+    void note(Client &c, int target, int64_t now_ms);
+    /* At c's first op: parks it while its app waits its turn or is
+     * quarantined; true when it did. */
+    bool park_if_held(Client &c);
+    /* Every client of app closes; it reconnects and makes everything again. */
+    void close_app(const std::string &app);
+    /* Starts letting the apps back one at a time. */
+    void stagger(int64_t now_ms);
+    void end_stagger();
+    /* The app let in last is back with its content on the display; the
+     * latest mapping of its targets since the display service came back
+     * raised into *last_mapping. */
+    bool turn_ready(int64_t *last_mapping) const;
+    /* Every quarantine in released ends and every app is let back at once
+     * (an ignition cycle). */
+    void let_all_back(const std::vector<std::string> &released);
+    /* The head unit slept since the last call (CLOCK_BOOTTIME went on, the
+     * loop's clock did not): events before it are not counted, and a sleep
+     * of ignition_ms or more is an ignition cycle. */
+    bool slept(int64_t now_ms);
     /* The app name of the client with this id; "?" for none. */
     std::string app_of(uint64_t id) const;
     std::string format_status(int64_t now_ms, bool live) const;
@@ -178,6 +233,25 @@ private:
     std::vector<Compositor::FpsRequest> fps_requests_last_;
     std::string fps_requests_;
     uint64_t status_gen_ = 0;
+
+    LossGuard guard_;
+    /* When the display service went away (the loop's clock and
+     * CLOCK_BOOTTIME, which counts a suspend), and when it came back last;
+     * -1: not since the start. */
+    int64_t gone_ms_ = -1, gone_boot_ms_ = -1, back_ms_ = -1;
+    /* The last tick() on both clocks. */
+    int64_t tick_ms_ = -1, tick_boot_ms_ = -1;
+    /* When the head unit last woke from a suspend; -1: not since the start. */
+    int64_t woke_ms_ = -1;
+    /* The apps let back one at a time: those still waiting, in order, the
+     * one let in last and when, and those let in. */
+    bool staggering_ = false;
+    std::deque<std::string> turns_;
+    std::string turn_;
+    int64_t turn_ms_ = -1;
+    int64_t turn_ready_ms_ = -1;   /* since when its content has been on the display; -1: not */
+    std::vector<std::string> let_in_;
+    std::vector<std::string> unsettled_;   /* let in when their turn's cap ran out, not settled */
 };
 
 }  // namespace crs

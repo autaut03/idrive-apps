@@ -39,8 +39,17 @@
 //!
 //! Every LOAD_MS it logs a load line (to the journal, which brings it back):
 //! the load averages, MemAvailable, the processes in D state and the TOP
-//! processes by CPU over the interval, by name and pid, and how long the
-//! sample took.
+//! processes by CPU over the interval (name, the app or service it belongs
+//! to, pid, percent of one CPU and resident memory), and how long the sample
+//! took.
+//!
+//! Every SAMPLE_MS it appends the sampler's lines (sampler.rs: the cluster
+//! stream, the car's Wi-Fi, CarPlay's and Android Auto's connections, the
+//! map, and the threads of the audio and the tools' processes) to
+//! DIR/samples.log, rotated as journal.log is into SAMPLE_FILES files of
+//! SAMPLE_FILE_MAX: 3 MiB of RAM, the last hour or so at 0.5 to 1 KB a
+//! line. They are never written to /var/opt. journal_keep.js keeps no
+//! samples.
 //!
 //!   woc-journal              the service
 //!   woc-journal keep <why>   the files' newest lines to KEPT
@@ -57,17 +66,20 @@ use regex::{Regex, RegexSet};
 
 use crate::evloop::{ExecOpts, Lp};
 use crate::json::{js_number, Json};
+use crate::sampler::{Roots, Sampler};
 use crate::sys::*;
 
 const FILES: usize = 10;
 const FILE_MAX: usize = 384 * 1024;
+const INPUT_MAX: usize = 64 * 1024;
 const LINE_MAX: usize = 1024;
 const RATE: f64 = 256.0 * 1024.0;
 const PENDING_MAX: usize = 256 * 1024;
 const BOOT_S: f64 = 10.0;
-const TOP: usize = 5;
+const TOP: usize = 12;
 const PIDS_MAX: usize = 4096;
 const TICKS_PER_S: f64 = 100.0;
+const PAGE: f64 = 4096.0;
 const MARK: &str = "kept-last";
 const KEEP_READ: usize = 1024 * 1024;
 const WINDOW_S: f64 = 600.0;
@@ -75,6 +87,8 @@ const REPEAT_KEEP: usize = 3;
 const KEEP_MAX: usize = 256 * 1024;
 const KEEP_FILES: usize = 16;
 const KEEP_TOTAL: u64 = 2 * 1024 * 1024;
+const SAMPLE_FILES: usize = 6;
+const SAMPLE_FILE_MAX: usize = 512 * 1024;
 
 const UNITS: [&str; 14] = ["waze-on-cluster.service", "waze-on-cluster-patchd.service", "waze-on-cluster-boot.service", "waze-on-cluster-recovery.service",
     "waze-on-cluster-capture.service", "waze-on-cluster-journal.service", "waze-on-cluster-logs.service", "waze-on-cluster-logs-fw.service",
@@ -359,22 +373,29 @@ fn io_err(e: &std::io::Error, call: &str, p: &str, dest: Option<&str>) -> String
     sys_err(e, call, p, dest).message
 }
 
-/// the files: dir/journal.log and its rotations .1 .. .<FILES-1>
+/// the files: dir/journal.log and its rotations .1 .. .<FILES-1>, or
+/// another base name's with its own caps (samples.log)
 struct Ring {
     dir: String,
+    base: &'static str,
+    files: usize,
+    file_max: usize,
     /// None: unknown
     size: Option<usize>,
 }
 
 impl Ring {
     fn new(dir: &str) -> Ring {
-        Ring { dir: dir.to_string(), size: None }
+        Ring::named(dir, "journal.log", FILES, FILE_MAX)
+    }
+    fn named(dir: &str, base: &'static str, files: usize, file_max: usize) -> Ring {
+        Ring { dir: dir.to_string(), base, files, file_max, size: None }
     }
     fn name(&self, i: usize) -> String {
-        join(&self.dir, &if i > 0 { format!("journal.log.{}", i) } else { "journal.log".into() })
+        join(&self.dir, &if i > 0 { format!("{}.{}", self.base, i) } else { self.base.into() })
     }
     fn rotate(&mut self) -> Result<(), String> {
-        for i in (1..FILES).rev() {
+        for i in (1..self.files).rev() {
             if let Err(e) = fs::rename(self.name(i - 1), self.name(i)) {
                 if e.raw_os_error() != Some(libc::ENOENT) {
                     return Err(io_err(&e, "rename", &self.name(i - 1), Some(&self.name(i))));
@@ -387,15 +408,15 @@ impl Ring {
     /// drops rotations past the cap, and rotates a file already past it
     fn trim(&mut self) -> Result<(), String> {
         for n in readdir_sorted(&self.dir).map_err(|e| io_err(&e, "scandir", &self.dir, None))? {
-            if let Some(num) = n.strip_prefix("journal.log.") {
-                if !num.is_empty() && num.bytes().all(|c| c.is_ascii_digit()) && num.parse::<f64>().unwrap_or(0.0) >= FILES as f64 {
+            if let Some(num) = n.strip_prefix(self.base).and_then(|r| r.strip_prefix('.')) {
+                if !num.is_empty() && num.bytes().all(|c| c.is_ascii_digit()) && num.parse::<f64>().unwrap_or(0.0) >= self.files as f64 {
                     let p = join(&self.dir, &n);
                     fs::remove_file(&p).map_err(|e| io_err(&e, "unlink", &p, None))?;
                 }
             }
         }
         self.size = Some(fs::metadata(self.name(0)).map(|m| m.len() as usize).unwrap_or(0));
-        if self.size.unwrap() > FILE_MAX {
+        if self.size.unwrap() > self.file_max {
             self.rotate()?;
         }
         Ok(())
@@ -407,7 +428,7 @@ impl Ring {
         }
         let mut batch: Vec<u8> = Vec::new();
         for b in lines {
-            if self.size.unwrap() + batch.len() + b.len() > FILE_MAX {
+            if self.size.unwrap() + batch.len() + b.len() > self.file_max {
                 self.write(&mut batch)?;
                 self.rotate()?;
             }
@@ -429,7 +450,7 @@ impl Ring {
     /// the newest journal line the files hold, decoded, with its newline;
     /// an error reading one ends the search, as it throws in the JavaScript
     fn newest(&self) -> Result<Option<String>, String> {
-        for i in 0..FILES {
+        for i in 0..self.files {
             let p = self.name(i);
             let f = match fs::File::open(&p) {
                 Ok(f) => f,
@@ -453,7 +474,7 @@ impl Ring {
     fn tail(&self, max: usize) -> Result<Vec<String>, String> {
         let mut parts: Vec<Vec<u8>> = Vec::new();
         let mut bytes = 0;
-        for i in 0..FILES {
+        for i in 0..self.files {
             if bytes >= max {
                 break;
             }
@@ -763,13 +784,42 @@ fn to_fixed1(x: f64) -> String {
     format!("{}.{}", String::from_utf8(ip).unwrap(), d1)
 }
 
-/// the load line's sampler over PROC
-/// (at, [(key, name, pid, ticks)], processes in D state)
-type Sample = (f64, Vec<(String, String, String, f64)>, usize);
+#[derive(Clone)]
+struct Proc {
+    key: String,
+    name: String,
+    pid: String,
+    ticks: f64,
+    rss: f64,
+}
 
+/// (at, the processes, how many are in D state)
+type Sample = (f64, Vec<Proc>, usize);
+
+/// the load line's sampler over PROC, the apps' names from the deploy
+/// tool's state file (processes.js)
 struct LoadSampler {
     proc: String,
+    state: String,
     prev: Option<Sample>,
+}
+
+fn latin1(b: &[u8]) -> String {
+    b.iter().map(|&c| c as char).collect()
+}
+
+fn printable(s: &str) -> String {
+    s.chars().map(|c| if (c as u32) < 0x21 || (c as u32) > 0x7e { '_' } else { c }).collect()
+}
+
+/// The systemd unit (without ".service") a process's cgroup file names.
+fn service_of(cgroup: &str) -> Option<String> {
+    let path = cgroup.lines().find_map(|l| {
+        let mut f = l.splitn(3, ':');
+        let (id, ctrl, path) = (f.next()?, f.next()?, f.next()?);
+        (ctrl == "name=systemd" || (id == "0" && ctrl.is_empty())).then_some(path)
+    })?;
+    path.rsplit('/').find_map(|s| s.strip_suffix(".service").or_else(|| s.strip_suffix(".scope"))).filter(|s| !s.is_empty()).map(printable)
 }
 
 impl LoadSampler {
@@ -789,22 +839,45 @@ impl LoadSampler {
                 Ok(r) => r,
                 Err(_) => continue,
             };
-            let s: String = buf[..r].iter().map(|&c| c as char).collect();
+            let s = latin1(&buf[..r]);
             let (open, close) = match (s.find('('), s.rfind(')')) {
                 (Some(o), Some(c)) if c >= o => (o, c),
                 _ => continue,
             };
-            let f: Vec<&str> = s.get(close + 2..).unwrap_or("").splitn(21, ' ').take(20).collect();
+            let f: Vec<&str> = s.get(close + 2..).unwrap_or("").splitn(23, ' ').take(22).collect();
             n += 1;
             if f.first() == Some(&"D") {
                 d += 1;
             }
-            let name: String = s[open + 1..close].chars().map(|c| if (c as u32) < 0x21 || (c as u32) > 0x7e { '_' } else { c }).collect();
             let num = |k: usize| f.get(k).map(|x| js_number_of(x)).unwrap_or(f64::NAN);
             let start = f.get(19).copied().unwrap_or("undefined");
-            procs.push((format!("{}/{}", nm, start), name, nm.clone(), num(11) + num(12)));
+            procs.push(Proc {
+                key: format!("{}/{}", nm, start),
+                name: printable(&s[open + 1..close]),
+                ticks: num(11) + num(12),
+                rss: Some(num(21)).filter(|x| x.is_finite()).unwrap_or(0.0) * PAGE,
+                pid: nm,
+            });
         }
         Some((mono_ms(), procs, d))
+    }
+
+    /// The app each uid is, of the apps the deploy tool installed.
+    fn app_names(&self) -> HashMap<String, String> {
+        match Json::parse(&read_text(&self.state)).unwrap_or(Json::Undef).get("apps") {
+            Json::Obj(apps) => {
+                apps.iter().filter_map(|(id, a)| a.get("uid").num().filter(|u| *u > 0.0).map(|u| (js_number(u), printable(id)))).collect()
+            }
+            _ => HashMap::new(),
+        }
+    }
+
+    /// The app or the systemd unit a process belongs to, or "".
+    fn owner(&self, pid: &str, apps: &HashMap<String, String>) -> String {
+        let read = |f: &str| read_file(&format!("{}/{}/{}", self.proc, pid, f)).map(|b| latin1(&b)).unwrap_or_default();
+        let status = read("status");
+        let uid = status.lines().find_map(|l| l.strip_prefix("Uid:")).and_then(|l| l.split_whitespace().next());
+        uid.and_then(|u| apps.get(u).cloned()).or_else(|| service_of(&read("cgroup"))).unwrap_or_default()
     }
 
     fn line(&mut self) -> Option<String> {
@@ -816,15 +889,15 @@ impl LoadSampler {
             return None;
         }
         let secs = (cur.0 - prev.0) / 1000.0;
-        let before: HashMap<&str, f64> = prev.1.iter().map(|p| (p.0.as_str(), p.3)).collect();
-        let mut top: Vec<(&str, &str, f64)> = Vec::new();
+        let before: HashMap<&str, f64> = prev.1.iter().map(|p| (p.key.as_str(), p.ticks)).collect();
+        let mut top: Vec<(&Proc, f64)> = Vec::new();
         for p in &cur.1 {
-            let dt = p.3 - before.get(p.0.as_str()).copied().unwrap_or(0.0);
+            let dt = p.ticks - before.get(p.key.as_str()).copied().unwrap_or(0.0);
             if dt > 0.0 {
-                top.push((&p.1, &p.2, dt / TICKS_PER_S / secs * 100.0));
+                top.push((p, dt / TICKS_PER_S / secs * 100.0));
             }
         }
-        top.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap_or(std::cmp::Ordering::Equal));
+        top.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.rss.total_cmp(&a.0.rss)));
         let load = match read_file(&format!("{}/loadavg", self.proc)) {
             Ok(b) => utf8(&b).split(' ').take(3).collect::<Vec<_>>().join(" "),
             Err(_) => "?".into(),
@@ -838,7 +911,16 @@ impl LoadSampler {
             .filter(|d| !d.is_empty())
             .map(|d| format!("{} MiB", (d.parse::<f64>().unwrap_or(0.0) / 1024.0).round() as i64))
             .unwrap_or_else(|| "?".into());
-        let list: Vec<String> = top.iter().take(TOP).map(|(name, pid, pct)| format!("{}[{}] {}%", name, pid, to_fixed1(*pct))).collect();
+        let apps = self.app_names();
+        let list: Vec<String> = top
+            .iter()
+            .take(TOP)
+            .map(|(p, pct)| {
+                let own = self.owner(&p.pid, &apps);
+                let own = if own.is_empty() || own == p.name { String::new() } else { format!("({})", own) };
+                format!("{}{}[{}] {}% {}M", p.name, own, p.pid, to_fixed1(*pct), (p.rss / 1048576.0).round() as i64)
+            })
+            .collect();
         Some(format!("load {}; MemAvailable {}; D state {}; CPU over {} s: {}; sampled in {} ms", load, avail, cur.2, secs.round() as i64,
             if list.is_empty() { "none".into() } else { list.join(", ") }, (mono_ms() - t0).round() as i64))
     }
@@ -859,6 +941,7 @@ struct Cfg {
     flush_ms: f64,
     respawn_ms: f64,
     load_ms: f64,
+    sample_ms: f64,
     keep_delay_ms: f64,
     keep_after_ms: f64,
     keep_gap_ms: f64,
@@ -882,6 +965,8 @@ pub struct K {
     keep_why: String,
     last_keep: f64,
     sampler: LoadSampler,
+    samples: Sampler,
+    sample_ring: Ring,
 }
 
 #[derive(Default)]
@@ -1117,7 +1202,7 @@ fn run(k: &mut K, lp: &mut Lp<K>, follow: bool, mut on_entry: OnEntry, ended: En
     }
     args.extend(["+", "_PID=1", "+", "_TRANSPORT=kernel"].iter().map(|s| s.to_string()));
     let o = ExecOpts {
-        out_line_max: 64 * LINE_MAX,
+        out_line_max: INPUT_MAX,
         on_out_line: Some(Box::new(move |k: &mut K, lp: &mut Lp<K>, l: &[u8]| {
             if let Some(e) = Json::parse(&utf8(l)) {
                 if e.truthy() {
@@ -1146,9 +1231,6 @@ fn run(k: &mut K, lp: &mut Lp<K>, follow: bool, mut on_entry: OnEntry, ended: En
 
 fn quit(k: &mut K, lp: &mut Lp<K>) {
     k.quitting = true;
-    if let Some(t) = k.flush_timer.take() {
-        lp.cancel(t);
-    }
     if let Some(t) = k.keep_timer.take() {
         lp.cancel(t);
     }
@@ -1169,6 +1251,16 @@ fn load_tick(k: &mut K, lp: &mut Lp<K>) {
     });
 }
 
+fn sample_tick(k: &mut K, lp: &mut Lp<K>) {
+    let lines = k.samples.tick(mono_ms(), wall_ms());
+    let bytes: Vec<Vec<u8>> = lines.into_iter().map(|l| format!("{}\n", l).into_bytes()).collect();
+    if let Err(e) = k.sample_ring.append(&bytes) {
+        k.warn(&e);
+    }
+    let ms = k.cfg.sample_ms;
+    lp.after(ms, sample_tick);
+}
+
 pub fn main() -> ! {
     let args: Vec<String> = std::env::args().collect();
     let cfg = Cfg {
@@ -1178,6 +1270,7 @@ pub fn main() -> ! {
         flush_ms: env_number("WOC_JOURNAL_FLUSH_MS", 1000.0),
         respawn_ms: env_number("WOC_JOURNAL_RESPAWN_MS", 10000.0),
         load_ms: env_number("WOC_JOURNAL_LOAD_MS", 30000.0),
+        sample_ms: env_number("WOC_JOURNAL_SAMPLE_MS", 1000.0),
         keep_delay_ms: env_number("WOC_JOURNAL_KEEP_DELAY_MS", 5000.0),
         keep_after_ms: env_number("WOC_JOURNAL_KEEP_AFTER_MS", 60000.0),
         keep_gap_ms: env_number("WOC_JOURNAL_KEEP_GAP_MS", 60000.0),
@@ -1203,6 +1296,7 @@ pub fn main() -> ! {
     let proc = env("WOC_PROC", "/proc");
     let mut k = K {
         ring: Ring::new(&cfg.dir),
+        sample_ring: Ring::named(&cfg.dir, "samples.log", SAMPLE_FILES, SAMPLE_FILE_MAX),
         p,
         cfg,
         tool_limit: Limiter::new(RATE / 2.0),
@@ -1218,13 +1312,15 @@ pub fn main() -> ! {
         warned: String::new(),
         keep_why: String::new(),
         last_keep: f64::NEG_INFINITY,
-        sampler: LoadSampler { proc, prev: None },
+        sampler: LoadSampler { proc, state: env("WOC_DEPLOY_STATE", "/var/opt/mgu-deploy/state.json"), prev: None },
+        samples: Sampler::new(Roots::from_env()),
     };
     let mut lp: Lp<K> = Lp::new();
     if let Err(e) = k.ring.trim() {
         k.warn(&e);
     }
     load_tick(&mut k, &mut lp);
+    sample_tick(&mut k, &mut lp);
     out(&format!("journal-keep: boot {}, up {} s", boot_id_text().chars().take(8).collect::<String>(), uptime_s().round() as i64));
     k.sampler.line();
     lp.on_stop(quit);

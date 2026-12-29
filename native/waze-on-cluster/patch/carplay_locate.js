@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Robert Nisipeanu
-/* carplay_locate.js — finds the six carplay-patch edit sites (PATCH.md) in a
+/* carplay_locate.js — finds the carplay-patch edit sites (PATCH.md) in a
  * carplay build by code and data structure. Each site has to be found exactly
  * once and pass its semantic checks; otherwise that edit carries ok:false and
  * a short reason naming what was not found. File offsets and virtual
@@ -9,8 +9,9 @@
  * resolution sites are found from the functions that load their own name
  * strings, the map URL sites from the cluster display's builder and the log
  * path the variant edit disables, the ShowUI URL sites from requestStream's
- * ShowUI call and its result check, and a site a dynamic relocation would
- * rewrite at load is refused.
+ * ShowUI call and its result check, the max FPS site from the constant the
+ * display builders hand the display configuration, and a site a dynamic
+ * relocation would rewrite at load is refused.
  * It only reads the buffer.
  *
  * Node 8 on the unit, no dependencies.
@@ -18,6 +19,10 @@
 'use strict';
 
 var X86 = require('./x86_flow.js');
+var E = require('./elf.js');
+var parseElf = E.parseElf, Image = E.Image, buildId = E.noteBuildId, scan = E.scan, namedString = E.namedString;
+var leaRefs = E.leaRefs, funcOfString = E.funcOfString, relocated = E.relocated, hex32 = E.hex32, version = E.version;
+var linear = E.linear, SWITCH = E.SWITCH, switchSlots = E.switchSlots, any = E.any, stringAt = E.stringAt, parseRelocs = E.parseRelocs;
 
 var SINK_STOCK = 'avb://media_transport.avb_streaming.15?mime_type=video/H264';
 var SINK_NEXT = 'mCarPlay->GetDisplaySource(';
@@ -27,231 +32,7 @@ var IC_HIGH = 0, IC_MID = 1, OTHER = 2, NOT_ACTIVE = 3, SLOT = 7;
  * ENTRY bytes of its start; functions of one source file lie within NEAR. */
 var ENTRY = 0x60, NEAR = 0x10000;
 
-/* A 64-bit field of a file under 4 GiB, else null. */
-function u64(buf, off) { return buf.readUInt32LE(off + 4) === 0 ? buf.readUInt32LE(off) >>> 0 : null; }
-
-function parseElf(buf) {
-    if (buf.length < 64 || buf.readUInt32BE(0) !== 0x7f454c46) return { reason: 'not an ELF file' };
-    if (buf[4] !== 2 || buf[5] !== 1 || buf.readUInt16LE(18) !== 62) return { reason: 'not a 64-bit little-endian x86-64 ELF' };
-    var phoff = u64(buf, 0x20), phentsize = buf.readUInt16LE(0x36), phnum = buf.readUInt16LE(0x38);
-    if (phoff === null || phoff + phnum * phentsize > buf.length) return { reason: 'ELF program headers out of range' };
-    var elf = { load: [], exec: null, eh: null, notes: [], dyn: null, dynBad: false, relro: null };
-    for (var i = 0; i < phnum; i++) {
-        var o = phoff + i * phentsize, type = buf.readUInt32LE(o);
-        /* flags: PF_X 1, PF_W 2, PF_R 4 */
-        var seg = { off: u64(buf, o + 8), va: u64(buf, o + 16), size: u64(buf, o + 32), flags: buf.readUInt32LE(o + 4) };
-        if (seg.off === null || seg.va === null || seg.size === null || seg.off + seg.size > buf.length) {
-            if (type === 2) elf.dynBad = true;          /* a PT_DYNAMIC outside the file */
-            continue;
-        }
-        if (type === 1) {                               /* PT_LOAD; PF_X marks the code */
-            elf.load.push(seg);
-            if ((seg.flags & 1) && !elf.exec) elf.exec = { off: seg.off, end: seg.off + seg.size };
-        } else if (type === 0x6474e550) elf.eh = seg;   /* PT_GNU_EH_FRAME */
-        else if (type === 4) elf.notes.push(seg);       /* PT_NOTE */
-        else if (type === 2) elf.dyn = seg;             /* PT_DYNAMIC */
-        else if (type === 0x6474e552) elf.relro = { va: seg.va, size: u64(buf, o + 40) };   /* PT_GNU_RELRO, its memory size */
-    }
-    if (!elf.exec) return { reason: 'no executable ELF segment' };
-    return elf;
-}
-
-/* The GNU build-id of an ELF image as hex, or null: what tells one build
- * from another without locating anything. */
-function elfBuildId(buf) {
-    var elf = parseElf(buf);
-    return elf.load ? buildId(buf, elf.notes) : null;
-}
-
-/* The GNU build-id note as hex, or null. */
-function buildId(buf, notes) {
-    for (var n = 0; n < notes.length; n++) {
-        for (var o = notes[n].off, end = o + notes[n].size; o + 12 <= end;) {
-            var namesz = buf.readUInt32LE(o), descsz = buf.readUInt32LE(o + 4);
-            var desc = o + 12 + ((namesz + 3) & ~3);
-            if (desc + descsz > end) break;
-            if (buf.readUInt32LE(o + 8) === 3 && namesz === 4 && buf.toString('latin1', o + 12, o + 16) === 'GNU\0')
-                return buf.toString('hex', desc, desc + descsz);
-            o = desc + ((descsz + 3) & ~3);
-        }
-    }
-    return null;
-}
-
-/* The image: offset/address conversion, function bounds and code scans. */
-function Image(buf, elf) {
-    this.buf = buf;
-    this.load = elf.load;
-    this.exec = elf.exec;
-    this.starts = funcStarts(buf, elf.eh);
-    this.dyn = elf.dyn;
-    this.dynBad = elf.dynBad;
-    this.relro = elf.relro;
-    this.callIndex = null;
-}
-Image.prototype.va = function (off) {
-    for (var i = 0; i < this.load.length; i++) {
-        var s = this.load[i];
-        if (off >= s.off && off < s.off + s.size) return s.va + (off - s.off);
-    }
-    return null;
-};
-Image.prototype.off = function (va) {
-    for (var i = 0; i < this.load.length; i++) {
-        var s = this.load[i];
-        if (va >= s.va && va < s.va + s.size) return s.off + (va - s.va);
-    }
-    return null;
-};
-/* The function holding `off`, as file offsets { off, end }, or null. */
-Image.prototype.func = function (off) {
-    var va = this.va(off), s = this.starts, lo = 0, hi = s.length - 1, at = -1;
-    while (lo <= hi) {
-        var mid = (lo + hi) >> 1;
-        if (s[mid] <= va) { at = mid; lo = mid + 1; } else hi = mid - 1;
-    }
-    if (at < 0) return null;
-    var start = this.off(s[at]);
-    var end = at + 1 < s.length ? this.off(s[at + 1]) : this.exec.end;
-    return start === null || end === null || end > this.exec.end ? null : { off: start, end: end };
-};
-/* The target (file offset) of a rel32 branch whose 4-byte displacement is
- * at `pos` and whose next instruction starts at `next`. */
-Image.prototype.rel = function (pos, next) {
-    var va = this.va(next);
-    return va === null ? null : this.off((va + this.buf.readInt32LE(pos)) >>> 0);
-};
-/* The `call rel32` instructions in [start, end): [{ at, to }]. */
-Image.prototype.calls = function (start, end) {
-    var out = [], buf = this.buf;
-    for (var p = buf.indexOf(0xe8, start); p >= 0 && p + 5 <= end; p = buf.indexOf(0xe8, p + 1)) {
-        var to = this.rel(p + 1, p + 5);
-        if (to !== null) out.push({ at: p, to: to });
-    }
-    return out;
-};
-
-/* The offsets of the `call rel32` instructions anywhere in the code
- * segment that reach `to`. */
-Image.prototype.callers = function (to) {
-    if (!this.callIndex) {
-        var idx = {}, all = this.calls(this.exec.off, this.exec.end);
-        all.forEach(function (c) { (idx[c.to] = idx[c.to] || []).push(c.at); });
-        this.callIndex = idx;
-    }
-    return this.callIndex[to] || [];
-};
-
-/* The rel32 jmp (e9), jcc (0f 8x) and, with `calls`, call (e8) encodings
- * anywhere in the code segment landing in [lo, hi]: [{ at, to }], every
- * byte read as a possible start. */
-Image.prototype.branchesInto = function (lo, hi, calls) {
-    var buf = this.buf, end = this.exec.end, out = [];
-    for (var p = this.exec.off; p + 5 <= end; p++) {
-        var c = buf[p], t;
-        if (c === 0xe9 || (calls && c === 0xe8)) t = p + 5 + buf.readInt32LE(p + 1);
-        else if (c === 0x0f && buf[p + 1] >= 0x80 && buf[p + 1] <= 0x8f && p + 6 <= end) t = p + 6 + buf.readInt32LE(p + 2);
-        else continue;
-        if (t >= lo && t <= hi) out.push({ at: p, to: t });
-    }
-    return out;
-};
-
-/* Function start addresses from .eh_frame_hdr's search table (version 1,
- * eh_frame_ptr pcrel sdata4, fde_count udata4, table datarel sdata4: the GCC
- * encoding), sorted; empty when the build has no such table. */
-function funcStarts(buf, eh) {
-    if (!eh || eh.size < 12 || buf.readUInt32BE(eh.off) !== 0x011b033b) return [];
-    var count = buf.readUInt32LE(eh.off + 8), table = eh.off + 12;
-    if (table + count * 8 > eh.off + eh.size) return [];
-    var starts = [];
-    for (var i = 0; i < count; i++) starts.push((eh.va + buf.readInt32LE(table + i * 8)) >>> 0);
-    return starts.sort(function (a, b) { return a - b; });
-}
-
-/* Offsets matching `pat` (bytes, null = any) in [start, end). */
-function scan(buf, start, end, pat) {
-    var out = [], plen = pat.length;
-    if (end - start >= 256) {
-        var bestOff = -1, bestLen = 0, runOff = -1, runLen = 0;
-        for (var k = 0; k < plen; k++) {
-            if (pat[k] !== null) {
-                if (runLen === 0) runOff = k;
-                if (++runLen > bestLen) { bestLen = runLen; bestOff = runOff; }
-            } else runLen = 0;
-        }
-        if (bestLen >= 2) {
-            var needle = Buffer.from(pat.slice(bestOff, bestOff + bestLen));
-            var last = end - plen + bestOff;
-            for (var idx = buf.indexOf(needle, start + bestOff); idx >= 0 && idx <= last; idx = buf.indexOf(needle, idx + 1)) {
-                var i = idx - bestOff, j = 0;
-                for (; j < plen; j++) if (pat[j] !== null && buf[i + j] !== pat[j]) break;
-                if (j === plen) out.push(i);
-            }
-            return out;
-        }
-    }
-    for (var i = start; i + plen <= end; i++) {
-        if (pat[0] !== null && buf[i] !== pat[0]) continue;
-        for (var j = 1; j < plen && (pat[j] === null || buf[i + j] === pat[j]); j++);
-        if (j === plen) out.push(i);
-    }
-    return out;
-}
-function any(n) { var a = []; while (n--) a.push(null); return a; }
-
-/* The NUL-terminated string at `off`. */
-function stringAt(buf, off) { var end = buf.indexOf(0, off); return buf.toString('latin1', off, end < 0 ? buf.length : end); }
-
-/* The one string that contains `key` and matches `re`: { off } or { err }. A
- * string starts after the last byte before it that is not printable ASCII. */
-function namedString(buf, key, re, label) {
-    var found = [], k = Buffer.from(key, 'latin1');
-    for (var i = buf.indexOf(k); i >= 0; i = buf.indexOf(k, i + 1)) {
-        var s = i;
-        while (s > 0 && buf[s - 1] >= 0x20 && buf[s - 1] < 0x7f) s--;
-        if (found.indexOf(s) < 0 && re.test(stringAt(buf, s))) found.push(s);
-    }
-    if (found.length === 1) return { off: found[0] };
-    return { err: label + (found.length ? ' string found ' + found.length + ' times' : ' string not found') };
-}
-
-/* The rip-relative lea instructions (REX.W 8d, mod 00 rm 101) whose target is
- * one of `offs`: { off: [lea offsets] }. */
-function leaRefs(im, offs) {
-    var want = {}, out = {}, buf = im.buf, end = im.exec.end;
-    var base = im.va(im.exec.off) - im.exec.off;
-    offs.forEach(function (o) { var va = im.va(o); if (va !== null) { want[va] = o; out[o] = []; } });
-    for (var p = buf.indexOf(0x8d, im.exec.off + 1); p >= 0 && p + 6 <= end; p = buf.indexOf(0x8d, p + 1)) {
-        if ((buf[p - 1] & 0xfb) !== 0x48 || (buf[p + 1] & 0xc7) !== 0x05) continue;
-        var t = want[(base + p + 6 + buf.readInt32LE(p + 2)) >>> 0];
-        if (t !== undefined) out[t].push(p - 1);
-    }
-    return out;
-}
-
-/* The one function referencing a string: { off, end } or { err }. */
-function funcOfString(im, refs, str, label) {
-    if (str.err) return str;
-    var sites = refs[str.off] || [];
-    if (!sites.length) return { err: label + ' string not referenced' };
-    var f = im.func(sites[0]);
-    for (var i = 1; f && i < sites.length; i++) {
-        var g = im.func(sites[i]);
-        if (!g || g.off !== f.off) return { err: label + ' used by several functions' };
-    }
-    return f || { err: label + ' outside the function table' };
-}
-
-function hex32(n) { return Buffer.from([n & 0xff, (n >>> 8) & 0xff, (n >>> 16) & 0xff, (n >>> 24) & 0xff]).toString('hex'); }
-
 /* ---- Edit 1: the KI_KOMBI_VARIANT converter switch ---------------------- */
-
-/* cmp byte [rdi],imm8 ; ja ; movzx eax,byte [rdi] ; lea rdx,[rip+table] ;
- * movsxd rax,[rdx+rax*4] ; add rax,rdx ; jmp rax. Several switches share the
- * shape; the converter is the one whose table decodes to the variant mapping. */
-var SWITCH = [0x80, 0x3f, null, 0x77, null, 0x0f, 0xb6, 0x07, 0x48, 0x8d, 0x15, null, null, null, null,
-    0x48, 0x63, 0x04, 0x82, 0x48, 0x01, 0xd0, 0xff, 0xe0];
 
 /* The converter is the function loading its own name string
  * (`bool …codingToInternal(const …eKI_KOMBI_VARIANT&, …KombiVariant::Values&)`),
@@ -276,27 +57,6 @@ function locateVariant(im, str, refs) {
      * converter's, and its reason says what is wrong with it. */
     var sized = inside.filter(function (t) { return !t.small; });
     return sized.length === 1 ? sized[0] : { ok: false, reason: 'variant: converter switch not found' };
-}
-
-/* The SWITCH at `m`, read: { table, n, vals (the table's entries), kinds
- * (the value each slot's handler stores) } or { reason, small } with the
- * reason prefixed by `label`. */
-function switchSlots(im, m, label) {
-    var buf = im.buf, n = buf[m + 2] + 1;
-    if (n < 11) return { small: true, reason: label + ': converter table too small (' + n + ')' };
-    var tableVa = im.va(m + 15);
-    var table = tableVa === null ? null : im.off((tableVa + buf.readInt32LE(m + 11)) >>> 0);
-    if (table === null || table + n * 4 > buf.length) return { reason: label + ': converter table out of range' };
-    var vals = [], kinds = [];
-    for (var i = 0; i < n; i++) {
-        vals.push(buf.readUInt32LE(table + i * 4));
-        var h = im.off((im.va(table) + buf.readInt32LE(table + i * 4)) >>> 0);
-        /* each handler stores the internal value: mov dword [rsi],imm32 */
-        if (h === null || h + 6 > buf.length || buf[h] !== 0xc7 || buf[h + 1] !== 0x06)
-            return { reason: label + ': slot ' + i + ' handler not a store' };
-        kinds.push(buf.readUInt32LE(h + 2));
-    }
-    return { table: table, n: n, vals: vals, kinds: kinds };
 }
 
 /* The switch at `m`: raw 9 -> IC_HIGH, 10 -> IC_MID, 0 -> NOT_ACTIVE, every
@@ -362,6 +122,14 @@ var NAMES = {
     keyframe: ['mCinemoCarPlay->ForceKeyframe(', /^mCinemoCarPlay->ForceKeyframe\(/, 'self-start: ForceKeyframe'],
     ctor: ['ICSafeAreaProvider::ICSafeAreaProvider(', /^(?:\w+::)*ICSafeAreaProvider::ICSafeAreaProvider\(const (?:\w+::)*KombiVariant::Values&\)$/, 'resolution: ICSafeAreaProvider'],
     setShowUi: ['AlternateDisplays::setShowUiUrl(', /^void (?:\w+::)*AlternateDisplays::setShowUiUrl\(\)$/, 'ShowUI URL: setShowUiUrl'],
+    /* a build that reads the cluster geometry and URLs from carplay.conf */
+    ctorConf: ['ICSafeAreaProvider::ICSafeAreaProvider(', /^(?:\w+::)*ICSafeAreaProvider::ICSafeAreaProvider\(const (?:\w+::)*KombiVariant::Values&, (?:\w+::)*IConfigurationManager::Ptr\)$/,
+        'resolution: ICSafeAreaProvider'],
+    store: ['ICSafeAreaProvider::storeICParameters()', /^void (?:\w+::)*ICSafeAreaProvider::storeICParameters\(\)$/, 'resolution: storeICParameters'],
+    confPath: ['/etc/carplay.conf', /^\/etc\/carplay\.conf$/, 'resolution: /etc/carplay.conf'],
+    setup: ['ConfigCollector::setupDisplaysConfiguration(', /^void (?:\w+::)*ConfigCollector::setupDisplaysConfiguration\(/, 'alternate display: setupDisplaysConfiguration'],
+    noAlt: ['Head-Unit does not support Alternate Displays feature.', /^Head-Unit does not support Alternate Displays feature\.$/, 'alternate display: refusal'],
+    avbBase: ['avb://media_transport.avb_streaming.15', /^avb:\/\/media_transport\.avb_streaming\.15$/, 'sink: AVB stream 15 base URL'],
 };
 
 /* The function loading `str` at its entry (its logging prologue): an inlined
@@ -401,10 +169,48 @@ function locateSelfstart(im, str, refs) {
     if (!scan(im.buf, Math.max(osu.off, at - 24), at, [0xc7, 0x44, 0x24, null, 0x01, 0x00, 0x00, 0x00]).length)
         return { ok: false, reason: 'self-start: call has no AVAILABLE argument' };
     var next = im.va(at + 5);
+    var original = 'e8' + hex32(im.va(ss.off) - next), patched = 'e8' + hex32(im.va(rs.off) - next);
     return {
         ok: true, offset: at, setStreamStatus: ss.off, requestStream: rs.off, onSuggestUi: osu.off,
-        original: 'e8' + hex32(im.va(ss.off) - next), patched: 'e8' + hex32(im.va(rs.off) - next)
+        original: original, patched: patched, sites: [['selfstart', at, original, patched]]
     };
+}
+
+/* ---- Edit 3 on a build that reads carplay.conf ------------------------- */
+
+/* No site: the cluster's HMI asks for the stream (NavController forwards
+ * DidUi's requestStream with the size the IC box gives its map) and reports
+ * its decoder, as on BMW's own IC-box cars, once Edit 1 makes carplay
+ * offer the display (PATCH.md "carplay.conf"). */
+var CLUSTER_START = { ok: true, config: true, sites: [] };
+
+/* ---- Edits 2 and 4 on a build that reads carplay.conf ------------------- */
+
+/* The cluster geometry comes from carplay.conf: the ICSafeAreaProvider
+ * constructor `(const …KombiVariant::Values&, …IConfigurationManager::Ptr)`,
+ * the function loading its name, calls storeICParameters (the function
+ * loading its name), and /etc/carplay.conf is its own string, loaded.
+ * Nothing is edited: carplay advertises carplay.conf's IC_HIGH display and
+ * takes the size and layout the cluster asks for (requestStream,
+ * resizeStream). */
+function locateConfigRes(im, str, refs) {
+    if (!im.starts.length) return { ok: false, reason: 'resolution: no function table' };
+    var ctor = funcOfString(im, refs, str.ctorConf, NAMES.ctorConf[2]), store = funcOfString(im, refs, str.store, NAMES.store[2]);
+    var err = ctor.err || store.err || str.confPath.err;
+    if (err) return { ok: false, reason: err };
+    if (!im.calls(ctor.off, ctor.end).some(function (c) { return c.to === store.off; })) return { ok: false, reason: 'resolution: ICSafeAreaProvider does not call storeICParameters' };
+    if (!(refs[str.confPath.off] || []).length) return { ok: false, reason: 'resolution: /etc/carplay.conf not referenced' };
+    return { ok: true, config: true, ctor: ctor.off, store: store.off };
+}
+
+/* The second stream goes to AVB stream 15, its URL built from the base
+ * `avb://media_transport.avb_streaming.15` (its own string, loaded) and
+ * carplay.conf's AVB_URL_OPTIONS. Nothing to edit: the render joins that
+ * stream. */
+function locateConfigSink(str, refs) {
+    if (str.avbBase.err) return { ok: false, reason: str.avbBase.err };
+    if (!(refs[str.avbBase.off] || []).length) return { ok: false, reason: 'sink: AVB stream 15 base URL not referenced' };
+    return { ok: true, config: true, offset: str.avbBase.off, len: 0 };
 }
 
 /* ---- Edit 4: the IC_HIGH geometry builder ------------------------------- */
@@ -540,6 +346,55 @@ var FORMS = [spareForm('current', 'Head-Unit: no AltDisp.', MAP_URL), spareForm(
 /* The alternate-display gate: a small function returning `variant <= 1`
  * (IC_HIGH or IC_MID): cmp esi|edi,1 ; setbe al. */
 var GATE = [[0x83, 0xfe, 0x01, 0x0f, 0x96, 0xc0], [0x83, 0xff, 0x01, 0x0f, 0x96, 0xc0]];
+/* The refusal logger calls the same predicate as the display builder.
+ * Verify both paths after the load: hardware 2 tests the variant alone,
+ * the other path also tests the 5 GHz flag. Both return via the same exit. */
+function locateAlternate(im, str, refs) {
+    function fail(why) { return { ok: false, reason: 'alternate display: ' + why }; }
+    var caller = funcOfString(im, refs, str.noAlt, NAMES.noAlt[2]);
+    if (caller.err) return { ok: false, reason: caller.err };
+    var buf = im.buf, hits = scan(buf, im.exec.off, im.exec.end,
+        [0x83, 0xbf, 0x28, 4, 0, 0, 2, 0x0f, 0xb6, 0x87, 0x10, 1, 0, 0, 0x74, 0x2c, 0x84, 0xc0, 0x75, 0x18]);
+    if (hits.length !== 1) return fail('expected one provisioning check, found ' + hits.length);
+    var at = hits[0], site = at + 7, fn = im.func(at);
+    if (!fn) return fail('provisioning check outside the function table');
+    if (at + 70 > fn.end) return fail('provisioning check crosses the function boundary');
+    if (at - fn.off > 0x40) return fail('provisioning check too far from the function entry');
+    if (!scan(buf, at + 44, at + 58, GATE[0].concat([0x22, 0x87, 0x1e, 4, 0, 0, 0xeb, 0xda])).length)
+        return fail('unrecognised 5 GHz branch');
+    if (!scan(buf, at + 60, at + 70, [0x83, 0xfe, 1, 0x0f, 0x96, 0xc2, 0x21, 0xd0, 0xeb, 0xce]).length)
+        return fail('unrecognised hardware 2 branch');
+    var ins = linear(buf, fn.off, fn.end);
+    if (!ins) return fail('provisioning function not decoded');
+    if (!ins.some(function (x) { return x.at === at; })) return fail('hardware comparison not at an instruction');
+    if (im.branchesInto(site, site + 6, true).length) return fail('branch into the provisioning load');
+    var calls = linear(buf, caller.off, caller.end);
+    if (!calls) return fail('refusal function not decoded');
+    if (!calls.some(function (x) { return x.i.kind === 'call' && x.i.to === fn.off; }))
+        return fail('refusal path does not call the check');
+    /* ConfigCollector calls the builder just before its display setup,
+     * with two other configuration calls in between on 23.12.3. */
+    var setup = funcOfString(im, refs, str.setup, NAMES.setup[2]);
+    if (setup.err) return { ok: false, reason: setup.err };
+    var users = im.callers(setup.off);
+    if (users.length !== 1) return fail('expected one display setup call, found ' + users.length);
+    var parent = im.func(users[0]), before = parent && linear(buf, parent.off, users[0]);
+    if (!before) return fail('display setup caller not decoded');
+    var builders = before.filter(function (x) { return x.i.kind === 'call'; }).slice(-3).filter(function (x) {
+        var f = im.func(x.i.to);
+        if (!f || f.off !== x.i.to || f.off === caller.off) return false;
+        var body = linear(buf, f.off, f.end);
+        return body && body.some(function (y, k) {
+            if (y.i.kind !== 'call' || y.i.to !== fn.off) return false;
+            var p = y.at + y.i.len, jne = body[k + 2];
+            return jne && buf[p] === 0x84 && buf[p + 1] === 0xc0 && buf[jne.at] === 0x75 &&
+                jne.i.to > jne.at + jne.i.len && body.some(function (z) { return z.at === jne.i.to; });
+        });
+    });
+    if (builders.length !== 1) return fail(builders.length ? 'ambiguous display builder' : 'display builder does not branch on the check');
+    return { ok: true, site: site, len: 7 };
+}
+
 /* A global std::string built in a static initializer: lea rsi,[rip+S] ;
  * lea rdi,[rip+G] ; call. */
 var STRING_INIT = [0x48, 0x8d, 0x35].concat(any(4)).concat([0x48, 0x8d, 0x3d]).concat(any(4)).concat([0xe8]);
@@ -559,13 +414,6 @@ function spareString(buf) {
     return { err: 'map URL: log string ' + (found.length ? 'found ' + found.length + ' times' : 'not found') };
 }
 
-/* The instructions of [start, end), decoded in a row, or null when one is
- * not decoded. */
-function linear(buf, start, end) {
-    var out = [];
-    for (var p = start; p < end;) { var i = X86.decode(buf, p, end); if (!i) return null; out.push({ at: p, i: i }); p += i.len; }
-    return out;
-}
 function isNop(buf, p) {
     var q = p;
     while (buf[q] === 0x66 || buf[q] === 0x2e) q++;
@@ -598,7 +446,7 @@ function falseBranch(buf, ins, k) {
  * from running. Its function decodes in a row; one call there to the gate
  * (a small function doing `variant <= 1`) is followed by `test ; je` to the
  * block; the block runs straight (no branch) to the lea; no other branch in
- * the function, and no rel32 branch anywhere, lands in it; and the code
+ * the function, and none branchesInto finds, lands in it; and the code
  * before it does not fall into it. Why not, or null. */
 function logPathWhyNot(im, at) {
     var buf = im.buf, fn = im.func(at);
@@ -739,16 +587,25 @@ function locateMapUrl(im, res, sp, r, rela, inits) {
 
 /* requestStream sends the phone ShowUI(alternateDisplayUrl().c_str(), uuid):
  * the cluster display's URL, a global std::string built from ALT_URL, read
- * through its getter. The edit hands ShowUI SHOWUI_URL instead, held in the
- * bytes of the log text of that same call's result check: patched, the text
- * up to `ShowUI(`, its NUL, then the URL (SHOWUI_FORM). The call site
+ * through its getter. The edit hands ShowUI SHOWUI_URL instead, the map
+ * alone (the URL the map URL edit writes), so the phone draws no cards of
+ * its own on the cluster map. It is held in the bytes of the log text of
+ * that same call's result check: patched, the text up to `ShowUI(`, its
+ * NUL, then the URL, NULs after it (SHOWUI_FORM). The call site
  * `call getter ; mov rdi,rN ; mov rsi,[rax]` (either order of the two movs)
- * becomes `mov rdi,rN ; lea rsi,[rip+URL] ; nop`, the same 11 bytes. */
+ * becomes `mov rdi,rN ; lea rsi,[rip+URL] ; nop`, the same 11 bytes.
+ *   The log text holding SHOWUI_ETA_URL at the same place (SHOWUI_ETA_FORM),
+ * with the same call site, is the form releases 0.10.4 to 0.14.31 patched
+ * with, the phone's arrival-time card on the map: 'eta', which the patch
+ * replaces and a revert restores. */
 var ALT_URL = 'maps:/car/instrumentcluster';
-var SHOWUI_URL = ALT_URL + '?showETA=yes';
+var SHOWUI_URL = MAP_URL;
+var SHOWUI_ETA_URL = ALT_URL + '?showETA=yes';
 var SHOWUI_TEXT = 'mCinemoCarPlay->ShowUI(';
-var SHOWUI_FORM = Buffer.from(SHOWUI_TEXT + '\0' + SHOWUI_URL + '\0', 'latin1');
-var SHOWUI_LEN = SHOWUI_FORM.length, SHOWUI_AT = SHOWUI_TEXT.length + 1, SHOWUI_CALL = 11;
+var SHOWUI_ETA_FORM = Buffer.from(SHOWUI_TEXT + '\0' + SHOWUI_ETA_URL + '\0', 'latin1');
+var SHOWUI_LEN = SHOWUI_ETA_FORM.length, SHOWUI_AT = SHOWUI_TEXT.length + 1, SHOWUI_CALL = 11;
+var SHOWUI_FORM = Buffer.alloc(SHOWUI_LEN);
+SHOWUI_FORM.write(SHOWUI_TEXT + '\0' + SHOWUI_URL + '\0', 'latin1');
 /* The check's log text as built: the expression the call was written as. */
 var SHOWUI_EXPR = /^mCinemoCarPlay->ShowUI\( ::(?:\w+::)*CarPlayConstantsRepository::alternateDisplayUrl\(\)\.c_str\(\), /;
 var MOV_RSI_RAX = [0x48, 0x8b, 0x30], LEA_RSI = Buffer.from([0x48, 0x8d, 0x35]);
@@ -759,23 +616,32 @@ function movRdi(r) { return [r & 8 ? 0x4c : 0x48, 0x89, 0xc7 | ((r & 7) << 3)]; 
  * offset `to`. */
 function rel32(im, next, to) { var v = (im.va(to) - im.va(next)) | 0; return [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]; }
 
+/* The offsets of the `lea r64,[rip+g]` (48 8d `modrm`) in the code segment.
+ * Searched from the 8d: 48 is so common a byte in code that a search
+ * starting with it is several times slower. */
+function leasTo(im, modrm, g) {
+    var buf = im.buf, out = [], base = im.va(im.exec.off) - im.exec.off, op = Buffer.from([0x8d, modrm]);
+    for (var q = buf.indexOf(op, im.exec.off + 1); q >= 0 && q + 6 <= im.exec.end; q = buf.indexOf(op, q + 1))
+        if (buf[q - 1] === 0x48 && ((base + q + 6 + buf.readInt32LE(q + 2)) >>> 0) === g) out.push(q - 1);
+    return out;
+}
+
 /* The function returning the address of the global `g`: a small one whose
  * one rip-relative lea is `lea rax,[rip+g]`, with no call before its ret.
  * { off } or { err }. */
 function getterOf(im, g) {
-    var buf = im.buf, found = [], base = im.va(im.exec.off) - im.exec.off, lea = Buffer.from([0x48, 0x8d, 0x05]);
-    for (var p = buf.indexOf(lea, im.exec.off); p >= 0 && p + 7 <= im.exec.end; p = buf.indexOf(lea, p + 1)) {
-        if (((base + p + 7 + buf.readInt32LE(p + 3)) >>> 0) !== g) continue;
+    var buf = im.buf, found = [];
+    leasTo(im, 0x05, g).forEach(function (p) {
         var fn = im.func(p);
-        if (!fn || fn.end - fn.off > 0x40 || found.indexOf(fn.off) >= 0) continue;
+        if (!fn || fn.end - fn.off > 0x40 || found.indexOf(fn.off) >= 0) return;
         var ins = linear(buf, fn.off, fn.end), ret = -1;
-        if (!ins) continue;
+        if (!ins) return;
         for (var k = 0; k < ins.length && ret < 0; k++) {
             if (ins[k].i.kind === 'exit') ret = ins[k].at;
             else if (ins[k].i.kind !== 'op' && ins[k].i.kind !== 'jcc') break;
         }
         if (ret > p) found.push(fn.off);
-    }
+    });
     return found.length === 1 ? { off: found[0] } : { err: 'ShowUI URL: URL getter ' + (found.length ? 'found ' + found.length + ' times' : 'not found') };
 }
 
@@ -837,25 +703,26 @@ function showUiCallWhyNot(im, p, end, s) {
 
 /* Why a branch may land inside (a, b), the call site at a in requestStream
  * (rs), or null: requestStream outside the site not decoded in a row, one of
- * its branches landing there, or a rel32 jmp, jcc or call anywhere in the
- * code landing there. */
+ * its branches landing there, or one branchesInto finds (calls included)
+ * landing there. */
 function branchIntoWhyNot(im, rs, a, b) {
     var buf = im.buf, ins = linear(buf, rs.off, a), after = linear(buf, b, rs.end);
     if (!ins || !after) return 'requestStream not decoded';
     if (ins.concat(after).some(function (x) { return (x.i.kind === 'jmp' || x.i.kind === 'jcc' || x.i.kind === 'call') && x.i.to > a && x.i.to < b; }) ||
-        im.branchesInto(a + 1, b - 1, true).length) return 'a branch into the call site';
+        im.branchesInto(a + 1, b - 1, true, [a, b]).length) return 'a branch into the call site';
     return null;
 }
 
 /* Both sites (str: the name strings; refs: leaRefs of their every byte and
- * of ALT_URL's; inits: stringInits; rela: the RELA addends). Not applicable
+ * of ALT_URL's; rela: the RELA addends). Not applicable
  * to a build with AlternateDisplays::setShowUiUrl, which builds the ShowUI
  * URL with carplay.conf's SHOW_UI_OPTIONS itself.
  *   The log text: the one string starting `mCinemoCarPlay->ShowUI(`,
  * reading as the check of `ShowUI( …alternateDisplayUrl().c_str(), …`
- * (stock) or as SHOWUI_FORM (patched); without either, a NUL at either of
- * SHOWUI_FORM's NULs (the stock text has none in its first SHOWUI_LEN bytes)
- * is a write of ours cut short ('mixed'). It is loaded by one lea, in
+ * (stock), as SHOWUI_FORM (patched) or as SHOWUI_ETA_FORM ('eta'); without
+ * either, a NUL where both forms have one, after `ShowUI(` or at the end
+ * (the stock text has none in its first SHOWUI_LEN bytes), is a write of
+ * ours cut short ('mixed'). It is loaded by one lea, in
  * requestStream (the function loading its own name at its entry), nothing
  * else loads inside it but, at the URL, the call site's lea, and no RELA
  * addend points into it.
@@ -867,13 +734,15 @@ function branchIntoWhyNot(im, rs, a, b) {
  * patched form (or, cut short, a mix of the two), followed by the ShowUI
  * call and its result's check with the log text; no branch lands inside it.
  * strIs and callIs say which form each site holds: 'stock', 'patched' or
- * 'mixed'. */
-function locateShowUi(im, str, refs, inits, rela) {
+ * 'mixed', and strIs 'eta' for the form with the arrival-time card (its
+ * call site reads 'patched'). */
+function locateShowUi(im, str, refs, rela) {
     if (!str.setShowUi.err) return { ok: false, na: true, reason: 'ShowUI URL: not applicable (the build adds carplay.conf\'s SHOW_UI_OPTIONS to it)' };
     if (!im.starts.length) return { ok: false, reason: 'ShowUI URL: no function table' };
     if (str.showUi.err) return { ok: false, reason: 'ShowUI URL: ' + str.showUi.err.replace(/^self-start: ShowUI string/, 'ShowUI log text') };
     var buf = im.buf, s = str.showUi.off;
     var strIs = buf.slice(s, s + SHOWUI_LEN).equals(SHOWUI_FORM) ? 'patched'
+        : buf.slice(s, s + SHOWUI_LEN).equals(SHOWUI_ETA_FORM) ? 'eta'
         : buf[s + SHOWUI_AT - 1] === 0 || buf[s + SHOWUI_LEN - 1] === 0 ? 'mixed'
         : SHOWUI_EXPR.test(stringAt(buf, s)) ? 'stock' : null;
     if (!strIs) return { ok: false, reason: 'ShowUI URL: ShowUI not called with the alternate display URL' };
@@ -894,9 +763,7 @@ function locateShowUi(im, str, refs, inits, rela) {
     if (init.reg === null || !builtLikeAString(im, siblings, g, init.ctor, init.reg))
         return { ok: false, reason: 'ShowUI URL: the alternate display URL global not built like the other string globals' };
     /* built once: one `lea rdi,[rip+G]` anywhere */
-    var leaRdi = Buffer.from([0x48, 0x8d, 0x3d]), base = im.va(im.exec.off) - im.exec.off, builds = 0;
-    for (q = buf.indexOf(leaRdi, im.exec.off); q >= 0 && q + 7 <= im.exec.end; q = buf.indexOf(leaRdi, q + 1))
-        if (((base + q + 7 + buf.readInt32LE(q + 3)) >>> 0) === g) builds++;
+    var builds = leasTo(im, 0x3d, g).length;
     if (builds !== 1) return { ok: false, reason: 'ShowUI URL: the alternate display URL global built ' + builds + ' times (want 1)' };
     var getter = getterOf(im, g);
     if (getter.err) return { ok: false, reason: getter.err };
@@ -921,79 +788,251 @@ function locateShowUi(im, str, refs, inits, rela) {
     if (rela.some(function (a) { return a >= sVa && a < sVa + SHOWUI_LEN; })) return { ok: false, reason: 'ShowUI URL: a data pointer into the log text' };
     return {
         ok: true, str: s, len: SHOWUI_LEN, call: at, callLen: SHOWUI_CALL, url: url, getter: getter.off, requestStream: rs.off,
-        strIs: strIs, callIs: win.is, strBytes: SHOWUI_FORM.toString('hex'), callBytes: win.patched.toString('hex'), callStock: win.stock.toString('hex'),
+        strIs: strIs, callIs: win.is, strBytes: SHOWUI_FORM.toString('hex'), strEtaBytes: SHOWUI_ETA_FORM.toString('hex'),
+        callBytes: win.patched.toString('hex'), callStock: win.stock.toString('hex'),
     };
 }
 
-/* ---- relocations and version -------------------------------------------- */
+/* ---- Edit 7: the cluster display's maximum frame rate ------------------- */
 
-function parseRelocs(im) {
-    if (im._relocs) return im._relocs;
-    var parsed = { all: null, rel: [], addends: [] };
-    if (im.dynBad) { parsed.all = 'relocations not readable'; return (im._relocs = parsed); }
-    if (!im.dyn) return (im._relocs = parsed);
-    var buf = im.buf, d = {};
-    for (var o = im.dyn.off; o + 16 <= im.dyn.off + im.dyn.size; o += 16) {
-        var tag = u64(buf, o);
-        if (tag === 0) break;
-        if (tag !== null) d[tag] = u64(buf, o + 8);
+/* CarPlay describes each display to the phone with the most frames a second
+ * the phone may send it (Cinemo's `maxFPS`). Each display builder reads it
+ * from one read-only constant through its getter, `call getter ; mov
+ * eax,[rax]`, spills it and hands it to the display configuration's
+ * constructor as its fourth argument (ecx). The edit makes the cluster
+ * display's builder load CLUSTER_FPS instead, `mov eax,imm32 ; xchg ax,ax`,
+ * the same FPS_SITE bytes; the other displays keep the constant. */
+var CLUSTER_FPS = 30, FPS_SITE = 7, FPS_MAX = 240;
+var MOV_EAX_RAX = [0x8b, 0x00], XCHG_AX = [0x66, 0x90];
+
+/* The constant getter at `to`: a function of at most 0x40 bytes whose one
+ * rip-relative lea before its ret is `lea rax,[rip+C]`, with no call
+ * before the ret and nothing writing rax after the lea, whose only branches
+ * before the ret go past it to a call of __stack_chk_fail (its
+ * stack-protector failure, named by the call's PLT or GOT slot), and C a
+ * 32-bit value inside a loaded segment that is not writable. { off, c (C's
+ * file offset), value } or { err } naming the first of these that fails. */
+function constGetter(im, to) {
+    var fn = im.func(to), buf = im.buf;
+    if (!fn || fn.off !== to) return { err: 'not a function start' };
+    if (fn.end - fn.off > 0x40) return { err: 'longer than 0x40 bytes' };
+    var ins = linear(buf, fn.off, fn.end), c = null, leas = 0, jumps = [];
+    if (!ins) return { err: 'not decoded' };
+    for (var k = 0; k < ins.length; k++) {
+        var x = ins[k];
+        if (x.i.kind === 'exit') break;
+        if (x.i.kind === 'jcc') { jumps.push(x.i.to); continue; }
+        if (x.i.kind !== 'op') return { err: 'a ' + x.i.kind + ' before its ret' };
+        if (buf[x.at + 1] === 0x8d && (buf[x.at] & 0xfb) === 0x48 && (buf[x.at + 2] & 0xc7) === 0x05) {
+            leas++;
+            if (buf[x.at] === 0x48 && buf[x.at + 2] === 0x05) c = leaVa(im, x.at + 3, x.at + 7);
+        } else if (leas && x.i.w.indexOf(0) >= 0) return { err: 'rax written after its lea' };
     }
-    if (d[22] !== undefined || (d[30] & 4)) { parsed.all = 'text relocations'; return (im._relocs = parsed); }      /* DT_TEXTREL, DF_TEXTREL */
-    if (d[17] !== undefined || d[36] !== undefined) { parsed.all = 'relocations not readable'; return (im._relocs = parsed); }   /* DT_REL, DT_RELR */
-    [[7, 8], [23, 2]].forEach(function (t) {                                  /* DT_RELA/RELASZ, DT_JMPREL/PLTRELSZ */
-        if (d[t[0]] === undefined) return;
-        var at = d[t[0]] === null ? null : im.off(d[t[0]]), n = d[t[1]] || 0;
-        if (at === null || at + n > buf.length) { parsed.all = 'relocations not readable'; return; }
-        for (var r = at; r + 24 <= at + n; r += 24) {
-            var v = u64(buf, r), a = u64(buf, r + 16);
-            if (v !== null) parsed.rel.push(v);
-            if (a !== null) parsed.addends.push(a);
+    if (k === ins.length || !ins[k].i.ret) return { err: 'no ret' };
+    if (leas !== 1 || c === null) return { err: 'not one lea rax,[rip+C] before its ret' };
+    var ret = ins[k];
+    for (var j = 0; j < jumps.length; j++) {
+        var t = jumps[j], call = ins.filter(function (y) { return y.at === t && (y.i.kind === 'call' || y.i.kind === 'icall'); })[0];
+        if (t <= ret.at || !call) return { err: 'a branch before its ret not to a call past it' };
+        var imp = callImport(im, call);
+        if (imp.err) return { err: 'a branch before its ret to ' + imp.err };
+        if (imp.name !== '__stack_chk_fail') return { err: 'a branch before its ret to a call of another function than __stack_chk_fail' };
+    }
+    var seg = im.load.filter(function (s) { return c >= s.va && c + 4 <= s.va + s.size; })[0];
+    if (!seg) return { err: 'its constant outside the loaded segments' };
+    if (seg.flags & 2) return { err: 'its constant writable' };
+    var off = im.off(c);
+    return { off: to, c: off, value: buf.readUInt32LE(off) };
+}
+
+/* Where the value eax holds after ins[k] goes, in function `fn`: ins[k + 1]
+ * spills it, `mov [rbp|rsp+disp],eax`, to a 4-byte slot; the code after it
+ * runs straight (no branch; calls allowed) up to the first `mov
+ * ecx,[slot]`, the same base and displacement, and on the way nothing
+ * writes the slot's base register (for an rsp slot, nothing moves rsp,
+ * leave included), stores into memory overlapping the slot, takes the
+ * address of one of its bytes (lea), or runs a string store; and the first
+ * call after that load, with no branch or write of ecx between them, is
+ * the constructor it is handed to. An address through another register
+ * than the slot's base is placed by the function's stack flow (x86_flow):
+ * through a register holding a stack address at its rsp offset, else not
+ * into the frame. An address with an index register, on the slot's base
+ * or a stack address or indexed by one, and a store of unbounded size into
+ * the frame, may reach the slot. The slot is placed against rsp (an rbp
+ * slot by the flow), and a push or call while it lies below rsp would
+ * write it. { ctor }, or { reason } naming the first of these that fails. */
+function fpsUse(im, fn, ins, k) {
+    var buf = im.buf, s = ins[k + 1], m = s && s.i.mem;
+    if (!s || buf[s.at] !== 0x89 || ((buf[s.at + 1] >> 3) & 7) !== 0 || !m || (m.base !== 5 && m.base !== 4) || m.index >= 0)
+        return { reason: 'not spilled to an rbp or rsp slot' };
+    var base = m.base, disp = m.disp, flow = null;
+    function stack() {
+        if (flow === null) flow = im.flow(fn) || false;
+        return flow;
+    }
+    /* the slot's offset from rsp before x, or null when not known */
+    function slotAt(x) {
+        if (base === 4) return disp;
+        var st = stack() && flow.at(x.at);
+        return st && st[5] !== null && st[5] !== undefined ? st[5] + disp : null;
+    }
+    function overlaps(a, n) { return n === null || (a < disp + 4 && a + n > disp); }
+    /* why x may write the slot or take its address, or null */
+    function writes(x) {
+        var xm = x.i.mem;
+        if (x.i.strStore) return 'a string store';
+        if (!xm || !(x.i.store || x.i.lea)) return null;
+        var kind = x.i.lea ? 'an lea' : 'a store', what = x.i.lea ? 'its slot\'s address taken' : 'its slot written';
+        var n = x.i.lea ? 1 : xm.size;
+        if (xm.base === -2) return null;
+        var st = null;
+        function stackAt() { return st || (st = stack() && flow.at(x.at)); }
+        if (xm.index >= 0) {
+            if (xm.base === base) return kind + ' indexed off ' + (base === 5 ? 'rbp' : 'rsp');
+            if (xm.index === base) return kind + ' indexed by ' + (base === 5 ? 'rbp' : 'rsp');
+            if (!stackAt()) return kind + ' indexed where the stack is not followed';
+            if ((xm.base >= 0 && st[xm.base] !== null) || st[xm.index] !== null) return kind + ' indexed into the frame';
+            return null;
         }
-    });
-    return (im._relocs = parsed);
-}
-
-/* The edits the loader would rewrite: all of them with text relocations or
- * relocations this cannot read (REL, RELR, or a dynamic segment or table
- * outside the file), else
- * those of `regions` ([edit, off, len]) that a relocation's 8 bytes (RELA or
- * PLT) overlap; and the addends of those relocations, the addresses they
- * store. { all: why or null, edits, addends } */
-function relocated(im, regions) {
-    var parsed = parseRelocs(im);
-    var out = { all: parsed.all, edits: [], addends: parsed.addends };
-    if (out.all) return out;
-    regions.forEach(function (g) {
-        var va = im.va(g[1]);
-        if (va !== null && parsed.rel.some(function (v) { return v + 8 > va && v < va + g[2]; }) && out.edits.indexOf(g[0]) < 0) out.edits.push(g[0]);
-    });
-    return out;
-}
-
-/* The version of package `pkg` (carplay by default) its debug source paths
- * name, or null. */
-function version(buf, pkg) {
-    var needle = Buffer.from('/usr/src/debug/' + (pkg || 'carplay') + '/', 'latin1'), seen = [];
-    for (var i = buf.indexOf(needle); i >= 0; i = buf.indexOf(needle, i + 1)) {
-        var s = i + needle.length, e = s;
-        while (e < buf.length && ((buf[e] >= 0x30 && buf[e] <= 0x39) || buf[e] === 0x2e)) e++;
-        if (e > s && buf[s] >= 0x30 && buf[s] <= 0x39 && buf[e] === 0x2b) {
-            var v = buf.toString('latin1', s, e);
-            if (seen.indexOf(v) < 0) seen.push(v);
+        if (xm.base === base) return overlaps(xm.disp, n) ? what : null;
+        if (xm.base < 0) return null;
+        if (!stackAt()) return kind + ' through another register than ' + (base === 5 ? 'rbp' : 'rsp') + ' where the stack is not followed';
+        var b = st[xm.base];
+        if (b === null || b === undefined) return null;
+        var slot = slotAt(x);
+        if (slot === null) return kind + ' into the frame where the slot is not placed';
+        return overlaps(b + xm.disp - slot + disp, n) ? what : null;
+    }
+    for (var j = k + 2; j < ins.length; j++) {
+        var x = ins[j], xm = x.i.mem;
+        if (buf[x.at] === 0x8b && xm && xm.base === base && xm.index < 0 && xm.disp === disp && ((buf[x.at + 1] >> 3) & 7) === 1) break;
+        if (x.i.kind !== 'op' && x.i.kind !== 'call') return { reason: 'a branch before its slot is loaded into ecx' };
+        if (base === 4 && (x.i.push || x.i.unknownRsp || x.i.w.indexOf(4) >= 0)) return { reason: 'rsp moved before its rsp slot is loaded into ecx' };
+        if (base === 5 && x.i.w.indexOf(5) >= 0) return { reason: 'rbp written before its slot is loaded into ecx' };
+        var why = writes(x);
+        if (why) return { reason: why + ' before it is loaded into ecx' };
+        if (x.i.push || x.i.kind === 'call') {
+            var at = slotAt(x);
+            if (at === null) return { reason: 'its slot not placed against rsp before a ' + (x.i.push ? 'push' : 'call') };
+            if (at < 0) return { reason: 'its slot below rsp at a ' + (x.i.push ? 'push' : 'call') };
         }
     }
-    return seen.length === 1 ? seen[0] : null;
+    if (j === ins.length) return { reason: 'its slot never loaded into ecx' };
+    for (j++; j < ins.length; j++) {
+        x = ins[j];
+        if (x.i.kind === 'call') return { ctor: x.i.to };
+        if (x.i.kind !== 'op' || x.i.w.indexOf(1) >= 0) return { reason: 'ecx written or a branch between its load and the next call' };
+    }
+    return { reason: 'no call after its load into ecx' };
 }
 
-/* All six sites: { elf: true|false, reason (not an ELF / why), buildId,
- * version, variant, sink, selfstart, res, mapurl, showui }, each edit { ok,
- * reason } plus its offsets and stock/patched values. ok is true when the
- * first four were found; the map URL and ShowUI URL edits are applied where
- * they are found, and their reasons say why not. */
+/* The max-FPS sites of the function `fn` handing its value to a
+ * constructor: { sites: [{ at, ctor, getter (stock: the constant getter,
+ * or null), imm (patched: the value loaded, or null), ins (`fn` decoded) }],
+ * missed: why each other candidate (a call read through `mov eax,[rax]`,
+ * or the patched load) is not one }; null when `fn` does not decode in a
+ * row. */
+function fpsSites(im, fn) {
+    var buf = im.buf, ins = linear(buf, fn.off, fn.end), out = [], missed = [];
+    if (!ins) return null;
+    for (var k = 0; k + 1 < ins.length; k++) {
+        var x = ins[k], y = ins[k + 1], getter = null, imm = null;
+        if (y.i.len !== 2) continue;
+        if (x.i.kind === 'call' && buf[x.at] === 0xe8 && x.i.len === 5 && buf[y.at] === MOV_EAX_RAX[0] && buf[y.at + 1] === MOV_EAX_RAX[1]) {
+            getter = constGetter(im, x.i.to);
+            if (getter.err) { missed.push('read through a function that is not a constant getter (' + getter.err + ')'); continue; }
+        } else if (buf[x.at] === 0xb8 && x.i.len === 5 && buf[y.at] === XCHG_AX[0] && buf[y.at + 1] === XCHG_AX[1]) {
+            imm = buf.readUInt32LE(x.at + 1);
+        } else continue;
+        var use = fpsUse(im, fn, ins, k + 1);
+        if (use.reason) missed.push(use.reason);
+        else out.push({ at: x.at, ctor: use.ctor, getter: getter, imm: imm, ins: ins });
+    }
+    return { sites: out, missed: missed };
+}
+
+/* The site (res: Edit 4's locate, whose one reader is the cluster display
+ * builder, Edit 5's): in the builder, decoded in a row, the one place
+ * holding `call getter ; mov eax,[rax]` (stock) or `mov eax,CLUSTER_FPS ;
+ * xchg ax,ax` (patched), the value spilled once and loaded into ecx for
+ * the next call, the display configuration's constructor. Every other
+ * function calling that constructor that way (the other displays'
+ * builders, at least one) reads one and the same constant getter, whose
+ * constant, read-only, is a frame rate above CLUSTER_FPS (up to FPS_MAX); the stock site
+ * calls that getter. No branch lands inside the site. `is` says which form
+ * it holds: 'stock' or 'patched'. */
+function locateFps(im, res) {
+    if (!res.ok) return { ok: false, reason: 'max FPS: no cluster display builder (' + res.reason + ')' };
+    if (res.readers.length !== 1) return { ok: false, reason: 'max FPS: ' + res.readers.length + ' cluster display builders' };
+    var fn = res.readers[0], found = fpsSites(im, fn);
+    if (!found) return { ok: false, reason: 'max FPS: the cluster display builder not decoded' };
+    var sites = found.sites;
+    if (sites.length > 1) return { ok: false, reason: 'max FPS: the cluster display builder\'s max FPS read ' + sites.length + ' times' };
+    if (!sites.length) return { ok: false, reason: 'max FPS: the cluster display builder\'s max FPS not found' + (found.missed.length ? ': ' + found.missed.join('; ') : '') };
+    var site = sites[0], getters = [];
+    im.callers(site.ctor).forEach(function (at) {
+        var g = im.func(at);
+        if (!g || g.off === fn.off || getters.some(function (x) { return x.fn === g.off; })) return;
+        ((fpsSites(im, g) || {}).sites || []).forEach(function (s) { if (s.ctor === site.ctor && s.getter) getters.push({ fn: g.off, getter: s.getter }); });
+    });
+    if (!getters.length) return { ok: false, reason: 'max FPS: no other display given its max FPS' };
+    var getter = getters[0].getter;
+    if (getters.some(function (x) { return x.getter.off !== getter.off; })) return { ok: false, reason: 'max FPS: the other displays read it from different constants' };
+    if (getter.value < 1 || getter.value > FPS_MAX) return { ok: false, reason: 'max FPS: the constant reads ' + getter.value + ', not a frame rate' };
+    if (getter.value <= CLUSTER_FPS) return { ok: false, reason: 'max FPS: the displays already ask for ' + getter.value + ', not above ' + CLUSTER_FPS };
+    var is = site.getter ? (site.getter.off === getter.off ? 'stock' : null) : site.imm === CLUSTER_FPS ? 'patched' : null;
+    if (!is) return { ok: false, reason: 'max FPS: the cluster display reads ' + (site.getter ? 'another constant than the other displays' : site.imm + ', not ' + CLUSTER_FPS) };
+    var at = site.at;
+    if (site.ins.some(function (x) { return (x.i.kind === 'jmp' || x.i.kind === 'jcc' || x.i.kind === 'call') && x.i.to > at && x.i.to < at + FPS_SITE; }) ||
+        im.branchesInto(at + 1, at + FPS_SITE - 1, true, [at, at + FPS_SITE]).length) return { ok: false, reason: 'max FPS: a branch into the site' };
+    var stock = Buffer.from([0xe8].concat(rel32(im, at + 5, getter.off), MOV_EAX_RAX));
+    var patched = Buffer.from([0xb8, CLUSTER_FPS & 0xff, (CLUSTER_FPS >>> 8) & 0xff, 0, 0].concat(XCHG_AX));
+    return {
+        ok: true, site: at, len: FPS_SITE, builder: fn.off, getter: getter.off, constant: getter.c, stockFps: getter.value, fps: CLUSTER_FPS,
+        ctor: site.ctor, is: is, stockBytes: stock.toString('hex'), patchedBytes: patched.toString('hex'),
+    };
+}
+
+/* The name of the dynamic symbol the loader puts at address `va` (a GOT
+ * slot), through its JMPREL or RELA entry and DT_SYMTAB/DT_STRTAB, or null. */
+function gotSymbol(im, va) {
+    var r = parseRelocs(im), d = r.dyn, idx = r.sym[va];
+    if (r.all || !idx || d[6] === undefined || d[5] === undefined || d[6] === null || d[5] === null) return null;
+    var symtab = im.off(d[6]), strtab = im.off(d[5]), ent = d[11] || 24, buf = im.buf;
+    if (symtab === null || strtab === null || symtab + (idx + 1) * ent > buf.length) return null;
+    var name = strtab + buf.readUInt32LE(symtab + idx * ent);
+    if (name >= buf.length || (d[10] && name >= strtab + d[10])) return null;
+    return stringAt(buf, name);
+}
+/* The import the call x (decoded) reaches: `call rel32` to a PLT stub in
+ * the code segment (an optional endbr64, an optional bnd prefix, `jmp
+ * [rip+slot]`), or `call [rip+slot]`, named by its GOT slot (gotSymbol).
+ * { name } (null when the slot names no symbol) or { err }. */
+function callImport(im, x) {
+    var buf = im.buf, at = x.at, slot = null;
+    if (x.i.kind === 'icall' && buf[at] === 0xff && buf[at + 1] === 0x15 && x.i.len === 6) slot = leaVa(im, at + 2, at + 6);
+    else if (x.i.kind === 'call' && buf[at] === 0xe8) {
+        var p = im.rel(at + 1, at + 5);
+        if (p === null || p < im.exec.off || p >= im.exec.end) return { err: 'a call outside the code' };
+        if (p + 6 > im.exec.end) return { err: 'a call too near the end of the code for a PLT stub' };
+        if (p + 10 <= im.exec.end && buf.readUInt32BE(p) === 0xf30f1efa) p += 4;
+        if (buf[p] === 0xf2 && p + 7 <= im.exec.end) p++;
+        if (buf[p] !== 0xff || buf[p + 1] !== 0x25) return { err: 'a call of another function than __stack_chk_fail' };
+        slot = leaVa(im, p + 2, p + 6);
+    } else if (x.i.kind === 'call') return { err: 'a prefixed call, not a PLT call' };
+    else return { err: 'a call through a register or memory not a GOT slot' };
+    return { name: slot === null ? null : gotSymbol(im, slot) };
+}
+
+/* All seven sites: { elf: true|false, reason (not an ELF / why), buildId,
+ * version, variant, sink, selfstart, res, mapurl, showui, fps }, each edit
+ * { ok, reason } plus its offsets and stock/patched values. ok is true when
+ * the first four were found; the map URL, ShowUI URL and max FPS edits are
+ * applied where they are found, and their reasons say why not. */
 function locate(buf) {
     var elf = parseElf(buf);
     var none = { ok: false, reason: 'not located' };
-    if (!elf.load) return { ok: false, elf: false, reason: elf.reason, buildId: null, version: null, variant: none, sink: none, selfstart: none, res: none, mapurl: none, showui: none };
+    if (!elf.load) return { ok: false, elf: false, reason: elf.reason, buildId: null, version: null, variant: none, sink: none, selfstart: none, res: none, mapurl: none, showui: none, fps: none };
     var im = new Image(buf, elf), str = {}, offs = [], sink = locateSink(buf), spare = spareString(buf);
     Object.keys(NAMES).forEach(function (k) {
         str[k] = namedString(buf, NAMES[k][0], NAMES[k][1], NAMES[k][2]);
@@ -1005,98 +1044,52 @@ function locate(buf) {
     str.alt = namedString(buf, ALT_URL, /^maps:\/car\/instrumentcluster$/, 'ShowUI URL: alternate display URL');
     if (!str.alt.err) offs.push(str.alt.off);
     var refs = leaRefs(im, offs);
-    var out = { elf: true, buildId: buildId(buf, elf.notes), version: version(buf), variant: locateVariant(im, str, refs), sink: sinkRefs(sink, refs),
-                selfstart: locateSelfstart(im, str, refs), res: locateRes(im, str, refs) };
+    /* A build that reads the cluster geometry from carplay.conf: the
+     * constructor taking the configuration manager, and no other. */
+    var config = !str.ctorConf.err && !!str.ctor.missing;
+    var out = { elf: true, config: config, buildId: buildId(buf, elf.notes), version: version(buf), variant: locateVariant(im, str, refs),
+                sink: config ? locateConfigSink(str, refs) : sinkRefs(sink, refs),
+                selfstart: config ? CLUSTER_START : locateSelfstart(im, str, refs),
+                res: config ? locateConfigRes(im, str, refs) : locateRes(im, str, refs) };
     var regions = [];
     if (out.variant.ok) regions.push(['variant', out.variant.slot, 4]);
-    if (out.sink.ok) regions.push(['sink', out.sink.offset, out.sink.len]);
-    if (out.selfstart.ok) regions.push(['selfstart', out.selfstart.offset, 5]);
-    if (out.res.ok) [out.res.mm, out.res.px, out.res.safe1, out.res.safe2].forEach(function (o) { regions.push(['res', o, 8]); });
-    var label = { variant: 'variant', sink: 'sink', selfstart: 'self-start', res: 'resolution', mapurl: 'map URL', showui: 'ShowUI URL' };
+    if (out.sink.ok && out.sink.len) regions.push(['sink', out.sink.offset, out.sink.len]);
+    if (out.selfstart.ok) out.selfstart.sites.forEach(function (s) { regions.push(['selfstart', s[1], s[2].length / 2]); });
+    if (out.res.ok && !out.res.config) [out.res.mm, out.res.px, out.res.safe1, out.res.safe2].forEach(function (o) { regions.push(['res', o, 8]); });
+    var label = { alternate: 'alternate display', variant: 'variant', sink: 'sink', selfstart: 'self-start', res: 'resolution', mapurl: 'map URL', showui: 'ShowUI URL', fps: 'max FPS' };
     function refuse(hit) {
         Object.keys(label).forEach(function (e) {
             if (out[e] && out[e].ok && (hit.all || hit.edits.indexOf(e) >= 0))
                 out[e] = { ok: false, reason: label[e] + ': ' + (hit.all || 'a dynamic relocation over the edit') };
         });
     }
+    /* An optional edit's locator that throws on a malformed build leaves
+     * that edit out, with the error as its reason. */
+    function optional(e, f) {
+        if (config) return { ok: false, na: true, reason: label[e] + ': managed by the cluster' };
+        try { return f(); } catch (err) { return { ok: false, reason: label[e] + ': not located (' + (err && err.message) + ')' }; }
+    }
+    if (config) {
+        out.alternate = locateAlternate(im, str, refs);
+        if (out.alternate.ok) regions.push(['alternate', out.alternate.site, out.alternate.len]);
+    }
     var hit = relocated(im, regions);
     refuse(hit);
     /* The map URL edit builds on the resolution edit's cluster display builder. */
-    var inits = stringInits(im);
-    out.mapurl = locateMapUrl(im, out.res, spare, refs, hit.addends, inits);
+    out.mapurl = optional('mapurl', function () { return locateMapUrl(im, out.res, spare, refs, hit.addends, stringInits(im)); });
     if (out.mapurl.ok) refuse(relocated(im, [['mapurl', out.mapurl.slot, out.mapurl.len], ['mapurl', out.mapurl.lea, 7]]));
-    out.showui = locateShowUi(im, str, refs, inits, hit.addends);
+    out.showui = optional('showui', function () { return locateShowUi(im, str, refs, hit.addends); });
     if (out.showui.ok) refuse(relocated(im, [['showui', out.showui.str, out.showui.len], ['showui', out.showui.call, out.showui.callLen]]));
+    out.fps = optional('fps', function () { return locateFps(im, out.res); });
+    if (out.fps.ok) refuse(relocated(im, [['fps', out.fps.site, out.fps.len]]));
     var failed = [out.variant, out.sink, out.selfstart, out.res].filter(function (e) { return !e.ok; });
     out.ok = failed.length === 0;
     if (failed.length) out.reason = failed.map(function (e) { return e.reason; }).join('; ');
     return out;
 }
 
-/* The shipped build `cur` is a copy of, rebuilt from it: the shipped bytes
- * of its entry in `shipped` (by build-id: { sha256, stock: [[offset, hex]] })
- * written over every site, when the result is the shipped file whole; else
- * null. */
-function stockOriginal(shipped, cur) {
-    var p = shipped[elfBuildId(cur)];
-    if (!p) return null;
-    var out = Buffer.from(cur);
-    p.stock.forEach(function (s) { if (s[0] + s[1].length / 2 <= out.length) Buffer.from(s[1], 'hex').copy(out, s[0]); });
-    return require('crypto').createHash('sha256').update(out).digest('hex') === p.sha256 ? out : null;
-}
-
-/* What each part of `buf` holds, with the shipped bytes `stock` ([[offset,
- * hex]]) written over the sites first, so an edit there does not count: the
- * SHA-256 of each PT_LOAD segment's bytes in the file (loads, in program
- * header order) and of the bytes no segment loads (unloaded: section
- * headers, .gnu_debuglink and the like, which the process never maps), the
- * segments and the rebuilt image. null when it is not an ELF file. */
-function loadedParts(buf, stock) {
-    var b = Buffer.from(buf);
-    (stock || []).forEach(function (s) { if (s[0] + s[1].length / 2 <= b.length) Buffer.from(s[1], 'hex').copy(b, s[0]); });
-    var elf = parseElf(b);
-    if (!elf.load) return null;
-    var covered = Buffer.alloc(b.length), rest = [];
-    var loads = elf.load.map(function (s) { covered.fill(1, s.off, s.off + s.size); return sha256(b.slice(s.off, s.off + s.size)); });
-    for (var i = 0; i < b.length;) {
-        if (covered[i]) { i++; continue; }
-        var j = i;
-        while (j < b.length && !covered[j]) j++;
-        rest.push(b.slice(i, j));
-        i = j;
-    }
-    return { loads: loads, unloaded: sha256(Buffer.concat(rest)), segs: elf.load, out: b };
-}
-
-/* The parts of `buf` that differ from the shipped file of its build `p`
- * ({ sha256, stock, loads, unloaded }), by name: [] when, with the shipped
- * bytes over the sites, it is the shipped file; null when `p` has no part
- * hashes to tell which. For the logs only: it decides nothing. */
-function partsDiffering(p, buf) {
-    var q = loadedParts(buf, p.stock);
-    if (q && sha256(q.out) === p.sha256) return [];
-    if (!p.loads) return null;
-    if (!q) return ['the file: not an ELF file'];
-    if (p.loads.length !== q.loads.length) return ['loaded segments: ' + q.loads.length + ', the shipped file has ' + p.loads.length];
-    var out = [];
-    q.segs.forEach(function (s, i) {
-        if (q.loads[i] !== p.loads[i]) out.push('loaded segment ' + (i + 1) + ' (' + ((s.flags & 4) ? 'r' : '-') + ((s.flags & 2) ? 'w' : '-') +
-            ((s.flags & 1) ? 'x' : '-') + ', file 0x' + s.off.toString(16) + '-0x' + (s.off + s.size).toString(16) + ')');
-    });
-    if (q.unloaded !== p.unloaded) out.push('the bytes no segment loads');
-    return out;
-}
-
-function sha256(b) { return require('crypto').createHash('sha256').update(b).digest('hex'); }
-
 module.exports = {
-    locate: locate, buildId: elfBuildId, SINK_STOCK: SINK_STOCK, MAP_URL: MAP_URL, MAP_URL_FORMS: FORMS, SHOWUI_URL: SHOWUI_URL, ALT_URL: ALT_URL,
-    stockOriginal: stockOriginal, partsDiffering: partsDiffering,
-    /* both patchers' words for a file another build than its backup by its
-     * build-id: a car software update replaced it */
-    BUILD_ID_DIFFERS: 'its build-id differs',
-    /* the ELF reading aapd_locate.js shares */
-    elf: { parseElf: parseElf, Image: Image, noteBuildId: buildId, scan: scan, namedString: namedString, leaRefs: leaRefs,
-           funcOfString: funcOfString, relocated: relocated, hex32: hex32, version: version,
-           SWITCH: SWITCH, switchSlots: switchSlots },
+    locate: locate, buildId: E.buildId, SINK_STOCK: SINK_STOCK, MAP_URL: MAP_URL, MAP_URL_FORMS: FORMS, SHOWUI_URL: SHOWUI_URL, ALT_URL: ALT_URL,
+    SHOWUI_ETA_URL: SHOWUI_ETA_URL, CLUSTER_FPS: CLUSTER_FPS,
+    stockOriginal: E.stockOriginal, partsDiffering: E.partsDiffering, BUILD_ID_DIFFERS: E.BUILD_ID_DIFFERS, elf: E,
 };

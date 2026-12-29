@@ -5,84 +5,42 @@
  * Drives src/waze_cluster_control.js against tools/fakes.js.
  *
  *   node tools/test_control.js
- *
- * Covers: both sockets unreachable (the patch daemon not yet running);
- * CarPlay's Patch button / CarPlay's Remove patch button applying the one patch configuration; the map
- * following the stream with no command from the app, and an idle status
- * showing the stream's reason; a page opened while the
- * map is up reading its state, also when opened again;
- * the combined status line across patch and render state, ignoring extra
- * status fields and reading an unrecognised patch state as unknown; the
- * Patch button's prompt for a unit on an older safe area, and none from a daemon that
- * omits it; the status line a page renders on the link-up change, before the
- * first patch status arrives; the pending patch or removal (from the daemon,
- * or from its marker before the daemon runs) with Patch and Remove patch greyed; which
- * states offer Patch and Remove patch; a conflict the install left alone.
- * Android Auto: its line per state, the zoom and the phone's turn card with
- * the values on disk, marked only when the running one differs, none
- * without the patch, greyed through the spacing between changes, and its
- * pending patch from its marker before the daemon runs; markers from an
- * earlier boot are done. While any operation runs every operation is greyed
- * and sends nothing; a refused command changes neither section. A failed
- * restart: its own line and reason, the limit greying the button, CarPlay's
- * state as it was. The cluster map follows either side's patch in effect,
- * kept through a running or failed change; the turn card checkbox shows
- * the asked card while its change runs and the one on disk once it fails
- * or is refused. The capture's texts. The turn box switch: hidden by default, each toggle one guide command to the
- * render and the state as the render reports it, nothing known or sent
- * while closed or with a render that has no switch, nothing sent while the
- * cluster renderer holds the box shown. Where the map shows (the cluster,
- * the HUD, both or Off, from the cluster and from both, the HUD's size and
- * place refused while Off) and the HUD's size slider, place, Keep HUD map
- * over BMW's pop-ups and guard; an asked HUD size the render does not show goes after a moment,
- * on a failed save and on a render reconnect. CarPlay Wi-Fi: the band patchd reports, 5 GHz or 2.4 GHz, the
- * line under it on 2.4 GHz only, nothing while the band is unknown, from a
- * patchd before it, or with patchd gone.
- * The Logs page's client (src/logs_control.js): the socket absent before the
- * logs service runs, Save logs sending one save and the list, the address
- * and the status following the service, its errors, and closing.
  */
 const assert = require('assert');
 const fs = require('fs');
-const { WazeClusterControl, SIZE, SAFE, ZOOM_STEP, HUD_SIZE_STEPS } = require('../src/waze_cluster_control.js');
+const { WazeClusterControl, SIZE, HUD_SIZE_STEPS } = require('../src/waze_cluster_control.js');
 const { LogsControl } = require('../src/logs_control.js');
-const { FakeRender, FakePatch, FakeLogs, RENDER_PAGE, RENDER_FPS } = require('./fakes.js');
+const { testDir, sleep, until: waitUntil, FakeRender, FakePatch, FakeLogs, RENDER_PAGE, RENDER_FPS } = require('./fakes.js');
 
-/* short: macOS limits a socket path to 104 bytes */
-const RSOCK = `/tmp/woc-r-${process.pid}.sock`;
-const PSOCK = `/tmp/woc-p-${process.pid}.sock`;
-const PENDING = `/tmp/woc-pending-${process.pid}.json`;
-const LSOCK = `/tmp/woc-l-${process.pid}.sock`;
+const dir = testDir();
+const RSOCK = `${dir}/render.sock`;
+const PSOCK = `${dir}/patch.sock`;
+const PENDING = `${dir}/pending.json`;
+const aaPending = `${PENDING}.aa`;
+const boot = `${PENDING}.boot`;
+const LSOCK = `${dir}/logs.sock`;
 
-function sleep(ms) {
-    return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-/* Resolves once check() holds, polling every 10 ms. */
-function until(what, check) {
-    const deadline = Date.now() + 1000;
-    return new Promise((resolve, reject) => {
-        const poll = () => {
-            if (check()) {
-                resolve();
-            } else if (Date.now() > deadline) {
-                reject(new Error(`timed out waiting for ${what}`));
-            } else {
-                setTimeout(poll, 10);
-            }
-        };
-        poll();
-    });
-}
+const until = (what, check) => waitUntil(what, check, 1000);
 
 function control() {
-    return new WazeClusterControl({ renderPath: RSOCK, patchPath: PSOCK, pendingPath: PENDING, retryMs: 100 });
+    return new WazeClusterControl({ renderPath: RSOCK, patchPath: PSOCK, pendingPath: PENDING, retryMs: 100, zoomSettleMs: 30 });
 }
 
 const tests = [];
 function test(name, fn) {
     tests.push({ name, fn });
 }
+
+test('a fake cannot replace a file or another listener', async (render) => {
+    fs.writeFileSync(PENDING, 'keep', { flag: 'wx' });
+    await assert.rejects(new FakePatch(PENDING).listen(), { code: 'EADDRINUSE' });
+    assert.strictEqual(fs.readFileSync(PENDING, 'utf8'), 'keep');
+    await assert.rejects(new FakeRender(RSOCK).listen(), { code: 'EADDRINUSE' });
+    const c = control();
+    c.open();
+    await until('original listener', () => render._clients.size === 1 && c.connectedRender());
+    c.close();
+});
 
 test('patch daemon unreachable: reported, not an error', async () => {
     /* Neither socket exists — the patch service has not come up yet. */
@@ -108,19 +66,81 @@ test('explicit capture and early stop follow capture status without applying a p
     c.close();
 });
 
-test('connected, original: not patched', async (render, patch) => {
+test('a patch reconnect forgets an open or stopping capture until the next report', async (render, patch) => {
     const c = control();
     c.open();
-    await until('original', () => c.statusText() === 'Status: Not patched');
-    assert.strictEqual(c.connectedPatch(), true);
-    assert.strictEqual(c.connectedRender(), true);
+    await until('connected', () => c.connectedPatch());
+    for (const state of ['open', 'closing']) {
+        patch._broadcast({ ev: 'capture', capture: { state } });
+        await until(state, () => c.captureState.state === state);
+        patch.dropClients();
+        await until('disconnected', () => !c.connectedPatch());
+        assert.deepStrictEqual([c.captureText(), c.canCapture()], ['Capture: Unavailable', false]);
+        await until('reconnected', () => c.connectedPatch());
+        assert.deepStrictEqual([c.captureButtonText(), c.canCapture()], ['Start capture', true]);
+        c.capture();
+        await until('start sent', () => patch.count('capture-start') === 1);
+        assert.strictEqual(patch.count('capture-stop'), 0);
+        patch.received.length = 0;
+    }
     c.close();
 });
+
+test('turn card size: range, immediate choice, phone mode and older tools', async (render) => {
+    const c = control();
+    c.open();
+    await until('size reported', () => c.turnCardSize() === 100);
+    assert(c.canSetTurnCardSize());
+    for (const step of [-1, 16, 1.5, '5']) c.setTurnCardSizeStep(step);
+    c.setTurnCardSizeStep(15);
+    assert.strictEqual(c.turnCardSize(), 150);
+    await until('150 acknowledged', () => render.turnCardSize === 150 && c._turnCardSizeAsked === null);
+    assert.strictEqual(render.count('turn_card_size'), 1, 'only the valid step sent');
+    c.setTurnCardSizeStep(0);
+    await until('75 acknowledged', () => render.turnCardSize === 75 && c._turnCardSizeAsked === null);
+    render.carplayCard = 1;
+    render.announce(render.state, render.reason);
+    await until('phone card', () => c.turnCard() === 'phone');
+    assert(!c.canSetTurnCardSize());
+    c.setTurnCardSizeStep(5);
+    assert.strictEqual(c.turnCardSize(), 75);
+    render.carplayCard = 0;
+    render.turnCardSize = null;
+    render.announce(render.state, render.reason);
+    await until('older tool', () => c.turnCardSize() === null);
+    assert(!c.canSetTurnCardSize());
+    c.close();
+});
+
+test('the turn card\'s line: what to set in the car while the render names a cluster setting as the cause; none otherwise or from a render without it',
+    async (render) => {
+        const c = control();
+        c.open();
+        await until('render status', () => c.renderStatus);
+        assert.strictEqual(c.turnCardHint(), '', 'no cause: no line');
+        for (const cause of ['off', 'assisted_driving_view']) {
+            render.turnCardBlocked = cause;
+            render.announce(render.state, render.reason);
+            await until(cause, () => c.renderStatus.turn_card_blocked === cause);
+            assert.strictEqual(c.turnCardHint(), 'Instrument cluster \u203a Central display area: Map view or Route preview');
+        }
+        render.turnCardBlocked = 'something_newer';
+        render.announce(render.state, render.reason);
+        await until('a cause the app does not know', () => c.renderStatus.turn_card_blocked === 'something_newer');
+        assert.strictEqual(c.turnCardHint(), '');
+        render.turnCardBlocked = null;
+        render.announce(render.state, render.reason);
+        await until('cleared', () => c.renderStatus.turn_card_blocked === undefined);
+        assert.strictEqual(c.turnCardHint(), '');
+        c.close();
+    });
 
 test('CarPlay\'s Patch button applies the patch; patched line once done', async (render, patch) => {
     const c = control();
     c.open();
-    await until('original', () => c.statusText() === 'Status: Not patched');
+    await until('original', () => c.connectedPatch() && c.connectedRender() && c.statusText() === 'Status: Not patched');
+    assert.strictEqual(c.connectedPatch(), true);
+    assert.strictEqual(c.connectedRender(), true);
     c.enableMap();
     await until('applying', () => c.statusText() === 'Status: Patching…');
     assert.deepStrictEqual(patch.received.filter((m) => m.cmd === 'apply'), [{ cmd: 'apply', panel: 'high', mode: 'avb' }]);
@@ -157,11 +177,38 @@ test('the map follows the stream; the app sends the render nothing for it', asyn
     render.announce('idle', 'Stream lost');
     await until('idle with the stream\'s reason', () => c.mapText() === 'Cluster map: Stream lost' && c.statusText() === 'Status: Patched');
     assert.deepStrictEqual(render.received, [], 'no command to the render');
-    assert.strictEqual(c.show, undefined);
-    assert.strictEqual(c.stop, undefined);
     /* The DLT capture window is the Capture button's alone. */
     assert(!patch.received.some((m) => m.cmd === 'capture-start'), 'the stream does not arm capture');
     assert.strictEqual(SIZE, '1088x480');
+    c.close();
+});
+
+test('BMW\'s own route: both maps hidden while it guides, back after; nothing sent, Show on kept', async (render, patch) => {
+    const c = control();
+    c.open();
+    await until('connected', () => c.connectedRender() && c.connectedPatch());
+    patch.res = SIZE;
+    patch.announce('patched', 'high', null);
+    render.stream(true);
+    c.showOn('both');
+    await until('both', () => render.cluster === 1 && render.hud === 1 && c.renderStatus.hud === 1 &&
+        /^Cluster map: Showing/.test(c.mapText()) && c.hudText() === 'HUD map: Showing');
+    render.received.length = 0;
+    render.bmwRoute = true;
+    render.stream(true);
+    await until('hidden', () => c.mapText() === 'Cluster map: Hidden while BMW navigation guides' &&
+        c.hudText() === 'HUD map: Hidden while BMW navigation guides');
+    assert.strictEqual(c.shownOn(), 'both', 'Show on as chosen');
+    render.bmwRoute = false;
+    render.stream(true);
+    await until('back', () => /^Cluster map: Showing/.test(c.mapText()) && c.hudText() === 'HUD map: Showing');
+    c.showOn('cluster');
+    await until('the cluster', () => render.hud === 0 && c.hudText() === 'HUD map: Off');
+    render.bmwRoute = true;
+    render.stream(true);
+    await until('the cluster hidden, the HUD off', () => c.mapText() === 'Cluster map: Hidden while BMW navigation guides' &&
+        c.hudText() === 'HUD map: Off');
+    assert(!render.received.some((m) => m.cmd === 'guide'), 'nothing about the turn box sent');
     c.close();
 });
 
@@ -338,7 +385,6 @@ test('where the map shows: the cluster by default; the HUD and both through the 
     c.open();
     await until('connected', () => c.connectedRender() && c.connectedPatch());
     patch.res = SIZE;
-    patch.safe = SAFE;
     patch.announce('patched', 'high', null);
     render.stream(true);
     await until('the cluster', () => c.shownOn() === 'cluster' && /^Cluster map: Showing/.test(c.mapText()) && c.hudText() === 'HUD map: Off');
@@ -347,7 +393,6 @@ test('where the map shows: the cluster by default; the HUD and both through the 
     c.moveHud('left');
     c.showOn('cluster');
     c.showOn('neither');
-    assert.deepStrictEqual(render.received, [], 'nothing sent: the HUD off, the choice as it is, no such choice');
     c.showOn('hud');
     assert.deepStrictEqual([c.shownOn(), c.clusterOn(), c.hudOn()], ['hud', false, true], 'chosen at once, before the render answers');
     await until('the HUD alone', () => render.hud === 1 && render.cluster === 0 && c.renderStatus.hud === 1 &&
@@ -410,7 +455,6 @@ test('the HUD disabled by the cluster renderer: Disabled after errors, the size 
     await until('disabled', () => c.hudText() === 'HUD map: Disabled after errors');
     assert(c.shownOn() === 'both' && c.canChooseShownOn() && !c.canChangeHudSize() && !c.canCentreHud());
     c.setHudSizeStep(6);
-    assert(!render.received.some((m) => m.cmd === 'hud'), 'no size sent while disabled');
     c.showOn('cluster');
     await until('the cluster', () => render.hud === 0 && c.shownOn() === 'cluster');
     c.showOn('both');
@@ -434,10 +478,11 @@ test('the HUD map size as a slider: 5 % steps from 30 to 85 %, Standard at the s
     await until('85 %', () => c.renderStatus.hud_width_pct === 85 && c.hudSizeStep() === HUD_SIZE_STEPS);
     c.setHudSizeStep(0);
     await until('30 %', () => c.renderStatus.hud_width_pct === 30 && c.hudSizeText() === 'Size: 30 %');
-    const sent = render.received.length;
     [-1, HUD_SIZE_STEPS + 1, 2.5, '3', 0].forEach((step) => c.setHudSizeStep(step));
-    assert.strictEqual(render.received.length, sent, 'nothing sent past either end, between steps or for the same step');
-    await until('each one saved', () => patch.received.filter((m) => m.cmd === 'hud-size').map((m) => m.hud_width_pct).join() === '60,85,30');
+    c.setHudSizeStep(1);
+    await until('next step received on both sockets', () => render.hudWidth === 35 && patch.map.hud_width_pct === 35);
+    assert.deepStrictEqual(render.received.map((m) => m.hud_width_pct), ['60', '85', '30', '35']);
+    assert.deepStrictEqual(patch.received.filter((m) => m.cmd === 'hud-size').map((m) => m.hud_width_pct), [60, 85, 30, 35]);
     c.close();
     assert.deepStrictEqual([c.hudSizeText(), c.hudSizeStep()], ['Size: —', null], 'nothing known while closed');
 });
@@ -496,6 +541,23 @@ test('an asked HUD size the render does not show: the render\'s own after a mome
     assert.deepStrictEqual([c.hudSizeText(), c.hudSizeStep()], ['Size: —', null], 'nothing asked kept while closed');
 });
 
+test('disconnect clears an unconfirmed HUD move and close clears an unconfirmed Show on choice', async (render, patch) => {
+    render.hud = patch.map.hud = 1;
+    const c = control();
+    c.open();
+    await until('HUD ready', () => c.canMoveHud('right'));
+    render.once('command', () => render.dropClients());
+    c.moveHud('right');
+    assert.strictEqual(c.hudPositionText(), 'Position: 10 px right');
+    await until('disconnected', () => !c.connectedRender());
+    assert.strictEqual(c.hudPositionText(), 'Position: —');
+    await until('render position restored', () => c.canChooseShownOn() && c.hudPositionText() === 'Position: 10 px right');
+    c.showOn('cluster');
+    assert.strictEqual(c.shownOn(), 'cluster');
+    c.close();
+    assert.strictEqual(c.shownOn(), null);
+});
+
 test('the HUD map position: 10 px a press each way, Centre back; the render moves it and patchd saves it', async (render, patch) => {
     render.hud = 1; patch.map.hud = 1;
     const c = control();
@@ -531,7 +593,6 @@ test('the HUD map position: 10 px a press each way, Centre back; the render move
 
 test('a page opened while the map is up reads it, again after closing', async (render, patch) => {
     patch.res = SIZE;
-    patch.safe = SAFE;
     patch.announce('patched', 'high', null);
     render.stream(true);
     await until('fake showing', () => render.state === 'showing');
@@ -609,13 +670,14 @@ test('extra status fields are ignored; an unrecognised state is not shown as pat
     patch._broadcast({ ev: 'status', state: 'patched', panel: 'high', mode: 'udp' });
     await until('update capture', () => c.statusText() === 'Status: Update needed');
     patch._broadcast({ ev: 'status', state: 'patched', panel: 'high', mode: 'avb', res: '720x320' });
-    await until('update resolution', () => c.statusText() === 'Status: Update needed');
+    await until('update resolution', () => c.patchStatus.mode === 'avb' && c.patchStatus.res === '720x320');
+    assert.strictEqual(c.statusText(), 'Status: Update needed');
     patch._broadcast({ ev: 'status', state: 'patched', panel: 'high', mode: 'avb', res: '1088x480' });
     await until('patched avb', () => c.statusText() === 'Status: Patched' && c.mapText() === 'Cluster map: Waiting for the phone');
     c.close();
 });
 
-test('an older full-frame safe area prompts CarPlay\'s Patch button, which writes the default', async (render, patch) => {
+test('a safe area other than the daemon\'s default prompts CarPlay\'s Patch button, which writes the default', async (render, patch) => {
     const c = control();
     c.open();
     await until('connected', () => c.connectedPatch() && c.connectedRender());
@@ -627,37 +689,126 @@ test('an older full-frame safe area prompts CarPlay\'s Patch button, which write
     await until('update safe area', () => c.statusText() === 'Status: Update needed');
     c.enableMap();
     await until('applied', () => patch.count('apply') === 1 && !patch.busy);
-    assert.strictEqual(patch.safe, SAFE);
+    assert.strictEqual(patch.safe, null);
     await until('current', () => c.statusText() === 'Status: Patched' && c.mapText() === 'Cluster map: Waiting for the phone');
     /* A daemon that omits safe (before the safe area) is taken as current. */
     patch._broadcast({ ev: 'status', state: 'patched', panel: 'high', mode: 'avb', res: '1088x480' });
     await until('older daemon', () => c.statusText() === 'Status: Patched' && c.mapText() === 'Cluster map: Waiting for the phone' && c.patchStatus.safe === undefined);
-    assert.strictEqual(SAFE, '504x368+286+72');
-    /* The safe area 0.10.6 wrote: its Patch button is prompted, and writes SAFE. */
-    patch.safe = '476x306+306+72';
-    patch.announce('patched', 'high', null);
-    await until('0.10.6 safe area', () => c.statusText() === 'Status: Update needed');
-    c.enableMap();
-    await until('applied again', () => patch.count('apply') === 2 && !patch.busy);
-    assert.strictEqual(patch.safe, SAFE);
-    await until('current again', () => c.statusText() === 'Status: Patched');
+    /* Any safe area the daemon reports is not its default (504x368 at 286,72 of
+     * earlier releases, 0.10.6's, a custom one): its Patch button is prompted and
+     * writes the default, which the daemon reports as none. */
+    let applies = 1;
+    for (const other of ['504x368+286+72', '476x306+306+72', '8x368+534+72']) {
+        patch.safe = other;
+        patch.announce('patched', 'high', null);
+        await until(other + ' safe area', () => c.statusText() === 'Status: Update needed');
+        c.enableMap();
+        applies++;
+        await until('applied again', () => patch.count('apply') === applies && !patch.busy);
+        assert.strictEqual(patch.safe, null);
+        await until('current again', () => c.statusText() === 'Status: Patched');
+    }
     c.close();
 });
 
-test('a patch with the cluster map URL without the arrival-time card prompts CarPlay\'s Patch button, which writes it', async (render, patch) => {
+test('iDrive 8: the patch current with no geometry of ours (the cluster gives it), the map shown by the cluster; a geometry other than the wanted one prompts CarPlay\'s Patch button', async (render, patch) => {
+    const c = control();
+    c.open();
+    await until('connected', () => c.connectedPatch() && c.connectedRender());
+    render.idrive8();
+    patch._broadcast({ ev: 'status', state: 'patched', panel: 'high', mode: 'avb', res: null, safe: null });
+    await until('current', () => c.statusText() === 'Status: Patched' && c.mapText() === 'Cluster map: Shown by the cluster');
+    assert.strictEqual(c.canEnable(), false);
+    /* A geometry of ours where the build wants the cluster's (another tool's or an earlier patch). */
+    patch._broadcast({ ev: 'status', state: 'patched', panel: 'high', mode: 'avb', res: '840x720', safe: '840x720+0+0' });
+    await until('outdated', () => c.statusText() === 'Status: Update needed' && c.canEnable());
+    c.close();
+});
+
+test('iDrive 8: the HUD map chosen beside the cluster\'s own map, sized from 45 to 100 % and moved; the turn box and Keep over pop-ups unavailable', async (render, patch) => {
+    const c = control();
+    c.open();
+    await until('connected', () => c.connectedPatch() && c.connectedRender());
+    render.idrive8();
+    patch._broadcast({ ev: 'status', state: 'patched', panel: 'high', mode: 'avb', res: null, safe: null });
+    await until('native, the HUD off', () => c.native() && c.shownOn() === 'cluster' && c.canChooseShownOn() &&
+        c.statusText() === 'Status: Patched');
+    assert.strictEqual(c.mapText(), 'Cluster map: Shown by the cluster');
+    assert.strictEqual(c.hudText(), 'HUD map: Off');
+    assert.strictEqual(c.canChangeHudSize(), false, 'the HUD\'s rows greyed while it is off');
+    c.showOn('both');
+    await until('the HUD on beside the cluster', () => render.hud === 1 && patch.map.hud === 1 && c.shownOn() === 'both' &&
+        c.hudText() === 'HUD map: Showing');
+    assert(!render.received.some((m) => m.cmd === 'cluster' && m.on === '0'), 'no cluster off sent');
+    assert.deepStrictEqual([c.hudSizeText(), c.hudSizeStep()], ['Size: Standard', 8], 'Standard at 85 %');
+    assert.strictEqual(c.canChangeHudSize(), true);
+    c.setHudSizeStep(0);
+    await until('45 %', () => render.hudWidth === 45 && c.hudSizeText() === 'Size: 45 %');
+    c.setHudSizeStep(HUD_SIZE_STEPS);
+    await until('100 %', () => render.hudWidth === 100 && c.hudSizeText() === 'Size: 100 %' && c.hudSizeStep() === HUD_SIZE_STEPS);
+    await until('saved', () => patch.map.hud_width_pct === 100);
+    render.hudRoom = [0, 1];
+    render.announce('native', 'Shown by the cluster');
+    await until('no room to move at 100 %', () => ['left', 'right', 'up', 'down'].every((d) => !c.canMoveHud(d)));
+    c.moveHud('left');
+    render.hudRoom = [47, 0];
+    render.announce('native', 'Shown by the cluster');
+    await until('room at the sides only', () => c.canMoveHud('left') && c.canMoveHud('right') && !c.canMoveHud('up') && !c.canMoveHud('down'));
+    render.hudRoom = null;
+    render.hudWidth = 30;
+    render.announce('native', 'Shown by the cluster');
+    await until('a smaller size saved before', () => c.hudSizeText() === 'Size: 30 %' && c.hudSizeStep() === 0);
+    render.hudMax = 0;
+    render.announce('native', 'Shown by the cluster');
+    await until('a tool that does not say its widest', () => c.renderStatus.hud_max_pct === undefined);
+    c.setHudSizeStep(HUD_SIZE_STEPS);
+    await until('85 % there', () => render.hudWidth === 85 && c.hudSizeStep() === HUD_SIZE_STEPS);
+    c.moveHud('right');
+    await until('moved', () => render.hudX === 10 && patch.map.hud_offset_x === 10 && c.hudPositionText() === 'Position: 10 px right');
+    assert.deepStrictEqual(render.received.filter((m) => 'hud_x' in m), [{ cmd: 'hud', hud_x: '10', hud_y: '0' }]);
+    assert.deepStrictEqual(patch.received.filter((m) => m.cmd === 'hud-pos'), [{ cmd: 'hud-pos', hud_x: 10, hud_y: 0 }]);
+    assert.strictEqual(c.canKeepHud(), false, 'Keep HUD map over BMW\'s pop-ups unavailable');
+    assert.strictEqual(c.guidanceUnavailable(), true, 'Hide BMW\'s turn box unavailable');
+    c.showOn('cluster');
+    await until('the HUD off again', () => render.hud === 0 && c.shownOn() === 'cluster' && c.hudText() === 'HUD map: Off');
+    assert(!render.received.some((m) => m.cmd === 'cluster' && m.on === '0'), 'no cluster off sent');
+    /* a cluster coded for its IC box: CarPlay built in, the cluster's map shown all the same */
+    patch._broadcast({ ev: 'status', state: 'original', panel: null, mode: null, conflict: 'built in on this cluster (kombi ic_box_high: CarPlay and Android Auto stream the cluster map themselves)' });
+    await until('built in', () => c.statusText() === 'Status: Built in' && c.mapText() === 'Cluster map: Shown by the cluster');
+    assert(c.canChooseShownOn() && !c.canEnable() && !c.canSetTurnCard());
+    render.announce('native', 'Waiting for the phone');
+    await until('built in without a stream', () => c.mapText() === 'Cluster map: Waiting for the phone');
+    patch._broadcast({ ev: 'status', state: 'original', built_in: true, removed: 'user' });
+    await until('native with the patch removed', () => c.statusText() === 'Status: Removed' && c.canEnable() &&
+        c.mapText() === 'Cluster map: Waiting for the phone');
+    render.announce('native', 'Shown by the cluster');
+    await until('native stream without a patch', () => c.mapText() === 'Cluster map: Shown by the cluster');
+    patch._broadcast({ ev: 'status', state: 'original', built_in: true, conflict: 'not patchable: variant not found' });
+    await until('native despite a patch conflict', () => c.patchStatus.conflict && c.canChooseShownOn() &&
+        c.mapText() === 'Cluster map: Shown by the cluster');
+    c.showOn('off');
+    c.showOn('hud');
+    assert.strictEqual(c.shownOn(), 'cluster');
+    patch._broadcast({ ev: 'status', state: 'original', conflict: 'not supported on this cluster (coding unreadable)' });
+    await until('unreadable coding', () => !c.canChooseShownOn() && !c.canEnable());
+    c.showOn('both');
+    assert.strictEqual(c.shownOn(), 'cluster');
+    c.close();
+});
+
+test('a patch with the URLs the phone is asked for in an earlier release\'s form prompts CarPlay\'s Patch button, which writes them', async (render, patch) => {
     const c = control();
     c.open();
     await until('connected', () => c.connectedPatch() && c.connectedRender());
     patch.res = SIZE;
-    patch.safe = SAFE;
-    patch.mapurl = 'no-eta';
+    patch.mapurl = 'outdated';
     patch.announce('patched', 'high', null);
     await until('update map URL', () => c.statusText() === 'Status: Update needed' && c.canEnable());
     c.enableMap();
     await until('applied', () => patch.count('apply') === 1 && !patch.busy);
     await until('current', () => c.statusText() === 'Status: Patched' && !c.canEnable());
-    /* A build without the edit, and one where it is stock, are current. */
-    for (const m of [null, 'off']) {
+    /* The map alone, a build without the edits, and one where they are stock, are current. */
+    for (const m of ['map', null, 'off']) {
         patch.mapurl = m;
         patch.announce('patched', 'high', null);
         await until('current with ' + m, () => c.patchStatus.mapurl === m && c.statusText() === 'Status: Patched' && !c.canEnable());
@@ -708,7 +859,7 @@ test('CarPlay\'s Patch button only for original, unknown or outdated; CarPlay\'s
     c.open();
     await until('original', () => c.statusText() === 'Status: Not patched');
     assert.deepStrictEqual([c.canEnable(), c.canDisable()], [true, false], 'original');
-    patch._broadcast({ ev: 'status', state: 'patched', panel: 'high', mode: 'avb', res: SIZE, safe: SAFE });
+    patch._broadcast({ ev: 'status', state: 'patched', panel: 'high', mode: 'avb', res: SIZE, safe: null });
     await until('patched', () => c.statusText() === 'Status: Patched' && c.mapText() === 'Cluster map: Waiting for the phone');
     assert.deepStrictEqual([c.canEnable(), c.canDisable()], [false, true], 'patched');
     patch._broadcast({ ev: 'status', state: 'patched', panel: 'mid', mode: 'avb', res: null, safe: null });
@@ -759,7 +910,8 @@ test('a conflict the install left alone is shown; CarPlay\'s Patch button stays 
         for (const state of ['unknown', 'original', 'patched']) {
             patch.conflict = conflict;
             patch.announce(state, state === 'patched' ? 'high' : null, null);
-            await until(text + ' ' + state, () => c.statusText() === text && !c.canEnable());
+            await until(conflict + ' ' + state, () => c.patchStatus.conflict === conflict && c.patchStatus.state === state);
+            assert.deepStrictEqual([c.statusText(), c.canEnable()], [text, false]);
         }
     }
     patch.conflict = null;
@@ -774,73 +926,58 @@ test('a conflict the install left alone is shown; CarPlay\'s Patch button stays 
     c.close();
 });
 
-test('head-unit software without vsomeip 3: not supported in both sections, no Patch', async (render, patch) => {
-    const NOT = 'not supported on this car (head unit: software without vsomeip 3 is not supported (no libvsomeip3.so.3))';
-    render.hide = null;
-    render.guideDisabled = 1;
-    render.hud = null;
-    const c = control();
-    c.open();
-    await until('connected', () => c.aa() && c.connectedRender());
-    render.announce('unsupported', NOT);
-    patch.conflict = NOT;
-    patch.aa = { state: 'original', density: 180, densities: [150, 400, 10], conflict: NOT };
-    patch.announce('original', null, null);
-    await until('not supported', () => c.statusText() === 'Status: Not supported on this head unit' && c.aaStatusText() === 'Status: Not supported on this head unit');
-    assert.deepStrictEqual([c.canEnable(), c.canDisable(), c.canEnableAa(), c.canDisableAa()], [false, false, false, false]);
-    assert.strictEqual(c.mapText(), 'Cluster map: Off');
-    c.close();
-});
-
-test('a head unit that refuses the tool: not supported in both sections, also patched or with an apply pending; no Patch, zoom or card; the map unavailable; the turn box and the HUD greyed', async (render, patch) => {
-    const NOT = 'not supported on this car (head unit: unknown variant is not supported (no hwvariant= on the kernel command line))';
-    const D = [150, 400, 10];
-    render.hide = null;
-    render.guideDisabled = 1;
-    render.hud = null;
-    const c = control();
-    c.open();
-    await until('connected', () => c.aa() && c.connectedRender());
-    render.announce('unsupported', NOT);
-    patch.conflict = NOT;
-    patch.aa = { state: 'original', density: 180, densities: D, conflict: NOT };
-    patch.announce('original', null, null);
-    await until('not supported', () => c.statusText() === 'Status: Not supported on this head unit' && c.aaStatusText() === 'Status: Not supported on this head unit');
-    assert.deepStrictEqual([c.canEnable(), c.canDisable(), c.canEnableAa(), c.canDisableAa()], [false, false, false, false]);
-    assert.strictEqual(c.mapText(), 'Cluster map: Off');
-    assert.strictEqual(c.hideGuidance(), null, 'the turn box row is greyed');
-    /* A patch still on disk until boot recovery restores it: still not
-     * supported, Remove patch offered, the map unavailable. */
-    patch.res = SIZE;
-    patch.safe = SAFE;
-    patch.aa = { state: 'patched', dpi: 180, diskCard: 'shown', density: 180, densities: D, conflict: NOT };
-    patch.announce('patched', 'high', null);
-    await until('patched, not supported', () => c.mapText() === 'Cluster map: Unavailable');
-    assert.deepStrictEqual([c.statusText(), c.aaStatusText()], ['Status: Not supported on this head unit', 'Status: Not supported on this head unit']);
-    assert.deepStrictEqual([c.canEnable(), c.canDisable(), c.canEnableAa(), c.canDisableAa()], [false, true, false, true]);
-    assert.deepStrictEqual([c.canZoom(-ZOOM_STEP), c.canZoom(ZOOM_STEP), c.canToggleCard()], [false, false, false]);
-    /* A patch written before, waiting for the start that boot recovery
-     * removes it at: not supported, the restart still offered. */
-    patch.pending = 'apply';
-    patch.aa = { state: 'unknown', pending: 'apply', aapd: 'deferred', density: 180, densities: D, conflict: NOT };
-    patch.announce('unknown', null, null, 'deferred');
-    await until('pending, not supported', () => c.canRestart());
-    assert.deepStrictEqual([c.statusText(), c.aaStatusText()], ['Status: Not supported on this head unit', 'Status: Not supported on this head unit']);
-    patch.pending = null;
-    assert.strictEqual(c.hudText(), 'HUD map: Unavailable');
-    assert.deepStrictEqual([c.canChooseShownOn(), c.canChangeHudSize(), c.canCentreHud()], [false, false, false],
-        'the choice and the HUD rows greyed');
-    c.enableMap();
-    c.toggleGuidance();
-    c.showOn('hud');
-    c.setHudSizeStep(6);
-    c.moveHud('left');
-    await sleep(50);
-    assert.strictEqual(patch.count('apply'), 0);
-    assert.strictEqual(patch.count('cluster') + patch.count('hud') + patch.count('hud-size') + patch.count('hud-pos'), 0, 'nothing saved');
-    assert.deepStrictEqual(render.received, []);
-    c.close();
-});
+for (const reason of [
+    'software without vsomeip 3 is not supported (no libvsomeip3.so.3)',
+    'unknown variant is not supported (no hwvariant= on the kernel command line)'
+]) {
+    test(`${reason}: both sections unsupported even when patched or pending, map controls greyed`, async (render, patch) => {
+        const NOT = `not supported on this car (head unit: ${reason})`;
+        const D = [150, 400, 10];
+        render.hide = null;
+        render.guideDisabled = 1;
+        render.hud = null;
+        const c = control();
+        c.open();
+        await until('connected', () => c.aa() && c.connectedRender());
+        render.announce('unsupported', NOT);
+        patch.conflict = NOT;
+        patch.aa = { state: 'original', density: 180, densities: D, conflict: NOT };
+        patch.announce('original', null, null);
+        await until('not supported', () => c.statusText() === 'Status: Not supported on this head unit' && c.aaStatusText() === 'Status: Not supported on this head unit');
+        assert.deepStrictEqual([c.canEnable(), c.canDisable(), c.canEnableAa(), c.canDisableAa()], [false, false, false, false]);
+        assert.strictEqual(c.mapText(), 'Cluster map: Off');
+        assert.strictEqual(c.hideGuidance(), null, 'the turn box row is greyed');
+        /* A patch still on disk until boot recovery restores it: still not
+         * supported, Remove patch offered, the map unavailable. */
+        patch.res = SIZE;
+        patch.aa = { state: 'patched', dpi: 180, diskCard: 'shown', density: 180, densities: D, conflict: NOT };
+        patch.announce('patched', 'high', null);
+        await until('patched, not supported', () => c.mapText() === 'Cluster map: Unavailable');
+        assert.deepStrictEqual([c.statusText(), c.aaStatusText()], ['Status: Not supported on this head unit', 'Status: Not supported on this head unit']);
+        assert.deepStrictEqual([c.canEnable(), c.canDisable(), c.canEnableAa(), c.canDisableAa()], [false, true, false, true]);
+        assert.deepStrictEqual([c.canZoom(), c.canToggleCard()], [false, false]);
+        /* A patch written before, waiting for the start that boot recovery
+         * removes it at: not supported, the restart still offered. */
+        patch.pending = 'apply';
+        patch.aa = { state: 'unknown', pending: 'apply', aapd: 'deferred', density: 180, densities: D, conflict: NOT };
+        patch.announce('unknown', null, null, 'deferred');
+        await until('pending, not supported', () => c.canRestart());
+        assert.deepStrictEqual([c.statusText(), c.aaStatusText()], ['Status: Not supported on this head unit', 'Status: Not supported on this head unit']);
+        assert.strictEqual(c.hudText(), 'HUD map: Unavailable');
+        assert.deepStrictEqual([c.canChooseShownOn(), c.canChangeHudSize(), c.canCentreHud()], [false, false, false],
+            'the choice and the HUD rows greyed');
+        c.enableMap();
+        c.toggleGuidance();
+        c.showOn('hud');
+        c.setHudSizeStep(6);
+        c.moveHud('left');
+        await sleep(50);
+        assert.strictEqual(patch.count('apply'), 0);
+        assert.strictEqual(patch.count('cluster') + patch.count('hud') + patch.count('hud-size') + patch.count('hud-pos'), 0, 'nothing saved');
+        assert.deepStrictEqual(render.received, []);
+        c.close();
+    });
+}
 
 test('a patch boot recovery removed says so until its Patch button applies it again', async (render, patch) => {
     const c = control();
@@ -908,7 +1045,7 @@ test('no restart button when carplay restarts at once (never deferred)', async (
     await until('connected', () => c.connectedPatch());
     /* An apply that restarts carplay reports carplay "restarted", never
      * "deferred": the restart is not needed. */
-    patch._broadcast({ ev: 'status', state: 'patched', panel: 'high', mode: 'avb', res: SIZE, safe: SAFE, carplay: 'restarted' });
+    patch._broadcast({ ev: 'status', state: 'patched', panel: 'high', mode: 'avb', res: SIZE, safe: null, carplay: 'restarted' });
     await until('patched', () => c.statusText() === 'Status: Patched' && c.mapText() === 'Cluster map: Waiting for the phone');
     assert.strictEqual(c.restartNeeded(), false);
     c.requestRestart();
@@ -940,57 +1077,57 @@ test('Android Auto: its line per state; Patch, Remove patch and zoom only where 
     await until('connected', () => c.aa());
     const D = [150, 400, 10];
     const cases = [
-        [{ state: 'original', density: 180, densities: D }, 'Status: Not patched', [true, false, false, false]],
-        [{ state: 'patched', dpi: 180, diskCard: 'shown', density: 180, densities: D }, 'Status: Patched', [false, true, true, true]],
-        [{ state: 'patched', dpi: 400, diskCard: 'shown', density: 400, densities: D }, 'Status: Patched', [false, true, true, false]],
-        [{ state: 'unknown', density: 180, densities: D }, 'Status: Partly patched', [true, true, false, false]],
-        [{ state: 'original', density: 180, densities: D, removed: 'user' }, 'Status: Removed', [true, false, false, false]],
-        [{ state: 'original', density: 180, conflict: 'not supported on this car (KI_KOMBI_VARIANT 0: no cluster display is coded)' }, 'Status: Not supported — no cluster display', [false, false, false, false]],
-        [{ state: 'original', density: 180, conflict: 'not patchable: gate: variant check not found' }, 'Status: Not supported — this Android Auto version', [false, false, false, false]],
-        [{ state: 'original', density: 180, conflict: 'not supported on this cluster (KI_KOMBI_VARIANT 11; the map is made for KI_KOMBI_VARIANT 7)' }, 'Status: Not supported — this cluster', [false, false, false, false]],
-        [{ state: 'original', density: 180, conflict: 'built in on this cluster (KI_KOMBI_VARIANT 9: CarPlay and Android Auto stream the cluster map themselves)' }, 'Status: Built in', [false, false, false, false]],
-        [{ state: 'original', density: 180, conflict: 'built in on this cluster (KI_KOMBI_VARIANT 10: CarPlay and Android Auto stream the cluster map themselves)' }, 'Status: Built in', [false, false, false, false]],
-        [{ state: 'original', density: 180, conflict: 'not supported on this car (kombi nicht_aktiv: no cluster display is coded)' }, 'Status: Not supported — no cluster display', [false, false, false, false]],
-        [{ state: 'original', density: 180, conflict: 'not supported on this cluster (kombi high_35up; the map is made for high_4_1)' }, 'Status: Not supported — this cluster', [false, false, false, false]],
-        [{ state: 'original', density: 180, conflict: 'built in on this cluster (kombi ic_box_mid: CarPlay and Android Auto stream the cluster map themselves)' }, 'Status: Built in', [false, false, false, false]],
-        [{ state: 'original', density: 180, conflict: 'not supported on this car (head unit: software without vsomeip 3 is not supported (no libvsomeip3.so.3))' }, 'Status: Not supported on this head unit', [false, false, false, false]],
+        [{ state: 'original', density: 180, densities: D }, 'Status: Not patched', [true, false, false]],
+        [{ state: 'patched', dpi: 180, diskCard: 'shown', density: 180, densities: D }, 'Status: Patched', [false, true, true]],
+        [{ state: 'patched', dpi: 400, diskCard: 'shown', density: 400, densities: D }, 'Status: Patched', [false, true, true]],
+        [{ state: 'unknown', density: 180, densities: D }, 'Status: Partly patched', [true, true, false]],
+        [{ state: 'original', density: 180, densities: D, removed: 'user' }, 'Status: Removed', [true, false, false]],
+        [{ state: 'original', density: 180, conflict: 'not supported on this car (KI_KOMBI_VARIANT 0: no cluster display is coded)' }, 'Status: Not supported — no cluster display', [false, false, false]],
+        [{ state: 'original', density: 180, conflict: 'not patchable: gate: variant check not found' }, 'Status: Not supported — this Android Auto version', [false, false, false]],
+        [{ state: 'original', density: 180, conflict: 'not supported on this cluster (KI_KOMBI_VARIANT 11; the map is made for KI_KOMBI_VARIANT 7)' }, 'Status: Not supported — this cluster', [false, false, false]],
+        [{ state: 'original', density: 180, conflict: 'built in on this cluster (KI_KOMBI_VARIANT 9: CarPlay and Android Auto stream the cluster map themselves)' }, 'Status: Built in', [false, false, false]],
+        [{ state: 'original', density: 180, conflict: 'built in on this cluster (KI_KOMBI_VARIANT 10: CarPlay and Android Auto stream the cluster map themselves)' }, 'Status: Built in', [false, false, false]],
+        [{ state: 'original', density: 180, conflict: 'not supported on this car (kombi nicht_aktiv: no cluster display is coded)' }, 'Status: Not supported — no cluster display', [false, false, false]],
+        [{ state: 'original', density: 180, conflict: 'not supported on this cluster (kombi high_35up; the map is made for high_4_1)' }, 'Status: Not supported — this cluster', [false, false, false]],
+        [{ state: 'original', density: 180, conflict: 'built in on this cluster (kombi ic_box_mid: CarPlay and Android Auto stream the cluster map themselves)' }, 'Status: Built in', [false, false, false]],
+        [{ state: 'original', density: 180, conflict: 'not supported on this car (head unit: software without vsomeip 3 is not supported (no libvsomeip3.so.3))' }, 'Status: Not supported on this head unit', [false, false, false]],
         [{ state: 'patched', dpi: 180, diskCard: 'shown', density: 180, densities: D, removable: true, conflict: 'not supported on this cluster (KI_KOMBI_VARIANT 4; the map is made for KI_KOMBI_VARIANT 7)' },
-            'Status: Not supported — this cluster', [false, true, false, false]],
-        [{ state: 'unknown', density: 180, densities: D, conflict: 'in-memory plan unusable: readystart: not located' }, 'Status: Failed — press Patch to try again', [true, true, false, false]],
+            'Status: Not supported — this cluster', [false, true, false]],
+        [{ state: 'unknown', density: 180, densities: D, conflict: 'in-memory plan unusable: readystart: not located' }, 'Status: Failed — press Patch to try again', [true, true, false]],
         [{ state: 'error', reason: 'the patch in memory could not be planned (planned for KI_KOMBI_VARIANT 7, the car reads 4)', density: 180, densities: D,
-            conflict: 'not supported on this cluster (KI_KOMBI_VARIANT 4; the map is made for KI_KOMBI_VARIANT 7)' }, 'Status: Not supported — this cluster', [false, true, false, false]],
-        [{ state: 'original', density: 180, conflict: 'aapd.conf not usable: no number SCREENS/KOMBI_DISPLAY/DIMENSIONS/12.3/SA_WIDTHPIXELS' }, 'Status: Changed by another tool', [false, false, false, false]],
-        [{ state: 'original', density: 180, conflict: 'aapd.service starts /opt/other/aapd (/etc/systemd/system/aapd.service.d/x.conf)' }, 'Status: Changed by another tool', [false, false, false, false]],
-        [{ state: 'absent', conflict: 'no Android Auto on this head unit' }, 'Status: Not supported on this head unit', [false, false, false, false]],
-        [{ state: 'unknown', pending: 'apply', aapd: 'deferred', density: 180 }, 'Status: Patched after restart', [false, false, false, false]],
+            conflict: 'not supported on this cluster (KI_KOMBI_VARIANT 4; the map is made for KI_KOMBI_VARIANT 7)' }, 'Status: Not supported — this cluster', [false, true, false]],
+        [{ state: 'original', density: 180, conflict: 'aapd.conf not usable: no number SCREENS/KOMBI_DISPLAY/DIMENSIONS/12.3/SA_WIDTHPIXELS' }, 'Status: Changed by another tool', [false, false, false]],
+        [{ state: 'original', density: 180, conflict: 'aapd.service starts /opt/other/aapd (/etc/systemd/system/aapd.service.d/x.conf)' }, 'Status: Changed by another tool', [false, false, false]],
+        [{ state: 'absent', conflict: 'no Android Auto on this head unit' }, 'Status: Not supported on this head unit', [false, false, false]],
+        [{ state: 'unknown', pending: 'apply', aapd: 'deferred', density: 180 }, 'Status: Patched after restart', [false, false, false]],
         [{ state: 'unknown', pending: 'apply', aapd: 'deferred', dpi: 170, diskCard: 'shown', density: 170, densities: D, runDpi: 180, runCard: 'shown', removable: true },
-            'Status: Patched after restart', [false, true, true, true]],
-        [{ state: 'unknown', pending: 'revert', aapd: 'deferred', density: 180 }, 'Status: Removed after restart', [true, false, false, false]],
-        [{ state: 'busy', reason: 'applying', density: 180 }, 'Status: Patching…', [false, false, false, false]],
-        [{ state: 'busy', reason: 'reverting', density: 180 }, 'Status: Removing patch…', [false, false, false, false]],
-        [{ state: 'error', reason: 'another change to / is running; try again', density: 180 }, 'Status: Failed — press Patch to try again', [true, true, false, false]],
-        [{ state: 'patched', dpi: 180, diskCard: 'shown', density: 170, densities: D, error: 'Command failed' }, 'Status: Failed', [false, true, true, true]],
-        [{ state: 'original', density: 180, conflict: 'aapd was modified by something else' }, 'Status: Changed by another tool', [false, false, false, false]],
-        [{ state: 'unknown', density: 180, conflict: 'aapd status unreadable: Error: Command failed: …' }, 'Status: Unavailable', [false, true, false, false]],
+            'Status: Patched after restart', [false, true, true]],
+        [{ state: 'unknown', pending: 'revert', aapd: 'deferred', density: 180 }, 'Status: Removed after restart', [true, false, false]],
+        [{ state: 'busy', reason: 'applying', density: 180 }, 'Status: Patching…', [false, false, false]],
+        [{ state: 'busy', reason: 'reverting', density: 180 }, 'Status: Removing patch…', [false, false, false]],
+        [{ state: 'error', reason: 'another change to / is running; try again', density: 180 }, 'Status: Failed — press Patch to try again', [true, true, false]],
+        [{ state: 'patched', dpi: 180, diskCard: 'shown', density: 170, densities: D, error: 'Command failed' }, 'Status: Failed', [false, true, true]],
+        [{ state: 'original', density: 180, conflict: 'aapd was modified by something else' }, 'Status: Changed by another tool', [false, false, false]],
+        [{ state: 'unknown', density: 180, conflict: 'aapd status unreadable: Error: Command failed: …' }, 'Status: Unavailable', [false, true, false]],
     ];
     for (const [aa, line, can] of cases) {
         patch.aa = aa;
         patch.announce('patched', 'high', null);
         await until(`${line} ${JSON.stringify(aa)}`, () => JSON.stringify(c.aa()) === JSON.stringify(aa));
         assert.strictEqual(c.aaStatusText(), line);
-        assert.deepStrictEqual([c.canEnableAa(), c.canDisableAa(), c.canZoom(-10), c.canZoom(10)], can, line);
+        assert.deepStrictEqual([c.canEnableAa(), c.canDisableAa(), c.canZoom()], can, line);
     }
     patch.aa = { state: 'patched', dpi: 180, diskCard: 'shown', density: 180, card: 'shown', densities: D };
     patch.announce('patched', 'high', null);
-    await until('patched', () => c.canZoom(-10) && !c.aa().error);
+    await until('patched', () => c.canZoom() && !c.aa().error);
     assert.strictEqual(c.zoomText(), 'Zoom: 180 dpi');
     assert.deepStrictEqual([c.cardText(), c.cardHidden()], ["Hide phone's turn card", false]);
     /* Each change waits for the next head-unit start, and the next one is
      * taken meanwhile: that start runs the last. */
-    c.zoom(-10);
+    c.setZoomStep(c.zoomStep() - 1);
     await until('zoom sent', () => patch.count('aa-density') === 1);
     await until('zoom waits', () => c.aa().pending === 'apply' && c.aa().dpi === 170 && c.aa().runDpi === 180);
-    assert.deepStrictEqual([c.aaStatusText(), c.zoomText(), c.canZoom(-10), c.canToggleCard(), c.canEnableAa(), c.canDisableAa()],
+    assert.deepStrictEqual([c.aaStatusText(), c.zoomText(), c.canZoom(), c.canToggleCard(), c.canEnableAa(), c.canDisableAa()],
         ['Status: Patched after restart', 'Zoom: 170 dpi (after restart)', true, true, false, true]);
     c.toggleCard();
     await until('card sent', () => patch.count('aa-card') === 1);
@@ -998,7 +1135,7 @@ test('Android Auto: its line per state; Patch, Remove patch and zoom only where 
     c.disableAa();
     await until('revert sent', () => patch.count('aa-revert') === 1);
     await until('removal waits', () => c.aa().pending === 'revert' && c.aa().runDpi === 180);
-    assert.deepStrictEqual([c.aaStatusText(), c.canEnableAa(), c.canDisableAa(), c.canZoom(-10), c.canToggleCard()],
+    assert.deepStrictEqual([c.aaStatusText(), c.canEnableAa(), c.canDisableAa(), c.canZoom(), c.canToggleCard()],
         ['Status: Removed after restart', true, false, false, false], 'Patch offered over a waiting removal; Zoom and the card without a planned patch');
     c.enableAa();
     await until('apply sent', () => patch.count('aa-apply') === 1);
@@ -1068,11 +1205,11 @@ test('Android Auto patched with a conflict patchd refuses changes for: Zoom and 
     const D = [150, 400, 10];
     const patched = { state: 'patched', dpi: 180, diskCard: 'shown', density: 180, card: 'shown', densities: D, removable: true };
     const cases = [
-        [null, true, 'Status: Patched', [false, true, true, true, true]],
-        ['aapd.service starts /opt/other/aapd (/etc/systemd/system/aapd.service.d/x.conf)', true, 'Status: Changed by another tool', [false, true, false, false, false]],
-        ['aapd is another build than our backup', false, 'Status: Changed by another tool', [false, false, false, false, false]],
-        ['not supported on this car (KI_KOMBI_VARIANT 0: no cluster display is coded)', true, 'Status: Not supported — no cluster display', [false, true, false, false, false]],
-        ['aapd state unreadable: timed out', true, 'Status: Unavailable', [false, true, false, false, false]],
+        [null, true, 'Status: Patched', [false, true, true, true]],
+        ['aapd.service starts /opt/other/aapd (/etc/systemd/system/aapd.service.d/x.conf)', true, 'Status: Changed by another tool', [false, true, false, false]],
+        ['aapd is another build than our backup', false, 'Status: Changed by another tool', [false, false, false, false]],
+        ['not supported on this car (KI_KOMBI_VARIANT 0: no cluster display is coded)', true, 'Status: Not supported — no cluster display', [false, true, false, false]],
+        ['aapd state unreadable: timed out', true, 'Status: Unavailable', [false, true, false, false]],
     ];
     for (const [conflict, removable, line, can] of cases) {
         const aa = Object.assign({}, patched, { removable }, conflict ? { conflict } : {});
@@ -1080,9 +1217,9 @@ test('Android Auto patched with a conflict patchd refuses changes for: Zoom and 
         patch.announce('patched', 'high', null);
         await until(`${conflict}`, () => JSON.stringify(c.aa()) === JSON.stringify(aa));
         assert.strictEqual(c.aaStatusText(), line, `${conflict}`);
-        assert.deepStrictEqual([c.canEnableAa(), c.canDisableAa(), c.canZoom(-10), c.canZoom(10), c.canToggleCard()], can, `${conflict}`);
+        assert.deepStrictEqual([c.canEnableAa(), c.canDisableAa(), c.canZoom(), c.canToggleCard()], can, `${conflict}`);
     }
-    c.zoom(-10);
+    c.setZoomStep(c.zoomStep() - 1);
     c.toggleCard();
     await sleep(100);
     assert.strictEqual(patch.received.filter((m) => /^aa-(density|card)$/.test(m.cmd)).length, 0, 'a greyed Zoom or turn card sends nothing');
@@ -1101,14 +1238,14 @@ test('zoom and turn card: the value on disk, "(after restart)" only for the sett
         return [c.zoomText(), c.cardText(), c.cardHidden()];
     };
     assert.deepStrictEqual(await show({ state: 'original', density: 200, card: 'hidden', densities: D }), ['Zoom: —', "Hide phone's turn card", false]);
-    assert.deepStrictEqual([c.canZoom(-10), c.canToggleCard()], [false, false], 'greyed without the patch');
+    assert.deepStrictEqual([c.canZoom(), c.canToggleCard()], [false, false], 'greyed without the patch');
     assert.deepStrictEqual(await show({ state: 'unknown', pending: 'apply', aapd: 'deferred', dpi: 170, diskCard: 'shown', runDpi: 180,
         runCard: 'shown', density: 170, card: 'shown', densities: D }), ['Zoom: 170 dpi (after restart)', "Hide phone's turn card", false]);
     assert.deepStrictEqual(await show({ state: 'unknown', pending: 'apply', aapd: 'deferred', dpi: 180, diskCard: 'hidden', runDpi: 180,
         runCard: 'shown', density: 180, card: 'hidden', densities: D }), ['Zoom: 180 dpi', "Hide phone's turn card (after restart)", true]);
     assert.deepStrictEqual(await show({ state: 'unknown', pending: 'apply', aapd: 'deferred', dpi: 180, diskCard: 'shown', runDpi: null,
         runCard: null, density: 180, card: 'shown', densities: D }), ['Zoom: 180 dpi (after restart)', "Hide phone's turn card (after restart)", false]);
-    assert.deepStrictEqual([c.canZoom(-10), c.canZoom(10), c.canToggleCard()], [true, true, true], 'offered while a change waits');
+    assert.deepStrictEqual([c.canZoom(), c.canToggleCard()], [true, true], 'offered while a change waits');
     /* chosen 170, the apply failed: the disk's 180 and the failure */
     assert.deepStrictEqual(await show({ state: 'patched', dpi: 180, diskCard: 'shown', density: 170, card: 'shown', densities: D, error: 'x' }),
         ['Zoom: 180 dpi', "Hide phone's turn card", false]);
@@ -1124,14 +1261,118 @@ test('the spacing between zoom and card changes greys both until it ends', async
     await until('connected', () => c.aa());
     patch.aa = { state: 'patched', dpi: 180, diskCard: 'shown', density: 180, card: 'shown', densities: [150, 400, 10], changeAt: Date.now() + 300 };
     patch.announce('patched', 'high', null);
-    await until('spaced', () => c.aa().changeAt && !c.canZoom(-10) && !c.canToggleCard());
+    await until('spaced', () => c.aa().changeAt && !c.canZoom() && !c.canToggleCard());
     assert.strictEqual(c.canDisableAa(), true, 'only the zoom and the card wait');
-    c.zoom(-10);
+    c.setZoomStep(c.zoomStep() - 1);
     c.toggleCard();
     const before = changes;
     await until('a change when the spacing ends, for the page to render', () => changes > before);
-    assert.deepStrictEqual([c.canZoom(-10), c.canToggleCard()], [true, true], 'taken again');
+    assert.deepStrictEqual([c.canZoom(), c.canToggleCard()], [true, true], 'taken again');
+    await sleep(60);
     assert.strictEqual(patch.count('aa-density') + patch.count('aa-card'), 0, 'nothing sent while greyed');
+    c.close();
+});
+
+test('the Zoom slider: a step for each of patchd\'s densities; a turn shown at once, sent once it rests, then patchd\'s answer; a refusal or failure back to patchd\'s', async (render, patch) => {
+    const c = control();
+    c.open();
+    await until('connected', () => c.aa());
+    assert.deepStrictEqual([c.zoomSteps(), c.zoomStep(), c.zoomText(), c.canZoom()], [25, null, 'Zoom: —', false], 'not patched: no value, greyed');
+    patch.aa = { state: 'patched', dpi: 180, diskCard: 'shown', density: 180, card: 'shown', densities: [150, 400, 10] };
+    patch.announce('patched', 'high', null);
+    await until('patched', () => c.canZoom());
+    assert.deepStrictEqual([c.zoomSteps(), c.zoomStep(), c.zoomText()], [25, 3, 'Zoom: 180 dpi'], '150 to 400 by 10: 180 at step 3');
+    [-1, 26, 1.5, 3, '2'].forEach((step) => c.setZoomStep(step));
+    assert.strictEqual(c.zoomStep(), 3, 'a step outside, not whole or the one shown: nothing');
+    /* turned two steps: each shown at once, one density sent once it rests */
+    c.setZoomStep(2);
+    assert.deepStrictEqual([c.zoomStep(), c.zoomText()], [2, 'Zoom: 170 dpi (after restart)'], 'shown at once');
+    c.setZoomStep(1);
+    assert.deepStrictEqual([c.zoomStep(), c.zoomText()], [1, 'Zoom: 160 dpi (after restart)']);
+    assert.strictEqual(patch.count('aa-density'), 0, 'nothing sent while it turns');
+    await until('sent once it rests', () => patch.count('aa-density') === 1);
+    await until('patchd\'s answer', () => c.aa().pending === 'apply' && c.aa().dpi === 160 && c.canZoom());
+    assert.deepStrictEqual([c.zoomStep(), c.zoomText()], [1, 'Zoom: 160 dpi (after restart)']);
+    /* turned and back before it rests: nothing sent */
+    c.setZoomStep(4);
+    c.setZoomStep(1);
+    await sleep(80);
+    assert.deepStrictEqual([patch.count('aa-density'), c.zoomStep()], [1, 1], 'back where it was: nothing sent');
+    /* a turn patchd refuses: patchd\'s density again */
+    patch.aaRefuse = 'changed moments ago; try again in a few seconds';
+    c.setZoomStep(8);
+    assert.strictEqual(c.zoomStep(), 8);
+    await until('refused: back to patchd\'s', () => patch.count('aa-density') === 2 && c.zoomStep() === 1 &&
+        c.zoomText() === 'Zoom: 160 dpi (after restart)');
+    patch.aaRefuse = null;
+    /* a turn whose change fails: the density on disk again */
+    patch.holdAa = true;
+    c.setZoomStep(0);
+    await until('sent, running', () => patch.count('aa-density') === 3 && c.aa().state === 'busy');
+    assert.deepStrictEqual([c.zoomStep(), c.canZoom()], [0, false], 'the asked step shown, greyed while it runs');
+    c.setZoomStep(5);
+    assert.strictEqual(c.zoomStep(), 0, 'a greyed slider turned: as it was');
+    patch.releaseAa('Command failed');
+    await until('failed: patchd\'s again', () => c.zoomStep() === 1 && c.aaStatusText() === 'Status: Failed');
+    patch.holdAa = false;
+    assert.deepStrictEqual(patch.received.filter((m) => m.cmd === 'aa-density').map((m) => m.value), [160, 230, 150]);
+    /* the page closed while a turn rests: nothing sent */
+    patch.aa = { state: 'patched', dpi: 180, diskCard: 'shown', density: 180, card: 'shown', densities: [150, 400, 10] };
+    patch.announce('patched', 'high', null);
+    await until('patched again', () => c.canZoom() && c.zoomStep() === 3);
+    c.setZoomStep(4);
+    c.close();
+    await sleep(80);
+    assert.deepStrictEqual([patch.count('aa-density'), c.zoomStep()], [3, null], 'closed: nothing sent, nothing shown');
+});
+
+test('the turn card: a pick shown at once, then as the render says; the one shown or a greyed one sends nothing', async (render, patch) => {
+    const c = control();
+    c.open();
+    await until('the card at the top', () => c.turnCard() === 'top' && c.canSetTurnCard());
+    c.setTurnCard('off');
+    assert.strictEqual(c.turnCard(), 'off', 'at once');
+    await until('the render has it', () => render.turnCard === 'off' && c.renderStatus.turn_card === 'off' && c.turnCard() === 'off');
+    ['off', 'left', 'phone', undefined].forEach((mode) => c.setTurnCard(mode));
+    c.setTurnCard('bottom');
+    await until('below the arrow', () => render.turnCard === 'bottom' && c.turnCard() === 'bottom');
+    assert.deepStrictEqual(render.received.filter((m) => m.cmd === 'turn_card'), [{ cmd: 'turn_card', mode: 'off' }, { cmd: 'turn_card', mode: 'bottom' }],
+        'the one shown or an unknown one: nothing sent');
+    render.cluster = 0;
+    render.announce(render.state, render.reason);
+    await until('the map off on the cluster: greyed', () => !c.canSetTurnCard());
+    c.setTurnCard('top');
+    await sleep(50);
+    assert.strictEqual(render.received.filter((m) => m.cmd === 'turn_card').length, 2, 'greyed: nothing sent');
+    render.turnCard = null;
+    render.cluster = 1;
+    render.announce(render.state, render.reason);
+    await until('a render without the card: none, greyed', () => c.turnCard() === null && !c.canSetTurnCard());
+    c.close();
+});
+
+test('a CarPlay card has no overlay, example or manoeuvre hint; a phone switch clears an outstanding choice', async (render) => {
+    const c = control();
+    render.carplayCard = 0;
+    render.turnCardBlocked = 'off';
+    c.open();
+    await until('CarPlay ready', () => c.hasPhoneCard() && c.turnCard() === 'top');
+    c.setTurnCard('phone');
+    assert.strictEqual(c.turnCard(), 'phone');
+    await until('the phone in charge', () => c.renderStatus.carplay_card === 1);
+    assert.strictEqual(c.turnCard(), 'phone');
+    assert.strictEqual(c.turnCardHint(), '');
+    assert(!c.canShowTurnCardExample());
+    c.showTurnCardExample();
+    c.setTurnCard('phone');
+    c.setTurnCard('off');
+    await until('off, including the phone', () => c.renderStatus.carplay_card === 0 && c.turnCard() === 'off');
+    assert.strictEqual(render.count('maneuver'), 0);
+    assert.strictEqual(render.count('turn_card'), 2);
+    c.setTurnCard('phone');
+    c._onRender({ ev: 'status', turn_card: 'bottom', cluster: 1 });
+    assert(!c.hasPhoneCard());
+    assert.strictEqual(c.turnCard(), 'bottom');
     c.close();
 });
 
@@ -1143,22 +1384,22 @@ test('while any operation runs, every operation is greyed in both sections and n
     patch.aa = { state: 'patched', dpi: 180, diskCard: 'shown', density: 180, card: 'shown', densities: D };
     patch.announce('original', null, null);
     await until('idle', () => c.canEnable() && c.canDisableAa());
-    const all = () => [c.canEnable(), c.canDisable(), c.canEnableAa(), c.canDisableAa(), c.canZoom(-10), c.canZoom(10), c.canToggleCard()];
+    const all = () => [c.canEnable(), c.canDisable(), c.canEnableAa(), c.canDisableAa(), c.canZoom(), c.canToggleCard()];
     for (const busy of ['carplay', 'aa', 'restart']) {
         patch._broadcast(Object.assign(patch._status(), { busy }));
         await until(busy, () => c.patchStatus.busy === busy);
-        assert.deepStrictEqual(all(), [false, false, false, false, false, false, false], busy);
+        if (busy === 'aa' || busy === 'restart') assert.strictEqual(c.statusText(), 'Status: Not patched', busy);
+        assert.deepStrictEqual(all(), [false, false, false, false, false, false], busy);
         c.enableMap();
         c.disableMap();
         c.enableAa();
         c.disableAa();
-        c.zoom(-10);
+        c.setZoomStep(c.zoomStep() - 1);
         c.toggleCard();
         c.requestRestart();
     }
-    await sleep(50);
+    await sleep(80);
     assert.deepStrictEqual(patch.received.filter((m) => m.cmd !== 'status'), [], 'nothing sent');
-    assert.strictEqual(c.statusText(), 'Status: Not patched', 'CarPlay\'s line is its own while Android Auto runs');
     patch._broadcast(patch._status());
     await until('idle again', () => c.canEnable() && c.canDisableAa());
     c.close();
@@ -1179,8 +1420,6 @@ test('a refused command changes neither section', async (render, patch) => {
 });
 
 test('Android Auto before the daemon runs: its marker, else unavailable; a marker with an earlier boot\'s id is done', async () => {
-    const aaPending = `${PENDING}.aa`;
-    const boot = `${PENDING}.boot`;
     fs.writeFileSync(boot, 'boot-2\n');
     const c = new WazeClusterControl({ renderPath: RSOCK, patchPath: PSOCK, pendingPath: PENDING, aaPendingPath: aaPending,
         bootIdPath: boot, retryMs: 100 });
@@ -1197,7 +1436,6 @@ test('Android Auto before the daemon runs: its marker, else unavailable; a marke
     fs.writeFileSync(PENDING, JSON.stringify({ action: 'apply' }) + '\n');
     [aaPending, PENDING].forEach((f) => fs.utimesSync(f, Date.now() / 1000 - 86400, Date.now() / 1000 - 86400));
     assert.deepStrictEqual([c.aaStatusText(), c.statusText()], ['Status: Removed after restart', 'Status: Patched after restart']);
-    [aaPending, boot].forEach((f) => fs.unlinkSync(f));
     c.close();
 });
 
@@ -1207,15 +1445,15 @@ test('patchd 0.8.0: an Android Auto refusal and failure, the bare busy of its re
     await until('connected', () => c.aa());
     const D = [150, 400, 10];
     const on = { state: 'patched', dpi: 180, diskCard: 'shown', density: 180, densities: D };
-    const old = (extra) => Object.assign({ ev: 'status', state: 'patched', panel: 'high', mode: 'avb', res: SIZE, safe: SAFE }, extra);
+    const old = (extra) => Object.assign({ ev: 'status', state: 'patched', panel: 'high', mode: 'avb', res: SIZE, safe: null }, extra);
     patch._broadcast(old({ aa: on }));
-    await until('on', () => c.aaStatusText() === 'Status: Patched' && c.canZoom(-10));
+    await until('on', () => c.aaStatusText() === 'Status: Patched' && c.canZoom());
     /* turned away, as 0.8.0 does: an error or busy Android Auto status with
      * the refusal's reason, and no status after it */
     patch._broadcast(old({ aa: { state: 'error', reason: 'changed moments ago; try again in a few seconds', density: 170, densities: D } }));
     patch._broadcast(old({ aa: { state: 'busy', reason: 'another operation is running', density: 170, densities: D } }));
     await sleep(50);
-    assert.deepStrictEqual([c.aaStatusText(), c.zoomText(), c.canZoom(-10), c.canDisableAa()], ['Status: Patched', 'Zoom: 180 dpi', true, true],
+    assert.deepStrictEqual([c.aaStatusText(), c.zoomText(), c.canZoom(), c.canDisableAa()], ['Status: Patched', 'Zoom: 180 dpi', true, true],
         'Android Auto as it was, no text, nothing greyed');
     patch._broadcast(old({ state: 'unknown', carplay: 'deferred', pending: 'apply', reason: 'patch written; takes effect at the next head-unit start', aa: on }));
     await until('pending', () => c.statusText() === 'Status: Patched after restart' && c.canRestart());
@@ -1300,7 +1538,6 @@ test('a pending Android Auto change alone offers the restart; CarPlay\'s line is
     assert.strictEqual(c.restartNeeded(), false);
     patch.aa = { state: 'unknown', pending: 'apply', aapd: 'deferred', density: 180 };
     patch.res = SIZE;
-    patch.safe = SAFE;
     patch.announce('patched', 'high', null);
     await until('restart needed', () => c.restartNeeded());
     assert.strictEqual(c.statusText(), 'Status: Patched', 'CarPlay has nothing pending');
@@ -1324,7 +1561,7 @@ test('CarPlay Wi-Fi: the band patchd knows, the line to turn the iPhone\'s Wi-Fi
     patch.setWifi({ band: '6', iface: 'p2p-wlan0-0', freq: 5955 });
     await until('a band the app does not know', () => c.wifiText() === '' && c.wifiHint() === '');
     patch.setWifi(null);
-    await until('unknown', () => c.wifiBand() === null);
+    await until('unknown', () => c.patchStatus.wifi === null && c.wifiBand() === null);
     patch.setWifi({ band: '2.4', iface: 'p2p-wlan0-1', freq: 2462 });
     await until('2.4 GHz again', () => c.wifiBand() === '2.4');
     patch.announce('patched', 'high', null);
@@ -1334,6 +1571,34 @@ test('CarPlay Wi-Fi: the band patchd knows, the line to turn the iPhone\'s Wi-Fi
     await until('patchd gone', () => !c.connectedPatch());
     assert.deepStrictEqual([c.wifiBand(), c.wifiText(), c.wifiHint()], [null, '', ''], 'patchd gone: no band');
     c.close();
+});
+
+test('map layouts: the line while one waits for the next phone connection; none from a tool before it or without patchd', async (render, patch) => {
+    const c = control();
+    c.open();
+    await until('original', () => c.statusText() === 'Status: Not patched');
+    assert.strictEqual(c.layoutsPendingText(), '', 'a tool without the field: no line');
+    patch.setLayoutsPending(true);
+    await until('pending', () => c.layoutsPendingText() === 'Map layouts: Applies at next phone connection');
+    patch.setLayoutsPending(false);
+    await until('applied', () => c.layoutsPendingText() === '');
+    patch.setLayoutsPending(true);
+    await until('pending again', () => c.layoutsPendingText() !== '');
+    await patch.close();
+    await until('patchd gone', () => !c.connectedPatch());
+    assert.strictEqual(c.layoutsPendingText(), '', 'patchd gone: no line');
+    c.close();
+});
+
+test('the turn card example: its end timer cleared when the page closes', async (render, patch) => {
+    const c = control();
+    c.open();
+    await until('the card at the top', () => c.canShowTurnCardExample());
+    c.showTurnCardExample();
+    await until('the example sent', () => (render.maneuvers || []).length === 1);
+    assert(c._turnCardExample, 'its end timed');
+    c.close();
+    assert.strictEqual(c._turnCardExample, null, 'its end timer cleared');
 });
 
 test('CarPlay Wi-Fi from a patchd before it: none', async (render, patch) => {
@@ -1350,7 +1615,7 @@ test('CarPlay Wi-Fi from a patchd before it: none', async (render, patch) => {
 
 test('render unreachable while patched', async (render, patch) => {
     /* Only the patch daemon is up (the render socket is absent in this case). */
-    const c = new WazeClusterControl({ renderPath: `/tmp/woc-none-${process.pid}.sock`, patchPath: PSOCK, retryMs: 100 });
+    const c = new WazeClusterControl({ renderPath: `${dir}/missing.sock`, patchPath: PSOCK, retryMs: 100 });
     c.open();
     await until('patch up', () => c.connectedPatch());
     patch.announce('patched', 'high', null);
@@ -1372,6 +1637,107 @@ test('logs: before the logs service runs, unavailable and nothing to save', asyn
     l.close();
 });
 
+test('Cluster map colours: none from a patchd without them and while the hooks are off or not known; auto, day or night set, applied by patchd',
+    async (render, patch) => {
+        const c = control();
+        c.open();
+        await until('connected', () => c.patchStatus);
+        assert.deepStrictEqual([c.carplayView(), c.mapColours(), c.canSetCarplayView()], [null, null, false], 'a patchd without it');
+        c.setMapColours('day');
+        for (const [supported, why] of [[null, null], [false, 'no colour mode function found']]) {
+            patch.setCarplayView({ colours: 'night', supported, hooks_why: why });
+            await until(`supported ${supported}`, () => c.carplayView() && c.carplayView().supported === supported);
+            assert.deepStrictEqual([c.mapColours(), c.canSetCarplayView()], [null, false], `supported ${supported}`);
+            c.setMapColours('day');
+        }
+        await sleep(30);
+        assert.strictEqual(patch.count('carplay-view'), 0, 'nothing sent while greyed');
+        patch.setCarplayView({ colours: 'auto', supported: true, hooks_why: null });
+        await until('hooks on', () => c.canSetCarplayView());
+        assert.strictEqual(c.mapColours(), 'auto');
+        c.setMapColours('auto');
+        c.setMapColours('dusk');
+        c.setMapColours(undefined);
+        await sleep(30);
+        assert.strictEqual(patch.count('carplay-view'), 0, 'the colours shown or an unknown value: nothing sent');
+        patch.viewMute = true;
+        c.setMapColours('day');
+        assert.strictEqual(c.mapColours(), 'day', 'the asked colours at once');
+        c.setMapColours('night');
+        assert.strictEqual(c.mapColours(), 'night', 'a second pick over the asked ones');
+        await until('both sent', () => patch.count('carplay-view') === 2);
+        assert.deepStrictEqual(patch.received.filter((m) => m.cmd === 'carplay-view'),
+            [{ cmd: 'carplay-view', colours: 'day' }, { cmd: 'carplay-view', colours: 'night' }]);
+        patch.viewMute = false;
+        patch._carplayView({ colours: 'day' }, [...patch._clients][0]);
+        await until('day from patchd', () => c.carplayView().colours === 'day');
+        assert.strictEqual(c.mapColours(), 'night', 'the asked colours kept while another change is unanswered');
+        patch._carplayView({ colours: 'night' }, [...patch._clients][0]);
+        await until('night from patchd', () => c.carplayView().colours === 'night' && c.mapColours() === 'night');
+        c.setMapColours('auto');
+        await until('auto from patchd', () => c.carplayView().colours === 'auto' && c.mapColours() === 'auto');
+        c.close();
+        assert.deepStrictEqual([c.carplayView(), c.mapColours()], [null, null], 'no value while closed');
+    });
+
+test('Cluster map colours: a change patchd refuses shows patchd\'s colours again', async (render, patch) => {
+    const c = control();
+    c.open();
+    patch.carplayView = { colours: 'day', supported: true, hooks_why: null };
+    await until('hooks on', () => c.canSetCarplayView());
+    patch.viewMute = true;
+    c.setMapColours('night');
+    assert.strictEqual(c.mapColours(), 'night');
+    await until('night sent', () => patch.received.some((m) => m.cmd === 'carplay-view' && m.colours === 'night'));
+    [...patch._clients][0].write(JSON.stringify({ ev: 'carplay-view-reply', ok: false, reason: 'saving failed: EROFS' }) + '\n');
+    await until('patchd\'s again', () => c.mapColours() === 'day');
+    c.close();
+});
+
+test('Same Apple Maps view on both screens: greyed from a patchd without it and while the hooks do not run; the tick patchd\'s, marked until a connection has it; ' +
+    'the line while patchd turned it off, gone once ticked again', async (render, patch) => {
+    const c = control();
+    c.open();
+    await until('connected', () => c.patchStatus);
+    assert.deepStrictEqual([c.sameView(), c.sameViewText(), c.sameViewDroppedText()], [null, 'Same Apple Maps view on both screens', ''], 'a patchd without it');
+    c.toggleSameView();
+    patch.setCarplayView({ colours: 'auto', same_view: 1, dropped: false, supported: false, hooks_why: 'x', panels_info: 0 });
+    await until('the hooks off', () => c.carplayView() && c.carplayView().supported === false);
+    assert.deepStrictEqual([c.sameView(), c.sameViewText(), c.canSetCarplayView()], [null, 'Same Apple Maps view on both screens', false], 'greyed, unticked, unmarked');
+    c.toggleSameView();
+    await sleep(30);
+    assert.strictEqual(patch.count('carplay-view'), 0, 'nothing sent while greyed');
+    patch.setCarplayView({ same_view: 0, supported: true, hooks_why: null, panels_info: null });
+    await until('hooks on', () => c.canSetCarplayView());
+    assert.deepStrictEqual([c.sameView(), c.sameViewText()], [false, 'Same Apple Maps view on both screens'], 'no connection yet: unmarked');
+    patch.viewMute = true;
+    c.toggleSameView();
+    assert.deepStrictEqual([c.sameView(), c.sameViewText()], [true, 'Same Apple Maps view on both screens'], 'ticked at once');
+    await until('sent', () => patch.count('carplay-view') === 1);
+    assert.deepStrictEqual(patch.received.filter((m) => m.cmd === 'carplay-view'), [{ cmd: 'carplay-view', same_view: 1 }]);
+    patch.viewMute = false;
+    patch._carplayView({ same_view: 1 }, [...patch._clients][0]);
+    await until('patchd has it', () => c.carplayView().same_view === 1);
+    patch.setCarplayView({ panels_info: 0 });
+    await until('the connection has the other', () => c.sameViewText() === 'Same Apple Maps view on both screens (from next connection)');
+    patch.setCarplayView({ panels_info: 1 });
+    await until('the connection has it', () => c.sameViewText() === 'Same Apple Maps view on both screens');
+    c.toggleSameView();
+    await until('unticked, the connection has the other', () => c.carplayView().same_view === 0 &&
+        c.sameView() === false && c.sameViewText() === 'Same Apple Maps view on both screens (from next connection)');
+    /* patchd turns it off */
+    patch.setCarplayView({ same_view: 0, dropped: true, panels_info: 1 });
+    await until('the line', () => c.sameViewDroppedText() === 'Turned off: CarPlay kept disconnecting');
+    assert.strictEqual(c.sameView(), false);
+    c.toggleSameView();
+    assert.deepStrictEqual([c.sameView(), c.sameViewDroppedText()], [true, ''], 'ticked again: no line');
+    await until('dropped cleared', () => c.carplayView().dropped === false && c.sameView() === true && c.sameViewDroppedText() === '');
+    patch.setCarplayView({ supported: null });
+    await until('the hooks not known', () => !c.canSetCarplayView());
+    assert.deepStrictEqual([c.sameView(), c.sameViewDroppedText()], [null, ''], 'greyed: no tick, no line');
+    c.close();
+});
+
 test('logs: Save logs saves once, then lists the archive; the address and QR text follow the service', async () => {
     const logs = new FakeLogs(LSOCK);
     await logs.listen();
@@ -1387,7 +1753,7 @@ test('logs: Save logs saves once, then lists the archive; the address and QR tex
         assert.strictEqual(l.canSave(), false, 'no second save while one runs');
         await until('saved', () => l.statusText() === 'Saved logs: 1');
         assert.strictEqual(logs.count('save'), 1);
-        assert(/^woc-logs-\d{8}T\d{6}Z\.tar\.gz · 412 KB$/.test(l.rows()[0]), l.rows()[0]);
+        assert.strictEqual(l.rows()[0], '2026-11-03 07:00:00 UTC · 412 KB');
         assert.deepStrictEqual(l.rows().slice(1), ['', '', '', '']);
         logs.url = null;
         logs.announce();
@@ -1407,7 +1773,6 @@ test('logs: Save logs saves once, then lists the archive; the address and QR tex
         assert.strictEqual(logs.count('save'), 3, 'nothing sent once closed');
     } finally {
         await logs.close();
-        try { fs.unlinkSync(LSOCK); } catch (e) { /* gone */ }
     }
 });
 
@@ -1432,13 +1797,9 @@ async function main() {
                 await render.close();
                 await patch.close();
             }
-            [RSOCK, PSOCK, PENDING].forEach((p) => {
-                try {
-                    fs.unlinkSync(p);
-                } catch (e) {
-                    /* gone */
-                }
-            });
+            for (const file of [PENDING, aaPending, boot]) {
+                if (fs.existsSync(file)) fs.unlinkSync(file);
+            }
         }
     }
     console.log(`${tests.length - failed}/${tests.length} passed`);

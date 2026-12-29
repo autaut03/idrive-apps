@@ -56,6 +56,7 @@ struct LayerParams {
     bool preload = false;     /* its target's scene kept fetched, not mapped, while nothing shows it (slots.h) */
     bool guide_hold = true;   /* false: no guide hold for its target while it wants it (slots.h) */
     bool yield = true;        /* false: its target gives way to no stock pop-up while it wants it (slots.h) */
+    bool remember = false;    /* remember this iDrive 8 widget while the layer wants it */
     /* While it is shown, every other client's video at most this many
      * updates a second (Compositor::fps_cap); 0: no request. */
     uint32_t others_fps = 0;
@@ -85,6 +86,15 @@ enum class LayerKind { Video, Image, Effect, Mesh, Text };
 struct WriteStats {
     uint64_t frames = 0, bytes = 0, failed = 0, holds = 0;
     uint64_t age_ms = 0;   /* a video's frames' ages at their flush (offer to flush), summed */
+
+    void add(const WriteStats &other)
+    {
+        frames += other.frames;
+        bytes += other.bytes;
+        failed += other.failed;
+        holds += other.holds;
+        age_ms += other.age_ms;
+    }
 };
 
 /* The uniforms a client sets on one quad or part, kept so a new scene gets
@@ -427,7 +437,6 @@ private:
     uint32_t time_fps_;
     int64_t born_ms_;
     Uniforms uniforms_;
-    bool staged_ = false;
     PartLook look_ = quad_look();
     bool look_dirty_ = false;   /* the quad does not have look_ yet */
 };

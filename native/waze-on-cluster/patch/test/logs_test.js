@@ -69,8 +69,18 @@ function app(sock) {
     });
 }
 async function connect(sock) {
-    await until('the socket', function () { return fs.existsSync(sock); });
-    return app(sock);
+    // The socket path can appear between bind and listen.
+    var client;
+    await until('the logs service', async function () {
+        if (!fs.existsSync(sock)) return false;
+        try { client = await app(sock); }
+        catch (e) {
+            if (e.code === 'ECONNREFUSED') return false;
+            throw e;
+        }
+        return true;
+    });
+    return client;
 }
 
 /* one raw request line to host:port; resolves the status code, or 0 when the server closed without one */
@@ -237,18 +247,22 @@ function get(url, opts) {
     if (fdBefore !== null) assert(fds() <= fdBefore + 1, 'no file left open: ' + fdBefore + ' -> ' + fds());
     console.log('ok   aborted downloads free their count and their file' + (fdBefore === null ? ' (open files not checked here)' : ''));
 
-    var hang = path.join(tmp, 'hang.sh'), pids = path.join(tmp, 'pids');
-    fs.writeFileSync(hang, 'n=woc-logs-20260101T000009Z.tar.gz\n(echo $$ >> ' + pids + '; exec sleep 30) &\n' +
-        'echo partial > "$2/.$n.part"\nsleep 30\n');
+    var hang = path.join(tmp, 'hang.sh'), pidFile = path.join(tmp, 'child.pid');
+    fs.writeFileSync(hang, 'n=woc-logs-20260101T000009Z.tar.gz\nsleep 30 &\necho $! > "' + pidFile + '"\n' +
+        'mkdir "$2/.woc-logs-20260101T000009Z.lock" || exit 1\necho partial > "$2/.$n.part"\nsleep 30\n');
     var h = start('hang', { WOC_LOGS_COLLECT: hang, WOC_LOGS_SAVE_TIMEOUT_MS: '500' });
     var ha = await connect(h.sock);
     ha.send({ cmd: 'save' });
     await until('timed out', function () { return ha.state.error === 'failed' && !ha.state.saving; });
     await delay(200);
     assert(!fs.readdirSync(h.dir).some(function (n) { return /\.part$/.test(n); }), 'the partial archive removed');
-    fs.readFileSync(pids, 'utf8').trim().split('\n').forEach(function (pid) {
-        assert.throws(function () { process.kill(Number(pid), 0); }, /ESRCH/, 'child ' + pid + ' killed');
-    });
+    assert(!fs.existsSync(path.join(h.dir, '.woc-logs-20260101T000009Z.lock')), 'the reservation removed');
+    var pid = Number(fs.readFileSync(pidFile, 'utf8'));
+    assert(Number.isInteger(pid) && pid > 0);
+    // A killed grandchild can still have a PID until its new parent reaps it.
+    var child = cp.spawnSync('ps', ['-o', 'stat=', '-p', String(pid)], { encoding: 'utf8' });
+    if (child.status === 0) assert(/^Z/.test(child.stdout.trim()), 'child ' + pid + ' still alive');
+    else assert.throws(function () { process.kill(pid, 0); }, /ESRCH/, 'child ' + pid + ' killed');
     console.log('ok   a save past its time: its whole process group killed, the partial archive removed');
     ha.close();
     oa.close();
@@ -278,14 +292,20 @@ function get(url, opts) {
     assert(ran >= 1500 && ran < 4000, 'stopped ' + ran + ' ms after the save');
     console.log('ok   after a save the page stays for the window, then the service exits (' + ran + ' ms)');
 
-    /* a start with a fresh archive and no app (the deploy tool's restart) */
-    var r2 = start('window');
-    await delay(500);
-    assert.strictEqual(r2.exited, null, 'a fresh archive keeps the window');
-    await until('restart stopped', function () { return r2.exited; });
-    var cold = start('window');
-    await until('no window', function () { return cold.exited; });
-    assert.strictEqual(cold.exited.code, 0);
+    /* The deploy tool restarts the service without the app. A cold start
+     * needs two idle ticks before it can exit. */
+    var archive = path.join(w.dir, wa.state.saved);
+    async function restart(age) {
+        var stamp = new Date(Date.now() - age);
+        fs.utimesSync(archive, stamp, stamp);
+        var started = Date.now(), service = start('window');
+        await until('restart stopped', function () { return service.exited; });
+        assert.strictEqual(service.exited.code, 0);
+        return service.exited.at - started;
+    }
+    var fresh = await restart(0), expired = await restart(60000);
+    assert(fresh >= 1500, 'fresh archive kept the page for only ' + fresh + ' ms');
+    assert(expired < 1500, 'expired archive kept the page for ' + expired + ' ms');
     console.log('ok   a start with no app: on for what is left of the last save\'s window, else it exits');
 
     cp.execFileSync('rm', ['-rf', tmp]);

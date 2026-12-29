@@ -19,6 +19,7 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
@@ -32,6 +33,7 @@
 #include "cluster_render/client.h"
 #include "fake_graph.h"
 #include "fake_port.h"
+#include "test_ok.h"
 
 /* ---- every live byte allocated with new ------------------------------------ */
 
@@ -87,15 +89,6 @@ void operator delete[](void *p, const std::nothrow_t &) noexcept { uncounted(p);
 
 using namespace crs;
 
-static int failures;
-
-static void ok(const char *name, bool cond)
-{
-    std::printf("%-4s %s\n", cond ? "ok" : "FAIL", name);
-    if (!cond)
-        failures++;
-}
-
 /* What a day of idling may add after the warm-up: a few strings whose
  * capacity settles late. The day's growth this guards against was megabytes. */
 static const long long kSlack = 4096;
@@ -116,7 +109,10 @@ struct Rig {
 
     Rig()
     {
-        mkdir_p();
+        if (mkdir(dir.c_str(), 0700) != 0) {
+            std::perror("mkdir");
+            std::exit(1);
+        }
         TargetSpec m, p, h;
         m.name = "map"; m.slot = 0x100; m.scene_id = 0x010004f0; m.width = 1088; m.height = 480;
         m.take_over_stock = true;
@@ -126,12 +122,15 @@ struct Rig {
         sc.socket_path = path;
         sc.status_path = dir + "/status.txt";
         sc.backend = "fake";
-        port.watchdog();
         svc.reset(new Service(&gpu, &port, sc));
         port.m = &svc->slots();
         std::string err;
-        if (!svc->start(&err))
+        if (!svc->start(&err)) {
             std::printf("start: %s\n", err.c_str());
+            svc.reset();
+            rmdir(dir.c_str());
+            std::exit(1);
+        }
         std::vector<uint64_t> scenes;
         for (const TargetSpec &t : sc.targets)
             scenes.push_back(t.scene_id);
@@ -144,9 +143,10 @@ struct Rig {
     {
         svc.reset();
         unlink(sc.status_path.c_str());
+        unlink((dir + "/counters.txt").c_str());
+        unlink((dir + "/stages.txt").c_str());
         rmdir(dir.c_str());
     }
-    void mkdir_p() { ::mkdir(dir.c_str(), 0700); }
 
     /* RAMSES's console as the reader thread feeds it, and the main loop's
      * take(): its statistics every 2 s, and every 20 minutes the DLT
@@ -285,10 +285,19 @@ static void clients(int64_t hours)
         lo.contend = true;
         lo.w = 256;
         lo.h = 128;
-        shown.effect(lo, eo);
+        const uint32_t map = shown.effect(lo, eo);
         lo.target = "panel";
         lo.visible = false;
-        hidden.effect(lo, eo);
+        const uint32_t panel = hidden.effect(lo, eo);
+        std::string map_state, panel_state;
+        shown.on_layer = [&](uint32_t ref, const std::string &state, const std::string &) {
+            if (ref == map)
+                map_state = state;
+        };
+        hidden.on_layer = [&](uint32_t ref, const std::string &state, const std::string &) {
+            if (ref == panel)
+                panel_state = state;
+        };
         int64_t asked = r.now;
         std::string status;
         asking.on_status = [&](const std::string &t) { status = t; };
@@ -314,10 +323,11 @@ static void clients(int64_t hours)
         }
         grew = g_live - start;
         ticks = r.ticks;
-        made = shown.connected() && hidden.connected() && status.find("map") != std::string::npos;
+        made = shown.connected() && hidden.connected() && map_state == "shown" && panel_state == "hidden" &&
+               status.find("map") != std::string::npos;
         r.clients.clear();
     });
-    ok("the clients connected and their layers made (the map's shown, the status answered)", made);
+    ok("clients connected, map layer shown, panel layer hidden and status answered", made);
     report("three idle clients", grew, by_hour, ticks);
     ok("idle with three clients: a day adds at most 4 KB", grew <= kSlack);
 }
@@ -356,13 +366,28 @@ int main(int argc, char **argv)
     signal(SIGPIPE, SIG_IGN);
     cld::log_name = "cluster-render";
     const std::string part = argc > 1 ? argv[1] : "all";
-    const int64_t hours = argc > 2 ? std::atoll(argv[2]) : 24;
+    if (argc > 3 || (part != "all" && part != "alone" && part != "clients" && part != "session")) {
+        std::fprintf(stderr, "usage: %s [all|alone|clients|session [HOURS]]\n", argv[0]);
+        return 2;
+    }
+    int64_t hours = 24;
+    if (argc > 2 && part != "session") {
+        char *end;
+        hours = std::strtoll(argv[2], &end, 10);
+        if (*end || hours <= 1 || hours > INT_MAX) {
+            std::fprintf(stderr, "HOURS must be a whole number above the one-hour warm-up\n");
+            return 2;
+        }
+    }
     if (part == "all" || part == "alone")
         alone(hours);
     if (part == "all" || part == "clients")
         clients(hours);
     if (part == "all" || part == "session")
         session();
+    struct stat left;
+    ok("each rig's folder removed, its counters.txt and stages.txt with it",
+       stat(("/tmp/crs-idle-test-" + std::to_string(getpid())).c_str(), &left) != 0);
     std::printf("%s\n", failures ? "FAILED" : "PASSED");
     return failures ? 1 : 0;
 }

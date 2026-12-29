@@ -3,6 +3,7 @@
 #include "settings.h"
 
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -24,7 +25,6 @@ namespace {
  * offer read them). */
 const char *const kId8Fields[] = {"category", "content", "scene_id", "size",   "linger_ms",
                                   "description", "order", "preview", "background_id", "layouts", "focus"};
-
 /* key is id8_<name>_<field> with a name of lowercase letters and digits:
  * its name. A name has no '_', so the field is the key's end. */
 bool id8_target_key(const std::string &key, std::string *name)
@@ -146,8 +146,7 @@ bool drop_in(const std::string &path, uid_t owner, size_t max_targets, cld::Conf
             *why = "target " + t.name + ": its category is not the widget category " + std::to_string(kWidgetCategory);
             return false;
         }
-        if (t.content < kWidgetContentFirst || t.content > kWidgetContentLast ||
-            (t.content >= kHeadUnitContentFirst && t.content <= kHeadUnitContentLast)) {
+        if (!dynamic_widget_content(t.content)) {
             *why = "target " + t.name + ": its content is not a dynamic widget's (" + std::to_string(kWidgetContentFirst) +
                    "-" + std::to_string(kWidgetContentLast) + ", not " + std::to_string(kHeadUnitContentFirst) + "-" +
                    std::to_string(kHeadUnitContentLast) + ")";
@@ -266,6 +265,12 @@ void define_keys(cld::Config *cfg)
     cfg->define("upload_step_kb_per_s", "500");
     cfg->define("upload_burst_ms", "250");
     cfg->define("slow_flush_ms", "150");
+    cfg->define("shader_pace_ms", "125");
+    cfg->define("shader_burst", "16");
+    cfg->define("loss_guard_window_ms", "10000");
+    cfg->define("loss_guard_strikes", "2");
+    cfg->define("loss_guard_span_ms", "600000");
+    cfg->define("loss_guard_ignition_ms", "120000");
     cfg->define("status_path", "/run/cluster-render/status.txt");
     cfg->define("log_file", "/var/opt/cluster-render/log/cluster-render.log");
     cfg->define("log_file_kb", "512");
@@ -275,6 +280,51 @@ void define_keys(cld::Config *cfg)
     cfg->set_pair("local_conf=/var/opt/cluster-render/cluster-render.local.conf", &err);
     /* The HUD's slot found from the slot table (holds.h hud_auto). */
     cfg->set_pair("hud_slot=auto", &err);
+}
+
+bool load_option(cld::Config *cfg, bool file, const std::string &arg, bool *ceiling_set, std::string *err)
+{
+    bool local = !file;
+    cfg->on_set = [&](const std::string &key) {
+        if (key == "upload_kb_per_s")
+            *ceiling_set = local;
+    };
+    bool ok = file ? cfg->load(arg, err) : cfg->set_pair(arg, err);
+    if (ok && file) {
+        local = true;
+        const std::string path = cfg->str("local_conf");
+        if (!path.empty() && access(path.c_str(), F_OK) == 0)
+            ok = cfg->load(path, err);
+    }
+    cfg->on_set = nullptr;
+    return ok;
+}
+
+bool load_budget(const cld::Config &cfg, GovernorConfig *budget, std::string *err)
+{
+    /* A zero cap disables pacing, so a failed or partial conversion must never supply it. */
+    const auto read = [&](const char *key, long min, uint64_t max, long *out) {
+        const std::string s = cfg.str(key);
+        char *end = nullptr;
+        errno = 0;
+        const long v = std::strtol(s.c_str(), &end, 0);
+        if (errno || end == s.c_str() || end != s.c_str() + s.size() || v < min || (uint64_t)v > max) {
+            *err = std::string(key) + " must be an integer from " + std::to_string(min) + " to " + std::to_string(max);
+            return false;
+        }
+        *out = v;
+        return true;
+    };
+    long max_kb, floor_kb, step_kb;
+    /* The governor adds a step to the cap in bytes per second. */
+    if (!read("upload_kb_per_s", 0, 1048576, &max_kb) ||
+        !read("upload_floor_kb_per_s", 0, LONG_MAX, &floor_kb) ||
+        !read("upload_step_kb_per_s", 1, UINT64_MAX / 1024 - max_kb, &step_kb))
+        return false;
+    budget->max_bps = (uint64_t)max_kb * 1024;
+    budget->floor_bps = (uint64_t)std::min(floor_kb, max_kb) * 1024;
+    budget->step_bps = (uint64_t)step_kb * 1024;
+    return true;
 }
 
 bool load_targets(const cld::Config &cfg, int generation, std::vector<TargetSpec> *out, std::string *err)
@@ -310,6 +360,7 @@ bool load_targets(const cld::Config &cfg, int generation, std::vector<TargetSpec
         t.linger_ms = (int)cfg.num((p + "linger_ms").c_str());
         if (generation == 8) {
             t.content = std::strtoull(cfg.str((p + "content").c_str()).c_str(), nullptr, 0);
+            t.static_focus = cfg.num((p + "focus").c_str()) != 0;
         } else {
             t.content_class = (uint32_t)cfg.num((p + "content_class").c_str());
             t.take_over_stock = cfg.num((p + "take_over_stock").c_str()) != 0;

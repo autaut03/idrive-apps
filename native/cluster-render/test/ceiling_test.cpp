@@ -1,20 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 Robert Nisipeanu */
-/* Host test for the remembered upload ceiling (ceiling_memory.h) and the
- * upload trace (link_trace.h): runs with no removal leave nothing behind;
- * a removal lowers the remembered ceiling one step below its level, kept
- * across runs with the governor starting there; three clean runs, then a
- * probe one step up, remembered when clean, barred again with the count
- * started over when removed, tried again when too short; never above
- * upload_kb_per_s, never below the floor; reaching upload_kb_per_s removes
- * the file; another firmware or KOMBI variant drops it, an unknown one
- * does not; a malformed or missing file is no ceiling, lines it does not
- * know are skipped; a ceiling set in local_conf leaves the file alone; a
- * read-only or full file system loses the write silently, every
- * descriptor opened is closed, nothing is written when nothing changes;
- * the firmware and coding readers. The send queue read from /proc/net/tcp
- * and tcp6 tables, loopback and other states left out; the 30 s before a
- * removal and the minute's summary. */
+/* Remembered upload ceilings across drives (ceiling_memory.h) and
+ * link diagnostics from synthetic TCP tables and upload traces (link_trace.h). */
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -29,17 +16,13 @@
 
 #include "../src/ceiling_memory.h"
 #include "../src/governor.h"
+#include "../src/link_probe.h"
 #include "../src/link_trace.h"
 
+#include <vector>
+#include "test_ok.h"
+
 using namespace crs;
-
-static int failures;
-
-static void ok(const char *name, bool cond)
-{
-    std::printf("%-4s %s\n", cond ? "ok" : "FAIL", name);
-    if (!cond) failures++;
-}
 
 static std::string dir;
 
@@ -278,6 +261,103 @@ static void file_safety()
     ok("no path: nothing remembered", m.start_kb() == 5500 && m.status_text().empty() && !exists(dir + "/off"));
 }
 
+static int64_t fake_now = 1000000;
+static int64_t fake_wall() { return fake_now; }
+
+/* A link loss waiting to be counted when the run ends (the head unit
+ * restarted by hand): counted at the next start within 10 min, dropped
+ * later or once the wait ends; with the clock behind it, decided once the
+ * clock passes its time. */
+static void lost_kept()
+{
+    CeilingRecord cr;
+    CeilingSettings s = settings("lost");
+    s.wall_s = fake_wall;
+    {
+        CeilingMemory m(s);
+        m.lost(5500);
+        ok("a link loss waiting: its file written", exists(s.path + ".lost"));
+    }
+    fake_now += 90;
+    {
+        CeilingMemory m(s);
+        CeilingRecord r;
+        ok("the next start 90 s later: counted at 5500, 5000 remembered, the file gone",
+           m.start_kb() == 5000 && parse_ceiling(slurp(s.path), &r) && r.ceiling_kb == 5000 && r.clean == 0 &&
+               !exists(s.path + ".lost"));
+        m.lost(5000);
+        m.lost(0);
+        ok("a wait that ends: the file gone", !exists(s.path + ".lost"));
+    }
+    ok("so the next start keeps 5000", run(s, 0) == 5000);
+    {
+        CeilingMemory m(s);
+        m.lost(5000);
+    }
+    fake_now += 11 * 60;
+    ok("a link loss 11 min before the start: dropped", run(s, 0) == 5000 && !exists(s.path + ".lost"));
+    {
+        CeilingMemory m(s);
+        m.lost(5000);
+    }
+    const int64_t at = fake_now;
+    fake_now = at - 3 * 365 * 86400;   /* the clock not set yet after a restart */
+    {
+        CeilingMemory m(s);
+        const bool waits = m.start_kb() == 5000 && exists(s.path + ".lost");
+        m.update(kMin, 0);
+        const bool still = exists(s.path + ".lost");
+        fake_now = at + 120;
+        m.update(kMin, 0);
+        CeilingRecord r;
+        ok("with the clock behind it: it waits, then counted once the clock passes it (2 min after)",
+           waits && still && parse_ceiling(slurp(s.path), &r) && r.ceiling_kb == 4500 && r.clean == 0 &&
+               !exists(s.path + ".lost"));
+        for (int i = 0; i < 12; i++)
+            m.update(kMin, 0);
+    }
+    ok("and that run is no clean run", run(s, 0) == 4500 && parse_ceiling(slurp(s.path), &cr) && cr.clean == 0);
+    {
+        CeilingMemory m(s);
+        m.lost(4500);
+    }
+    fake_now -= 3 * 365 * 86400;
+    {
+        CeilingMemory m(s);
+        fake_now += 3 * 365 * 86400 + 11 * 60;
+        m.update(kMin, 0);
+        ok("the clock set 11 min after it: dropped", !exists(s.path + ".lost") && run(s, 0) == 4500);
+    }
+
+    CeilingSettings p = settings("lost-probe");
+    p.wall_s = fake_wall;
+    put(p.path, "ceiling_kb 5000\nclean_runs 3\n");
+    {
+        CeilingMemory m(p);
+        m.lost(5500);
+    }
+    fake_now += 60;
+    CeilingRecord r;
+    ok("a link loss at the probe: no probe next, 5000 kept, the count over",
+       run(p, 0) == 5000 && parse_ceiling(slurp(p.path), &r) && r.ceiling_kb == 5000 && r.clean == 0);
+
+    CeilingSettings u = settings("lost-user");
+    u.user_set = true;
+    {
+        CeilingMemory m(u);
+        m.lost(5500);
+    }
+    ok("upload_kb_per_s set: nothing written", !exists(u.path + ".lost"));
+
+    CeilingSettings h = settings("lost-half");
+    h.wall_s = fake_wall;
+    put(h.path + ".lost", "level_kb 5500\n");
+    const int64_t was = fake_now;
+    fake_now = 300;   /* a time read as -1 would be within 10 min of this */
+    ok("a .lost without its time: dropped, the file gone", run(h, 0) == 5500 && !exists(h.path + ".lost"));
+    fake_now = was;
+}
+
 static void status()
 {
     const CeilingSettings s = settings("status");
@@ -361,6 +441,123 @@ static void trace()
                                        t.recent_text().find(" -") != std::string::npos);
 }
 
+/* The connection the writes go over, read from /proc/net/tcp, and in the
+ * log. */
+static void probe()
+{
+    const std::string head =
+        "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n";
+    /* 160.48.199.99:40001 to .96:32505, 300 KB waiting, retransmission timer, 2 timeouts in a row, cwnd 10 */
+    const std::string kombi = "   0: 63C730A0:9C41 60C730A0:7EF9 01 0004B000:00000000 01:00000014 00000002  5000        0 "
+                              "4242 2 0000000000000000 20 4 30 10 -1\n";
+    const std::string ssh = "   1: 0F02000A:0016 0202000A:C6B6 01 00000100:00000000 00:00000000 00000000     0        0 "
+                            "777 1 0000000000000000 20 4 30 10 -1\n";
+    const std::string lo = "   2: 0100007F:E5A8 0100007F:1093 01 00100000:00000000 00:00000000 00000000     0        0 "
+                           "555 1 0000000000000000 20 4 30 10 -1\n";
+    const std::string listen = "   3: 00000000:1093 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        "
+                               "0 556 1 0000000000000000 100 0 0 10 0\n";
+    std::vector<TcpRow> rows;
+    parse_tcp_rows(head + kombi + ssh + lo + listen, &rows);
+    ok("/proc/net/tcp: the established, non-loopback rows with their queue, timer, timeouts and cwnd",
+       rows.size() == 2 && rows[0].peer == "160.48.199.96:32505" && rows[0].queue == 300 * 1024 &&
+           rows[0].timer == 1 && rows[0].timeouts == 2 && rows[0].cwnd == 10 && rows[1].peer == "10.0.2.2:50870");
+
+    LinkProbe p;
+    TcpRow out;
+    const bool none = !p.take(rows, &out);
+    p.second(5000 * 1024);
+    const bool kombi_taken = p.take(rows, &out) && out.peer == "160.48.199.96:32505" && p.peer() == out.peer;
+    ok("the connection whose queue held the most in a second of writes: none before, then that one",
+       none && kombi_taken);
+    LinkProbe q;
+    q.take(rows, &out);
+    q.second(10 * 1024);
+    ok("a second with under 64 KB written: no connection taken", !q.take(rows, &out) && q.peer().empty());
+    std::vector<TcpRow> gone;
+    parse_tcp_rows(head + ssh, &gone);
+    ok("the connection gone: none until another carries the writes", !p.take(gone, &out) && p.peer().empty());
+
+    LinkProbe little;
+    std::vector<TcpRow> only_ssh;
+    parse_tcp_rows(head + ssh, &only_ssh);
+    little.take(only_ssh, &out);
+    little.second(5000 * 1024);
+    ok("a connection whose queue held under 64 KB in the second: not taken", little.peer().empty());
+
+    /* reads every 100 ms: how low the queue came, how long it stayed above 16 KB, window probe time */
+    auto row = [&](uint64_t queue_kb, unsigned timer) {
+        std::vector<TcpRow> v;
+        parse_tcp_rows(head + kombi, &v);
+        v[0].queue = queue_kb * 1024;
+        v[0].timer = timer;
+        return v;
+    };
+    LinkProbe d;
+    d.take(row(300, 0), &out);
+    d.second(5000 * 1024);
+    LinkTrace::Second s1;
+    int64_t at = 1000;
+    for (uint64_t q : {300u, 200u, 8u, 250u, 250u})
+        d.read(row(q, 0), at += 100, &s1);
+    ok("a second's reads: lowest 8 KB, the longest above 16 KB 100 ms",
+       s1.low_kb == 8 && s1.undrained_ms == 100 && s1.probe_ms == 0 && s1.timeouts == 2 && s1.cwnd == 10);
+    LinkTrace::Second s2;
+    d.read(row(250, 4), at += 150, &s2);
+    d.read(row(250, 4), at += 150, &s2);
+    ok("not drained carried into the next second; window probe time from the reads' spacing",
+       s2.undrained_ms == 400 && s2.probe_ms == 300);
+    LinkTrace::Second s3;
+    d.read(row(250, 0), at += 60000, &s3);
+    ok("after a pause in the reads: not drained counts from the first read again", s3.undrained_ms == 0 &&
+                                                                                    s3.probe_ms == 0);
+
+    LinkTrace::Second fine;
+    fine.heartbeat_ms = 120;
+    fine.timeouts = 0;
+    fine.probe_ms = 300;
+    LinkTrace::Second slow_reply = fine, timeout = fine, probing = fine, unread, silence = fine;
+    slow_reply.heartbeat_ms = 500;
+    silence.heartbeat_ms = 1800;   /* a 2.05 s silence: its oldest request went 250 ms after the last reply */
+    timeout.timeouts = 1;
+    probing.probe_ms = 500;
+    ok("the link slow: a heartbeat reply of 500 ms (not one ending a silence), a retransmission timeout, 500 ms "
+       "of window probes",
+       link_slow(fine).empty() && link_slow(unread).empty() && link_slow(silence).empty() &&
+           link_slow(slow_reply) == "a heartbeat reply took 500 ms" &&
+           link_slow(timeout) == "a retransmission timeout on the writes' connection" &&
+           link_slow(probing) == "window probes for 500 ms");
+
+    ok("RetransSegs from /proc/net/snmp",
+       retrans_segs("Ip: Forwarding DefaultTTL\nIp: 1 64\nTcp: RtoAlgorithm RtoMin OutSegs RetransSegs InErrs\n"
+                    "Tcp: 1 200 90000 37 0\nUdp: InDatagrams\nUdp: 5\n") == 37 &&
+           retrans_segs("Ip: 1\n") == -1);
+
+    LinkTrace t;
+    for (int i = 0; i < 3; i++) {
+        LinkTrace::Second s;
+        s.kb = 5000;
+        s.queue_kb = 300;
+        s.peer = "160.48.199.96:32505";
+        if (i) {
+            s.low_kb = 4 * i;
+            s.undrained_ms = 100 * i;
+            s.timeouts = i - 1;
+            s.probe_ms = 0;
+            s.cwnd = 10 + i;
+            s.retrans = i - 1;
+            s.heartbeat_ms = 3 + i;
+        }
+        t.add(s);
+    }
+    const std::string r = t.recent_text();
+    ok("the connection in the 30 s line, a second not read as -",
+       r.find("; queue low KB - 4 8; not drained ms - 100 200; timeouts - 0 1; window probe ms - 0 0; cwnd - 11 12; "
+              "retransmitted - 0 1; heartbeat ms - 4 5") != std::string::npos);
+    ok("and in the minute's summary",
+       t.minute_text().find("; its queue not drained 200 ms at most, 1 timeouts in a row at most, window probes 0 ms; "
+                            "1 segments retransmitted; heartbeat replies 5 ms at most") != std::string::npos);
+}
+
 static void governor_level()
 {
     Governor g{GovernorConfig()};
@@ -400,10 +597,12 @@ int main()
     malformed();
     user_set();
     file_safety();
+    lost_kept();
     status();
     readers();
     send_queue();
     trace();
+    probe();
     governor_level();
     std::string rm = "rm -rf " + dir;
     if (std::system(rm.c_str()) != 0)

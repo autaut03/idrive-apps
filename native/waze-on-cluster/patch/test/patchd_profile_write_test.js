@@ -16,128 +16,21 @@
  * replies say. profiles.json and map.state.conf written by an earlier
  * release are kept as they are. */
 'use strict';
-var cp = require('child_process');
 var fs = require('fs');
-var net = require('net');
-var path = require('path');
-var tmp = require('./tmp.js');
+var fixture = require('./profile_fixture.js');
+var { STATE, PROFILES, start, stop, ask, askAll, state, profiles, settings, same, saved, when } = fixture;
 
-var PATCHD = path.join(__dirname, '..', 'patchd.js');
-var dir = tmp.dir();
-var SOCK = path.join(dir, 'sock', 'patch.sock');
-var CONF = path.join(dir, 'waze-on-cluster.local.conf');
-var STATE = path.join(dir, 'map.state.conf');
-var PROFILES = path.join(dir, 'profiles.json');
-var SAVE_MS = 200;
-fs.writeFileSync(CONF, 'upload_kb_per_s = 3000\n');
-
-var ENV = Object.assign({}, process.env, {
-    WOC_PATCH_SOCK: SOCK,
-    WOC_PATCH_GROUP: '',
-    WOC_LOCAL_CONF: CONF,
-    WOC_STATE_DIR: dir,
-    WOC_CARPLAY: path.join(dir, 'no-carplay'),
-    WOC_STREAM_STATE: path.join(dir, 'no-stream.json'),
-    WOC_RESYNC_FILE: path.join(dir, 'resync.json'),
-    WOC_RECMGR_CONF: path.join(dir, 'no-recmgr'),
-    WOC_RECMGR_AT_BOOT: path.join(dir, 'no-recmgr-at-boot.json'),
-    WOC_PROC_STAT: path.join(dir, 'no-stat'),
-    WOC_BOOT_ID: path.join(dir, 'no-boot-id'),
-    WOC_MOUNT: path.join(dir, 'no-mount'),
-    WOC_PROC_MOUNTS: path.join(dir, 'no-mounts'),
-    WOC_CAPTURE_SOCK: path.join(dir, 'no-capture.sock'),
-    WOC_DLT_RECEIVE: path.join(dir, 'no-dlt-receive'),
-    WOC_DLT_RETRY_MS: '600000',
-    WOC_REMOUNT_LOCK: path.join(dir, 'remount.lock'),
-    WOC_MAP_SAVE_MS: String(SAVE_MS),
-    WOC_SAVE_RETRY_MS: '300',
-});
-var out = '';
-var p = null;
-function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-async function start() {
-    var n = out.split('patchd listening').length;
-    p = cp.spawn(process.execPath, [PATCHD], { env: ENV, stdio: ['ignore', 'pipe', 'pipe'] });
-    p.stdout.on('data', function (d) { out += d; });
-    p.stderr.on('data', function (d) { out += d; });
-    for (var t = 0; t < 5000 && out.split('patchd listening').length <= n; t += 50) await sleep(50);
-}
-async function stop() {
-    var c = p;
-    c.kill();
-    await new Promise(function (resolve) { c.on('exit', resolve); });
-}
-/* Several requests on one connection, written at once; resolves to their replies. */
-function askAll(list) {
-    return new Promise(function (resolve, reject) {
-        var s = net.connect(SOCK), buf = '', replies = [];
-        s.setEncoding('utf8');
-        s.on('connect', function () { s.write(list.map(function (o) { return JSON.stringify(o) + '\n'; }).join('')); });
-        s.on('data', function (d) {
-            buf += d;
-            var i;
-            while ((i = buf.indexOf('\n')) >= 0) {
-                var m = null;
-                try { m = JSON.parse(buf.slice(0, i)); } catch (e) {}
-                buf = buf.slice(i + 1);
-                if (m && /-reply$/.test(m.ev)) replies.push(m);
-            }
-            if (replies.length === list.length) { s.end(); resolve(replies); }
-        });
-        s.on('error', reject);
-        setTimeout(function () { reject(new Error('no replies to ' + JSON.stringify(list))); }, 5000);
-    });
-}
-function ask(obj) { return askAll([obj]).then(function (r) { return r[0]; }); }
 /* The status a new connection gets; statusNext: the next status after it. */
-function statusNow(next) {
-    return new Promise(function (resolve, reject) {
-        var s = net.connect(SOCK), buf = '', seen = 0;
-        s.setEncoding('utf8');
-        s.on('data', function (d) {
-            buf += d;
-            var i;
-            while ((i = buf.indexOf('\n')) >= 0) {
-                var m = null;
-                try { m = JSON.parse(buf.slice(0, i)); } catch (e) {}
-                buf = buf.slice(i + 1);
-                if (m && m.ev === 'status' && seen++ === (next ? 1 : 0)) { s.end(); resolve(m); return; }
-            }
-        });
-        s.on('error', reject);
-        setTimeout(function () { reject(new Error('no status')); }, 5000);
-    });
+async function statusNow(next) {
+    var seen = 0;
+    var replies = await askAll([], m => m.ev === 'status' && seen++ === (next ? 1 : 0));
+    return replies[0];
 }
 function statusNext() { return statusNow(true); }
-function state() {
-    var s = {};
-    fs.readFileSync(STATE, 'utf8').split('\n').forEach(function (l) {
-        var m = /^(\w+) = (-?\d+)$/.exec(l);
-        if (m) s[m[1]] = Number(m[2]);
-    });
-    return s;
-}
-function profiles() { return JSON.parse(fs.readFileSync(PROFILES, 'utf8')); }
-function settings(cluster, hud, pct, x, y, keep) {
-    return { cluster: cluster, hud: hud, hud_width_pct: pct, hud_offset_x: x, hud_offset_y: y, hud_keep_shown: keep || 0 };
-}
-function same(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
 /* map.state.conf's settings, in whatever order its lines are */
 function sameKeys(a, b) { return Object.keys(a).length === Object.keys(b).length && Object.keys(b).every(function (k) { return a[k] === b[k]; }); }
 function stateText(s) { return Object.keys(s).map(function (k) { return k + ' = ' + s[k]; }).join('\n') + '\n'; }
 function files() { return fs.readFileSync(PROFILES, 'utf8') + '|' + fs.readFileSync(STATE, 'utf8'); }
-/* For a check that nothing is written: past the save's delay. */
-function saved() { return sleep(SAVE_MS + 150); }
-/* For a check that something is written: until it holds, at most 10 s
- * (a save syncs the disk, which can take long on a busy machine). */
-async function when(cond) {
-    for (var end = Date.now() + 10000; ;) {
-        var v = false;
-        try { v = !!cond(); } catch (e) {}
-        if (v || Date.now() > end) return v;
-        await sleep(20);
-    }
-}
 
 var passed = 0, total = 0;
 function ok(name, cond, detail) {
@@ -189,8 +82,8 @@ function threeSets(active) {
     ok('B in effect, writes for A refused: A\'s, B\'s and the shared settings and map.state.conf unchanged',
         files() === before && same(pf.own[A], OWN_A) && same(pf.own[B], OWN_B) && same(pf.shared, SHARED) && sameKeys(state(), OWN_B),
         JSON.stringify(pf));
-    ok('a refused write is logged without the profile id', /not saved: hud for the own map settings of driver profile [0-9a-f]{8}: not the driver profile in effect/.test(out) &&
-        out.indexOf(A) < 0);
+    ok('a refused write is logged without the profile id', /not saved: hud for the own map settings of driver profile [0-9a-f]{8}: not the driver profile in effect/.test(fixture.log) &&
+        fixture.log.indexOf(A) < 0);
 
     /* B's own settings while B is in effect: saved, A's and the shared untouched. */
     r = await ask({ cmd: 'hud-size', hud_width_pct: 50, profile: B, own: 1 });
@@ -297,12 +190,15 @@ function threeSets(active) {
         files() === before);
     r = await ask({ cmd: 'profile', id: A });
     ok('then another driver: that driver\'s stored settings in effect, every set kept', r.ok && r.own && same(r.settings, OWN_A) &&
-        await when(function () { pf = profiles(); return same(pf.own[A], OWN_A) && same(pf.own[B], OWN_B) && same(pf.shared, SHARED); }));
+        await when(function () {
+            pf = profiles();
+            return pf.active === A && sameKeys(state(), OWN_A) && same(pf.own[A], OWN_A) && same(pf.own[B], OWN_B) && same(pf.shared, SHARED);
+        }));
     await stop();
 })().catch(function (e) {
     ok('no error: ' + e.message, false);
 }).then(function () {
-    if (p) p.kill();
+    if (fixture.child) fixture.child.kill();
     process.stdout.write(passed + '/' + total + ' passed\n');
-    if (passed !== total) { process.stdout.write(out); process.exitCode = 1; }
+    if (passed !== total) { process.stdout.write(fixture.log); process.exitCode = 1; }
 });

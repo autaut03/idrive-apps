@@ -34,6 +34,11 @@
 
 namespace crs {
 
+/* Finite numbers in the entire field. Scene commands skip spaces and
+ * commas; other whitespace is only accepted before a number by strtof. */
+enum class NumberList { Scene, Field, Uniform };
+bool numbers(const std::string &text, size_t lo, size_t hi, std::vector<float> *out, NumberList kind = NumberList::Scene);
+
 struct SceneEdit {
     enum Op { Hide, Show, Uniform, Move, Scale, Rotate, Viewport, PassOff, PassOn, Set, Play, Skip };
     Op op = Hide;

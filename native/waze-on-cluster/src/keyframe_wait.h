@@ -10,7 +10,13 @@
  * stream stops arriving, and from a keyframe that arrives after the last
  * decoded frame (or before any) until a frame decodes: the stream carried a
  * keyframe and the decoder did not start or decode from it, which is not a
- * missed start. */
+ * missed start.
+ *
+ * The stall is the same wait with pauses in the stream counted in: it runs
+ * from the first sample with something arrived after the last decoded frame
+ * (or before any) and ends only at a decoded frame or a keyframe, so it
+ * also sees a missed start on a stream whose frames come seconds apart (a
+ * map that does not move). */
 #ifndef WOC_KEYFRAME_WAIT_H
 #define WOC_KEYFRAME_WAIT_H
 
@@ -28,23 +34,28 @@ public:
         arrived_ = arrived;
         decoded_ = decoded;
         if (progressed) {
-            since_ms_ = -1;
+            since_ms_ = stall_ms_ = -1;
             fault_ = false;
             keyframes_ = keyframes;
             return;
         }
         if (keyframes != keyframes_)
             fault_ = true;
-        if (!arriving)
+        if (!arriving) {
             since_ms_ = -1;
-        else if (since_ms_ < 0)
+            return;
+        }
+        if (since_ms_ < 0)
             since_ms_ = now_ms;
+        if (stall_ms_ < 0)
+            stall_ms_ = now_ms;
     }
     int64_t wait_ms(int64_t now_ms) const { return since_ms_ < 0 || fault_ ? 0 : now_ms - since_ms_; }
+    int64_t stall_ms(int64_t now_ms) const { return stall_ms_ < 0 || fault_ ? 0 : now_ms - stall_ms_; }
 
 private:
     uint64_t arrived_ = 0, decoded_ = 0, keyframes_ = 0;   /* keyframes_: as of the last decoded frame */
-    int64_t since_ms_ = -1;
+    int64_t since_ms_ = -1, stall_ms_ = -1;
     bool fault_ = false;
 };
 

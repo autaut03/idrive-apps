@@ -6,8 +6,7 @@
  *
  * A run is one start of the service: on the unit, one drive. The file
  * (/var/opt/cluster-render/state/upload-ceiling) holds the remembered
- * ceiling, the clean runs at it, and the head unit's firmware and KOMBI
- * variant when it was written:
+ * ceiling, the clean runs at it and the head unit's firmware:
  *
  *   - A removal the governor counts at cap C lowers the remembered ceiling
  *     to C less one step (the floor at the least), when that is lower, and
@@ -28,6 +27,14 @@
  *     firmware that cannot be read is not compared.
  *   - upload_kb_per_s set in local_conf is the ceiling: the file is neither
  *     used nor changed.
+ *   - A link loss the governor waits to count (lost()) is kept beside it,
+ *     in path + ".lost": its level and the wall-clock time it began. The
+ *     file is written when the wait starts and removed when it ends. A run
+ *     that starts within kLostKeptS of it counts it as a removal at that
+ *     level: owners restart the head unit while the cluster hangs, before
+ *     the governor counts it; older, it is dropped. With the wall clock
+ *     behind its time (not yet set after a restart) it waits for the clock
+ *     to pass it, then is counted or dropped the same way.
  *
  * The file is read once at start and written (a temporary file renamed
  * over it, opened, written and closed at once) only when its values
@@ -75,12 +82,14 @@ struct CeilingSettings {
     std::string firmware; /* "" unknown */
     uint64_t max_kb = 5500, floor_kb = 2000, step_kb = 500;
     bool user_set = false;       /* upload_kb_per_s set in local_conf */
+    int64_t (*wall_s)() = nullptr;   /* the wall clock in s; null: time() */
 };
 
 class CeilingMemory {
 public:
     static const int kCleanRuns = 3;
     static const int64_t kCleanShownMs = 10 * 60000;
+    static const int64_t kLostKeptS = 600;
 
     /* Reads the file and logs what the run starts at. */
     explicit CeilingMemory(const CeilingSettings &s);
@@ -92,12 +101,24 @@ public:
      * removal_kb: the governor's removal_level() in KB/s (0: none). */
     void update(int64_t shown_ms, uint64_t removal_kb);
 
+    /* The governor's link loss waiting to be counted, at level_kb (0:
+     * none; Governor::lost_level()). */
+    void lost(uint64_t level_kb);
+
     /* One line for the status. */
     std::string status_text() const;
     uint64_t generation() const { return gen_; }
 
 private:
     void save(const char *why);
+    /* The remembered ceiling one step below removal_kb; what says why. */
+    void lower(uint64_t removal_kb, const std::string &what);
+    /* A failed write's warning, once a run. */
+    void report(int err, const std::string &path, const char *why);
+    int64_t wall() const;
+    /* The link loss the last run left, counted or dropped once the wall
+     * clock has passed its time; running: decided after the start. */
+    void settle_left(bool running);
 
     CeilingSettings s_;
     CeilingRecord rec_;
@@ -108,6 +129,9 @@ private:
     uint64_t removal_kb_ = 0;
     bool counted_ = false;   /* this run's outcome is in rec_ */
     bool warned_ = false;
+    uint64_t lost_kb_ = 0;
+    uint64_t left_kb_ = 0;    /* the last run's link loss, not yet decided */
+    int64_t left_at_s_ = -1;
     uint64_t gen_ = 0;
 };
 

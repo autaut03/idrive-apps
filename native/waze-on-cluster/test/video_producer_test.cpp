@@ -13,7 +13,10 @@
  * before the decode thread's 500 ms wait for a packet. picture_fps 0: every
  * frame gets a picture. Unseen (kUnseenFps): a frame decoded within the
  * second after a picture has none, and gets it at once when the rate goes
- * back to every frame.
+ * back to every frame. Layouts (set_layout): from the access unit the
+ * switch rule picks, a frame arriving before the notice keeping the layout
+ * before, an IDR after it or a frame arriving an interval after it taking
+ * the new one, each frame at its layout's size.
  *
  * Linux only: the producer's pipes are pipe2's. */
 #include <arpa/inet.h>
@@ -34,25 +37,19 @@
 
 #include "fake_msdk.h"
 #include "video_producer.h"
+#include "check.h"
 
-/* The IAS AVB bridge, which the unit's library provides: never joined here
- * (avb_stream empty). */
+static int joins, leaves;
+static bool bus_up;
 extern "C" {
-void *ias_avbbridge_create_receiver(const char *, const char *) { return nullptr; }
-int ias_avbbridge_register_H264_cb(void *, void (*)(void *, const void *, void *), void *) { return -1; }
-void ias_avbbridge_destroy_receiver(void *) {}
+void *ias_avbbridge_create_receiver(const char *, const char *) { ++joins; return bus_up ? &joins : nullptr; }
+int ias_avbbridge_register_H264_cb(void *, void (*)(void *, const void *, void *), void *) { return 0; }
+void ias_avbbridge_destroy_receiver(void *) { ++leaves; }
 }
 
 using fake_msdk::access_unit;
 using woc::VideoConfig;
 using woc::VideoProducer;
-
-static int failures;
-static void ok(const char *name, bool cond)
-{
-    std::printf("%-4s %s\n", cond ? "ok" : "FAIL", name);
-    if (!cond) failures++;
-}
 
 static int64_t now_ms()
 {
@@ -82,6 +79,7 @@ struct Picture {
     int64_t at = 0;
     size_t bytes = 0;        /* its atlas's */
     woc::OutputPart part;    /* the part of the frame it is */
+    uint32_t w = 0, h = 0;   /* its size */
 };
 
 static Picture next_picture(VideoProducer &p, int timeout_ms)
@@ -93,7 +91,7 @@ static Picture next_picture(VideoProducer &p, int timeout_ms)
         struct pollfd pfd = {p.ready_fd(), POLLIN, 0};
         poll(&pfd, 1, (int)(end - now));
         uint64_t id = 0;
-        if (p.take(&frame, &id, &r.same, &r.part)) {
+        if (p.take(&frame, &id, &r.same, &r.part, &r.w, &r.h)) {
             r.got = true;
             r.at = now_ms();
             r.bytes = frame.size();
@@ -366,8 +364,106 @@ static void unsized()
        poll(&pfd, 1, 50) == 0 && !p.take(&frame, &id, &same));
 }
 
+static woc::LayoutServe layout(const char *id, uint32_t w, uint32_t h, uint32_t ow, uint32_t oh, int64_t notice_ms,
+                               uint32_t sh = 720)
+{
+    static uint64_t n = 0;
+    woc::LayoutServe l;
+    l.id = id;
+    l.crop.crop.seq_w = 1920;
+    l.crop.crop.seq_h = sh;
+    l.crop.crop.w = w;
+    l.crop.crop.h = h;
+    l.crop.out_w = ow;
+    l.crop.out_h = oh;
+    l.notice_ms = notice_ms;
+    l.n = ++n;
+    return l;
+}
+
+static void layouts()
+{
+    VideoConfig c = config(0);
+    c.udp_port = free_udp_port();
+    VideoProducer p(c);
+    Rtp rtp(c.udp_port);
+    p.set_layout(layout("woc/map", 1088, 480, 1088, 480, -1));
+    rtp.send("1920x720", true, 10);
+    Picture r = next_picture(p, 1000);
+    ok("layouts: woc/map's rect of the 1920x720 stream at the texture's size",
+       r.got && r.content == 10 && r.w == 1088 && r.h == 480 && r.bytes == (size_t)1088 * 720);
+    /* a notice still to come: frames arriving before it keep the map */
+    p.set_layout(layout("woc/panel", 1920, 720, 1920, 720, now_ms() + 60000));
+    rtp.send(nullptr, false, 11);
+    r = next_picture(p, 1000);
+    ok("layouts: a frame arriving before the notice keeps the layout before", r.got && r.content == 11 && r.w == 1088);
+    /* a notice an interval and more ago: the next frame takes it */
+    p.set_layout(layout("woc/panel", 1920, 720, 1920, 720, now_ms() - 100));
+    rtp.send(nullptr, false, 12);
+    r = next_picture(p, 1000);
+    ok("layouts: a frame arriving an interval after the notice takes it",
+       r.got && r.content == 12 && r.w == 1920 && r.h == 720 && r.bytes == (size_t)1920 * 1080);
+    ok("layouts: the switch by arrival described", p.layout_switch().find("woc/panel at a frame arriving") == 0);
+    /* a notice just now: an IDR right after it takes it */
+    p.set_layout(layout("woc/map", 1088, 480, 1088, 480, now_ms()));
+    rtp.send(nullptr, true, 13);
+    r = next_picture(p, 1000);
+    ok("layouts: an IDR right after the notice takes it", r.got && r.content == 13 && r.w == 1088 && r.h == 480);
+    ok("layouts: the switch at the IDR described", p.layout_switch().find("woc/map at an IDR") == 0);
+    /* none: the whole picture at the texture's size, as without layouts */
+    p.set_layout(woc::LayoutServe());
+    rtp.send(nullptr, false, 14);
+    r = next_picture(p, 1000);
+    ok("layouts: none: the whole picture at the texture's size", r.got && r.content == 14 && r.w == 1088 && r.h == 480);
+}
+
+/* CarPlay's layout and Android Auto's: the one of the stream's size served,
+ * from the first access unit of a stream of the other's size. */
+static void two_projections()
+{
+    VideoConfig c = config(0);
+    c.udp_port = free_udp_port();
+    VideoProducer p(c);
+    Rtp rtp(c.udp_port);
+    p.set_layout(layout("woc/panel", 1920, 720, 1920, 720, -1), 0);
+    p.set_layout(layout("woc/map", 1280, 564, 1088, 480, -1, 1080), 1);
+    rtp.send("1920x1080", true, 20);
+    Picture r = next_picture(p, 1000);
+    ok("projections: Android Auto's 1920x1080 stream: its woc/map at the texture's size, from its first picture",
+       r.got && r.content == 20 && r.w == 1088 && r.h == 480);
+    rtp.send("1920x720", true, 21);
+    r = next_picture(p, 1000);
+    ok("projections: CarPlay's 1920x720 stream: its layout from its first picture", r.got && r.content == 21 && r.w == 1920 && r.h == 720);
+    /* Android Auto's switch, notified: taken while its stream is the one */
+    rtp.send("1920x1080", true, 22);
+    r = next_picture(p, 1000);
+    ok("projections: back to Android Auto's", r.got && r.content == 22 && r.w == 1088);
+    p.set_layout(layout("woc/panel", 1920, 720, 1920, 720, now_ms() - 100, 1080), 1);
+    rtp.send(nullptr, false, 23);
+    r = next_picture(p, 1000);
+    ok("projections: Android Auto's panel, notified", r.got && r.content == 23 && r.w == 1920 && r.h == 720);
+    /* a 1280x720 stream (no layout of its size): as without layouts */
+    rtp.send("1280x720", true, 24);
+    r = next_picture(p, 1000);
+    ok("projections: a stream of neither's size goes whole at the texture's size", r.got && r.content == 24 && r.w == 1088 && r.h == 480);
+}
+
 int main()
 {
+    {
+        VideoConfig c = config(0);
+        c.avb_stream = "media_transport.avb_streaming.15";
+        bus_up = true;
+        VideoProducer p(c);
+        bus_up = false;
+        p.rejoin_avb();
+        ok("wake drops the old receiver even when the bus is down", joins == 2 && leaves == 1);
+        bus_up = true;
+        p.retry_sources(now_ms());
+        p.retry_sources(now_ms() + 2000);
+        ok("the receiver rejoins once the bus returns", joins == 3 && leaves == 1);
+    }
+    ok("only the two successful joins need cleanup", leaves == 2);
     off();
     parts();
     over_udp();
@@ -375,5 +471,7 @@ int main()
     unseen();
     rtp_idle_flush();
     unsized();
+    layouts();
+    two_projections();
     return failures ? 1 : 0;
 }

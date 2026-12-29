@@ -546,21 +546,17 @@ function tally(count, arm, end) {
     return { fails: count.fails, unknown: count.unknown + 1, why: 'ended with no record' };
 }
 
-/* ---- the restore ---- */
-
-/* / is read-only per /proc/mounts (the last `/` entry is the effective root). */
-function rootIsReadOnly() {
-    try {
-        var lines = fs.readFileSync(PROC_MOUNTS, 'utf8').split('\n');
-        var opts = null;
-        for (var i = 0; i < lines.length; i++) {
-            var p = lines[i].split(' ');
-            if (p[1] === '/') opts = p[3];
-        }
-        if (opts !== null) return /(^|,)ro(,|$)/.test(opts);
-    } catch (e) {}
-    return false;
+function restoreReason(st, kind, crashThreshold, saved) {
+    /* A service with a crash threshold of its own (aapd) is restored at it
+     * when the last patched boot counted saw the service itself crash (also
+     * when the watcher retries a restore the boot step did not finish). */
+    var own = !!st.prev && !!st.prev.own && st.fails > 0;
+    var limit = own && crashThreshold ? Math.min(THRESHOLD[kind], crashThreshold) : THRESHOLD[kind];
+    if (saved && st.fails < limit) return null;
+    return own && crashThreshold ? 'crash' : 'boot';
 }
+
+/* ---- the restore ---- */
 
 function remount(rw, cb) {
     cp.execFile(MOUNT, ['-o', 'remount,' + (rw ? 'rw' : 'ro'), '/'], { timeout: STEP_MS }, function (err) { cb(err); });
@@ -568,7 +564,7 @@ function remount(rw, cb) {
 
 function remountRo(tries, cb) {
     remount(false, function () {
-        if (rootIsReadOnly()) { cb(null); return; }
+        if (lock.rootIsReadOnly(PROC_MOUNTS)) { cb(null); return; }
         if (tries > 1) { setTimeout(function () { remountRo(tries - 1, cb); }, 500); return; }
         cb(new Error('/ is still read-write after remount'));
     });
@@ -749,21 +745,11 @@ var SHOW_PROPS = ['-p', 'InvocationID', '-p', 'ExecMainStartTimestampMonotonic',
     '-p', 'MainPID', '-p', 'ActiveState', '-p', 'Result', '-p', 'ExecMainCode', '-p', 'ExecMainStatus'];
 var parseShow = inmem.parseShow;
 
-/* t.unit's current run: its id (InvocationID, else the main process's start
- * time), main PID, ActiveState, Result, and how its main process ended
- * (ExecMainCode, a CLD_* code, and ExecMainStatus). */
-function probeTarget(t, cb) {
-    cp.execFile(SYSTEMCTL, ['show', t.unit].concat(SHOW_PROPS), { timeout: STEP_MS }, function (err, out) {
-        cb(parseShow((out || '') + ''));
-    });
-}
-
 /* Queries several units in one systemctl show invocation (blocks separated by
  * a blank line in the units' order). */
 function probeTargets(list, cb) {
-    if (list.length === 1) { probeTarget(list[0], function (info) { cb([info]); }); return; }
     cp.execFile(SYSTEMCTL, ['show'].concat(list.map(function (t) { return t.unit; }), SHOW_PROPS), { timeout: STEP_MS }, function (err, out) {
-        var blocks = ((out || '') + '').trim().split(/\n\n+/);
+        var blocks = list.length === 1 ? [out] : (out || '').trim().split(/\n\n+/);
         cb(list.map(function (t, i) { return parseShow(blocks[i] || ''); }));
     });
 }
@@ -907,7 +893,7 @@ function Recovery(opts) {
     };
     this._prove = opts.prove || function (cb) { proveInmem(t, runsTarget, cb); };
     this._defaultProbe = !opts.probe;
-    this._probe = opts.probe || function (cb) { probeTarget(t, cb); };
+    this._probe = opts.probe || function (cb) { probeTargets([t], function (infos) { cb(infos[0]); }); };
     this._systemState = opts.systemState || realSystemState;
     this._start = opts.start || function (cb) { startTarget(t, cb); };
     this._freeRelays = opts.freeRelays || function (cb) { freeInputRelays(t, cb); };
@@ -1018,12 +1004,14 @@ Recovery.prototype._stateUnlock = function () {
     if (readText(file) === String(process.pid)) { try { fs.unlinkSync(file); } catch (e) {} }
 };
 
+Recovery.prototype._readState = function () { return fs.readFileSync(this.statePath, 'utf8'); };
+
 /* read: the state file was read, or there is none. */
 Recovery.prototype._load = function () {
     this._stateLock();
     var read = false;
     try {
-        var st = JSON.parse(fs.readFileSync(this.statePath, 'utf8'));
+        var st = JSON.parse(this._readState());
         /* A state without unknown is 0.8.1's or older, counted by other
          * rules: its counts start again. */
         var legacy = !!st && typeof st === 'object' && !('unknown' in st);
@@ -1033,23 +1021,28 @@ Recovery.prototype._load = function () {
     return { fails: 0, unknown: 0, arm: null, prev: null, starts: null, ended: null, log: [], read: read };
 };
 
+Recovery.prototype._writeState = function (tmp, data) {
+    var dir = path.dirname(this.statePath);
+    try { fs.mkdirSync(dir, 0o755); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+    var fd = fs.openSync(tmp, 'w', 0o644);
+    try {
+        fs.writeFileSync(fd, data);
+        fs.fsyncSync(fd);
+    } finally { fs.closeSync(fd); }
+    fs.renameSync(tmp, this.statePath);
+    try { fsyncPath(dir); } catch (e) { this._log('could not sync ' + dir + ': ' + e.message); }
+};
+
 /* Persist state atomically with full fsync durability on file and parent
  * directory. quiet: no line for it. false on error. */
 Recovery.prototype._save = function (st, quiet) {
     this._stateLock();
     /* The boot step, the watcher and patchd each write it: a temporary
      * file of each process's own, so no write lands in another's. */
-    var dir = path.dirname(this.statePath), tmp = this.statePath + '.tmp.' + process.pid, log = (st.log || []).slice(-LOG_MAX);
+    var tmp = this.statePath + '.tmp.' + process.pid, log = (st.log || []).slice(-LOG_MAX);
     function write(entries) {
-        var fd;
-        try { fs.mkdirSync(dir, 0o755); } catch (e) { if (e.code !== 'EEXIST') throw e; }
-        fd = fs.openSync(tmp, 'w', 0o644);
-        try {
-            fs.writeFileSync(fd, JSON.stringify({ fails: st.fails || 0, unknown: st.unknown || 0, arm: st.arm || null, prev: st.prev || null, starts: st.starts || null, ended: st.ended || null,
-                log: entries }) + '\n');
-            fs.fsyncSync(fd);
-        } finally { fs.closeSync(fd); }
-        fs.renameSync(tmp, this.statePath);
+        this._writeState(tmp, JSON.stringify({ fails: st.fails || 0, unknown: st.unknown || 0, arm: st.arm || null, prev: st.prev || null, starts: st.starts || null, ended: st.ended || null,
+            log: entries }) + '\n');
     }
     try {
         try { write.call(this, log); } catch (e) {
@@ -1065,7 +1058,6 @@ Recovery.prototype._save = function (st, quiet) {
         this._saveError = e.code;
         return false;
     }
-    try { fsyncPath(dir); } catch (e) { this._log('could not sync ' + dir + ': ' + e.message); }
     return true;
 };
 
@@ -1191,9 +1183,8 @@ Recovery.prototype._decide = function (cb) {
         /* An enabled plan takes the original back by its SHA-256 (adopt);
          * a record still to plan keeps the arguments it holds; without
          * either the patch is recorded as one to plan. */
-        var drec = record.current(t.target);
         if (!prior || (prior.enabled === true && !prior.planSha256 && prior.needsPlan !== true)) {
-            try { inmem.planFailed(t.name, t.planArgs(drec), 'a patch in ' + t.name + '\'s files was put back as they ship at the start; planned again'); }
+            try { inmem.planFailed(t.name, t.planArgs(record.current(t.target)), 'a patch in ' + t.name + '\'s files was put back as they ship at the start; planned again'); }
             catch (e) { this._log(t.name + ': recording the patch to plan failed: ' + e.message); }
         }
         this._putBack = true;
@@ -1213,12 +1204,8 @@ Recovery.prototype._decide = function (cb) {
     }
     else if (inMem && !st.arm.inmem) { st.arm.inmem = true; dirty = true; }
     var saved = dirty ? this._save(st) : st.read;
-    /* A service with a crash threshold of its own (aapd) is restored at it
-     * when the last patched boot counted saw the service itself crash (also
-     * when the watcher retries a restore the boot step did not finish). */
-    var own = !!st.prev && !!st.prev.own && st.fails > 0;
-    var limit = own && t.crashThreshold ? Math.min(THRESHOLD[kind], t.crashThreshold) : THRESHOLD[kind];
-    if (saved && st.fails < limit) {
+    var why = restoreReason(st, kind, t.crashThreshold, saved);
+    if (!why) {
         /* In memory: the start is armed only now, once its record is saved. */
         var a = inMem ? this._arm(t.name) : null;
         if (a && !a.armed) this._log(t.name + ': not armed (' + a.why + '); it starts stock');
@@ -1228,7 +1215,7 @@ Recovery.prototype._decide = function (cb) {
     }
     /* why: 'crash' for a service its own crash restores (aapd), else
      * 'boot' (failed head-unit starts). */
-    this._restoreWith(st.fails, saved, cb, undefined, own && t.crashThreshold ? 'crash' : 'boot');
+    this._restoreWith(st.fails, saved, cb, undefined, why);
 };
 
 /* Restore at the threshold, (saved false) because the count could not be
@@ -1271,15 +1258,11 @@ Recovery.prototype._restoreWith = function (fails, saved, cb, refused, why) {
 Recovery.prototype.resetCount = function () {
     var st = this._load();
     if (st.fails || st.unknown) note(st, this.bootId, this.target.name + ': a new patch; failed ' + st.fails + ' and no record ' + st.unknown + ' set to 0');
-    st.fails = 0;
-    st.unknown = 0;
-    st.arm = null;
-    this._crashes = 0;
-    this._save(st);
+    this._clear(null, st);
 };
 
-Recovery.prototype._clear = function (what) {
-    var st = this._load();
+Recovery.prototype._clear = function (what, st) {
+    if (!st) st = this._load();
     if (what) note(st, this.bootId, what);
     st.fails = 0;
     st.unknown = 0;
@@ -1347,9 +1330,8 @@ Recovery.prototype._onProbe = function (info, now, cb) {
     self._systemState(function (sys) {
         /* An end while the head unit shuts down, its mark already written, is no crash. */
         if (sys === 'stopping' || markOf(self.target, self.bootId)) { self._busy = false; cb({ action: 'watch' }); return; }
-        if (killed) { self._onKill(info, cb); return; }
-        if (exited) { self._onExit(info, cb); return; }
-        self._onCrash(info, cb);
+        if (ended) self._onCrash(info, cb);
+        else self._onExit(info, killed, cb);
     });
 };
 
@@ -1438,13 +1420,12 @@ Recovery.prototype._trial = function (now, st) {
     if (now < this._proveAt) return true;
     if (!this._runsTarget()) return false;
     this.restoring = true;
-    this._prove(function (err, wrote, roErr) {
+    this._prove(function (err, wrote) {
         self.restoring = false;
         if (err) {
             self._proveAt = self._now() + PROVE_RETRY_MS;
             self._log(t.name + ' ran its patch healthy; recording it proven failed: ' + err.message + '; trying again in ' + PROVE_RETRY_MS / 1000 + ' s');
         } else if (wrote) self._log(t.name + ' ran its patch healthy: the patch is recorded proven');
-        if (roErr) self._log(roErr.message + ': / stays read-write until the next head-unit start');
         self._restored.splice(0).forEach(function (f) { f(); });
     });
     return true;
@@ -1504,24 +1485,14 @@ Recovery.prototype._onCrash = function (info, cb) {
     this._restoreWith(total, saved, function (r) { next({ fails: total, restore: r.action }); }, undefined, t.crashThreshold ? 'crash' : 'boot');
 };
 
-/* A SIGKILL that was not patchd's (the OOM killer, a shell): the service is
- * started again where recmgr loaded its entry (without it, recmgr restarts
- * the head unit for the exit). */
-Recovery.prototype._onKill = function (info, cb) {
-    this._log(this.target.name + ' (run ' + info.run + ') was killed');
+/* After an external SIGKILL or a clean exit of a service that must stay
+ * up, restart it only where recmgr loaded its entry. Otherwise recmgr
+ * restarts the head unit for the exit. */
+Recovery.prototype._onExit = function (info, killed, cb) {
+    this._log(this.target.name + ' (run ' + info.run + ') ' + (killed ? 'was killed' : 'exited'));
     if (this._recmgrLoaded(this.target.name)) this._scheduleStart();
     this._busy = false;
-    cb({ action: 'killed' });
-};
-
-/* A clean exit of a service that must not stay down (aapd): started again
- * where recmgr loaded its entry (without it, recmgr restarts the head
- * unit for the exit). */
-Recovery.prototype._onExit = function (info, cb) {
-    this._log(this.target.name + ' (run ' + info.run + ') exited');
-    if (this._recmgrLoaded(this.target.name)) this._scheduleStart();
-    this._busy = false;
-    cb({ action: 'exited' });
+    cb({ action: killed ? 'killed' : 'exited' });
 };
 
 Recovery.prototype._startsThisBoot = function () {
@@ -1611,7 +1582,7 @@ Recovery.prototype.onShutdown = function (cb) {
 };
 
 module.exports = {
-    Recovery: Recovery, tally: tally, parseShow: parseShow, probeTargets: probeTargets, targets: targets, TARGETS: TARGETS, THRESHOLD: THRESHOLD, CRASH_THRESHOLD: CRASH_THRESHOLD,
+    Recovery: Recovery, tally: tally, restoreReason: restoreReason, parseShow: parseShow, probeTargets: probeTargets, targets: targets, TARGETS: TARGETS, THRESHOLD: THRESHOLD, CRASH_THRESHOLD: CRASH_THRESHOLD,
     RESTORE_BOUND_MS: RESTORE_BOUND_MS, BOOT_BOUND_MS: BOOT_BOUND_MS, BOOT_EXIT_MS: BOOT_EXIT_MS, CLOCK_WAIT_MS: CLOCK_WAIT_MS, CLOCK_FLOOR_MS: CLOCK_FLOOR_MS,
     restoreTarget: restoreTarget, repairModes: repairModes, freeInputRelays: freeInputRelays, serviceIds: serviceIds, AA_RELAYS_MS: AA_RELAYS_MS,
     PROVE_RETRY_MS: PROVE_RETRY_MS,
@@ -1644,6 +1615,9 @@ function runBoot(name) {
     }
     rec = new Recovery({ target: t, bootStep: true, restore: function (fails, cb, why) { restoreTarget(t, true, fails, cb, BOOT_LOCK_WAIT_MS, why); },
         repairModes: function (cb) { repairModes(t, BOOT_LOCK_WAIT_MS, cb); } });
+    /* startBoot can launch the remount before it returns. A stop from
+     * that point on must wait until the restore has finished. */
+    process.on('SIGTERM', function () { rec.whenRestored(exitBoot); });
     rec._bootMtimes = mtimes;
     function done(r) {
         log(t.name + ' boot check: ' + r.action + (r.patch ? ' (' + r.patch + ' patch, ' + r.fails + ' failed)' : '') +
@@ -1677,8 +1651,6 @@ function runBoot(name) {
             }, BOOT_CODING_WAIT_MS, BOOT_PLAN_MS);
         });
     });
-    /* A stop mid-restore lets the restore finish (it exits then). */
-    process.on('SIGTERM', function () { rec.whenRestored(exitBoot); });
 }
 
 /* A patch in memory whose plan is still to be made (inmem.js planFailed: a
@@ -1715,10 +1687,12 @@ function retryPlan(name, cb, waitMs, planMs, anyCoding, counter) {
             if (err) {
                 log(name + ': planning failed again: ' + err.message + '; ' + name + ' runs as it ships');
                 if (err.refused) { try { inmem.remove(name); } catch (e) {} }
-                else { try { inmem.planFailed(name, cur.args || [], err.message); } catch (e) {} }
+                else { try { inmem.planFailed(name, cur.args || [], err.message, true, cur.previousPlanSha256); } catch (e) {} }
             } else {
                 log(name + ': in-memory patch planned (' + r.edits.join(', ') + ')');
-                (counter || new Recovery({ target: TARGETS[name] })).resetCount();
+                /* Late coding can rebuild the very plan whose last boot
+                 * still has to be counted. */
+                if (r.planSha256 !== cur.previousPlanSha256) (counter || new Recovery({ target: TARGETS[name] })).resetCount();
             }
             cb(!err);
         });
@@ -1737,15 +1711,15 @@ function codingMoved(name, cb) {
     function usable(r) { return !!r && r.enabled === true && !r.needsPlan && inmem.describes(name, r); }
     var rec = inmem.readRecord(name);
     if (!usable(rec)) { cb(false); return; }
-    var coding = require('./coding.js'), was = typeof rec.coding === 'number' ? rec.coding : 7;
+    var coding = require('./coding.js'), wasName = coding.plannedFor(rec);
     coding.settled(undefined, function (cd) {
         var cur = inmem.readRecord(name);
-        if (cd.err || coding.NUMBER[cd.kombi] === was || !usable(cur) || cur.planSha256 !== rec.planSha256) { cb(false); return; }
-        var wasName = Object.keys(coding.NUMBER).filter(function (n) { return coding.NUMBER[n] === was; })[0] || 'KI_KOMBI_VARIANT ' + was;
+        if ((cd.err ? headUnit.generation() !== 8 : cd.kombi === wasName) || !usable(cur) || cur.planSha256 !== rec.planSha256) { cb(false); return; }
+        if (cd.err) cd = { kombi: 'unreadable' };
         log(name + ': the patch was planned for ' + wasName + ' and the car reads ' + cd.kombi + ': planned again for it');
         try {
             inmem.disarm(name);
-            inmem.planFailed(name, rec.args || [], 'planned for ' + wasName + ', the car reads ' + cd.kombi);
+            inmem.planFailed(name, rec.args || [], 'planned for ' + wasName + ', the car reads ' + cd.kombi, false, cur.planSha256);
         } catch (e) { log(name + ': ' + e.message); cb(false); return; }
         cb(true);
     });

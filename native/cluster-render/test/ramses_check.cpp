@@ -18,7 +18,7 @@
  * the service sets): loaded as the panel's scene through the compositor,
  * every edit kind read back from the library, the needle turned at 30 edits
  * a second, the sequences played, skipped and played again, unpublished for the HUD's shared scene id, loaded again with every kept
- * edit, replaced in place by a second file, dropped with the resources its
+ * edit, replaced by a second file, dropped with the resources its
  * loads made; a file of another scene id refused.
  * Run by `make test-ramses ROOTFS=<dir>`;
  * built with CRS_RAMSES27 against iDrive 8's RAMSES 27 (graph_ramses27.h),
@@ -40,6 +40,8 @@
 #include "../src/curves.h"
 #include "fake_port.h"
 #include "log.h"
+#include "test_dir.h"
+#include "test_ok.h"
 #ifdef CRS_RAMSES27
 #include "../src/graph_ramses27.h"
 #include "ramses-client-api/RamsesClient.h"
@@ -52,14 +54,6 @@
 #endif
 
 using namespace crs;
-
-static int failures;
-
-static void ok(const char *name, bool cond)
-{
-    std::printf("%-4s %s\n", cond ? "ok" : "FAIL", name);
-    if (!cond) failures++;
-}
 
 static const char *const kBars = R"(#version 100
 precision mediump float;
@@ -290,10 +284,10 @@ static bool gauge_edited(ramses::RamsesClient &client, float turn)
     const bool read = ok_status(pivot->getRotation(rx, ry, rz)) && ok_status(level->getValue(v)) &&
                       ok_status(needle->getAppearance()->getEffect().findUniformInput("u_color", color)) &&
                       ok_status(needle->getAppearance()->getInputValueVector4f(color, r, g, b, a));
-    std::printf("     rotation %g, level %g, colour %g %g %g, quad %s, viewport %ux%u, glow %s\n", rz, v, r, g, b,
+    std::printf("     rotation %g, level %g, colour %g %g %g %g, quad %s, viewport %ux%u, glow %s\n", rz, v, r, g, b, a,
                 quad->getVisibility() ? "shown" : "hidden", cam->getViewportWidth(), cam->getViewportHeight(),
                 glow->isEnabled() ? "on" : "off");
-    return read && rz == turn && v == 0.75f && r == 1 && g == 0 && !quad->getVisibility() &&
+    return read && rz == turn && v == 0.75f && r == 1 && g == 0 && b == 0 && a == 1 && !quad->getVisibility() &&
            cam->getViewportWidth() == 960 && cam->getViewportHeight() == 360 && !glow->isEnabled();
 }
 
@@ -372,9 +366,8 @@ static MeshData cube_mesh()
             for (int c = 0; c < 3; c++) {
                 d.position.push_back(N[c] + sa * a[c] + sb * b[c]);
                 d.normal.push_back(N[c]);
-                d.texcoord.push_back(c == 2 ? 0.0f : (c ? sb : sa) * 0.5f + 0.5f);
             }
-            d.texcoord.pop_back();
+            d.texcoord.insert(d.texcoord.end(), {sa * 0.5f + 0.5f, sb * 0.5f + 0.5f});
             d.color.insert(d.color.end(), {1.0f, 0.5f, 0.0f, 1.0f});
         }
         for (uint16_t k : {0, 1, 2, 2, 1, 3})
@@ -651,8 +644,11 @@ static void backend(Gpu &gpu)
         made = played.back() && g->show(dials.back(), true);
     }
     made = made && g->flush(10);
+    ok("animations: all 16 dials shown with 1,009 keys each", made);
+    if (!made)
+        return;
     g->take_animation_bytes();
-    int needle = played.empty() ? 0 : played[0];
+    int needle = played[0];
     const auto t0 = std::chrono::steady_clock::now();
     for (int k = 0; k < 50 && made; k++) {
         Animation n = keyed(Animated::Rotate, 1, {0, 100}, {(float)k, (float)k + 1.0f});
@@ -736,15 +732,14 @@ static void backend(Gpu &gpu)
             moves += at == needle_at;
             needle_at = at;
         }
-        while (g->animations_due() && made) {
+        for (size_t k = 0; k < dials.size() && made && within && g->animations_due(); k++) {
             made = g->flush(15);
             const uint64_t b = g->take_animation_bytes();
             within = within && b >= one && b < 2 * one;
             moves++;
         }
-        g->key_allowance(UINT64_MAX);
         ok("animations: past the threshold within the allowance, the dials moved to a new system a dial a flush, starts kept",
-           made && within && moves >= (int)dials.size() - 1 && read_kept &&
+           made && within && !g->animations_due() && moves >= (int)dials.size() - 1 && read_kept &&
                g->read_animation(played[5], &kept_after) && kept_after == kept_before);
         ok("animations: the scene described whole once they moved", described("check"));
     }
@@ -1409,8 +1404,8 @@ int main()
     ok("text: the data buffers' element types as declared: each attribute takes its own",
        data_types(client));
     /* Saved before any target has the panel's scene id. */
-    const std::string dir = "/tmp/crs-ramses-check-" + std::to_string(getpid());
-    mkdir(dir.c_str(), 0755);
+    TestDir fixture;
+    const std::string dir = fixture.path();
     const std::string gauge = dir + "/gauge.ramses", gauge_res = dir + "/gauge.ramres";
     const std::string other = dir + "/other.ramses", other_res = dir + "/other.ramres";
     const std::string gauge2 = dir + "/gauge2.ramses", gauge2_res = dir + "/gauge2.ramres";
@@ -1520,10 +1515,16 @@ int main()
                         comp.state(fx, &reason) == LayerState::Shown);
     const std::string s = video->stats();
     std::printf("     video: %s\n", s.c_str());
-    ok("whole, partial and packed writes all went", s.find(" 0 whole") == std::string::npos &&
-                                                       s.find(" 0 partial") == std::string::npos &&
-                                                       s.find(" 0 packed") == std::string::npos &&
-                                                       s.find(" 0 failed") != std::string::npos);
+    auto positive = [&s](const char *name) {
+        const size_t at = s.find(name);
+        if (at == std::string::npos)
+            return false;
+        const size_t comma = s.rfind(", ", at);
+        char *end = nullptr;
+        return comma != std::string::npos && std::strtol(s.c_str() + comma + 2, &end, 10) > 0 && end == s.c_str() + at;
+    };
+    ok("whole, partial and packed writes all went",
+       positive(" whole,") && positive(" partial,") && positive(" packed,") && s.find(" 0 failed") != std::string::npos);
 
     LayerParams xp;
     xp.klass = Klass::Alert;
@@ -1586,7 +1587,8 @@ int main()
     const bool parted = comp.add_part(5, box, 1, kLitVs, kLitFs, PartLook(), 0, &err) &&
                         comp.geometry(5, box, 1, cube_mesh(), now, &err);
     const float orange[4] = {1, 0.45f, 0, 1};
-    ml->set_uniform(1, "u_color", orange, 4);
+    Uniforms *u = ml->uniforms_of(1);
+    ok("set the mesh colour", u && u->set("u_color", orange, 4));
     Pose tilt;
     tilt.r[0] = 25;
     ml->set_pose(1, tilt);
@@ -1659,7 +1661,8 @@ int main()
        uniforms.size() == 12 && gpu.types().sampler2d == gpu.types().sampler_cube && datas.size() == 5 && !uniforms.count(0) && !datas.count(0));
     ok("the two kinds of animation system and the sequence learned, each different: sequences can be played",
        gpu.types().system && gpu.types().realtime && gpu.types().sequence &&
-           gpu.types().system != gpu.types().realtime && gpu.sequences());
+           gpu.types().system != gpu.types().realtime && gpu.types().sequence != gpu.types().system &&
+           gpu.types().sequence != gpu.types().realtime && gpu.sequences());
     for (int i = 0; i <= 30; i++) {
         ed->add("--rotate ^needle_pivot$=0,0," + std::to_string(i * 3));
         run(33);
@@ -1698,8 +1701,8 @@ int main()
                     mid, ending, end, kept, again);
         ok("the file's animation sequence: played, skipped to its end within 250 ms, left at its end by another "
            "skip, played again from its start, an unknown one reported; the scene still described",
-           mid > 0 && mid < 10 && ending >= 7.5f && ending < 10 && end == 10 && kept == 10 && again < mid &&
-               unknown.size() == 1 &&
+           mid > 0 && mid < 10 && ending >= 7.5f && ending < 10 && end == 10 && kept == 10 &&
+               again >= 0 && again < mid && unknown.size() == 1 &&
                unknown[0].reason.find("no animation sequence nowhere") != std::string::npos && described("gauge"));
     }
     /* A sequence of a system without a clock of its own: its time set by
@@ -1735,8 +1738,8 @@ int main()
                     mid, end, (unsigned long long)at_end, again, skipped, rest, settled_end);
         ok("a sequence the service sets the time of: played on its ticks, held at its end, played again from its "
            "start, skipped to its end, another skipped to its end with nothing playing; the scene still described",
-           mid > 2 && mid < 8 && end == 10 && at_end >= 601000 && again < mid && skipped == 10 && read_rest &&
-               rest == 0 && read_end && settled_end == 10 && described("gauge"));
+           mid > 2 && mid < 8 && end == 10 && at_end >= 601000 && again >= 0 && again < mid && skipped == 10 &&
+               read_rest && rest == 0 && read_end && settled_end == 10 && described("gauge"));
     }
 
     /* Published again: the HUD (the panel's scene id) shown while the HMI holds the panel. */
@@ -1763,8 +1766,8 @@ int main()
     ed->add("--rotate ^needle_pivot$=0,0,60\n--uniform ^needle$:u_color=1,0,0,1\n--set level=0.75\n"
             "--hide ^quad$\n--viewport ^main_cam$=0,0,960,360\n--pass-off ^glow_pass$");
     run(500);
-    ok("another file in place: loaded and edited, the slot not asked for again, no resource more",
-       comp.state(sc, &reason) == LayerState::Shown && gauge_edited(client, 60) && port.requests == requests &&
+    ok("another file: requested again, loaded and edited, no resource more",
+       comp.state(sc, &reason) == LayerState::Shown && gauge_edited(client, 60) && port.requests == requests + 1 &&
            resource_count(client, gpu.types().resource) == resources);
 
     /* Layers over the file: a video and an effect drawn in its scene, in
@@ -1800,7 +1803,6 @@ int main()
        comp.state(sc, &reason) == LayerState::Shown && comp.state(hosted, &reason) == LayerState::Shown &&
            comp.state(edge, &reason) == LayerState::Shown && lp0 && lp0->getRenderOrder() == 2 &&
            gauge_edited(client, 30));
-#ifndef CRS_RAMSES27
     /* A value over the file: made in its scene, the effect's u_level
      * linked to it. */
     const float over_level = 0.5f;
@@ -1812,7 +1814,6 @@ int main()
        over_linked && comp.linked(8, edge, 0, "u_level") && comp.state(edge, &reason) == LayerState::Shown);
     if (!over_linked)
         std::printf("     %s\n", err.c_str());
-#endif
     comp.remove_owner(8);
     run(500);
     ok("the layers gone, the file stays", comp.state(sc, &reason) == LayerState::Shown && client.findObjectByName("gauge"));
@@ -1832,8 +1833,6 @@ int main()
            !client.findObjectByName("gauge"));
     comp.remove_owner(6);
     run(500);
-    const int removed = std::system(("rm -rf " + dir).c_str());
-    (void)removed;
 #endif
     ok("nothing logged as an error", cld::log_errors == 0);
     framework.disconnect();

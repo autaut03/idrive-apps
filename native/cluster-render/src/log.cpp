@@ -26,6 +26,7 @@ const char *log_name = "cluster-demo";
 
 static int open_file(const char *path, int flags, mode_t mode) { return open(path, flags, mode); }
 LogFileCalls log_file_calls = {open_file, ::write, ::rename};
+int64_t (*log_file_clock)() = now_ms;
 
 namespace {
 const size_t BACKLOG = 60;
@@ -57,9 +58,9 @@ void warn_file_fail(const std::string &path, const char *what, int err)
 }
 
 /* Writes lines to path, rotating to path.1 before any line that would pass
- * max_bytes. Opens and closes the file per flush batch so no descriptor stays
- * open across shutdown read-only remounts. Sets *disable on non-droppable
- * errors; returns whether at least the last line was written. */
+ * max_bytes. Close after each group so an idle writer holds no descriptor
+ * across a read-only remount at shutdown. Returns true if any group was
+ * written and no error disabled logging. */
 bool write_batch(const std::string &path, size_t max_bytes, const std::vector<std::string> &batch, bool *disable)
 {
     *disable = false;
@@ -144,6 +145,11 @@ struct FileWriter {
     std::deque<std::string> queue;
     std::atomic<bool> active_{false};
     std::thread thread;
+    /* The byte budget (kLogFileBytesPerS, kLogFileBurst) and what it left
+     * out since the file last took a line. */
+    double budget = kLogFileBurst;
+    int64_t budget_ms = -1;
+    uint64_t left_lines = 0, left_bytes = 0;
 
     ~FileWriter()
     {
@@ -172,8 +178,34 @@ struct FileWriter {
             std::lock_guard<std::mutex> lock(mu);
             if (!on || stopping)
                 return;
-            if (queue.size() < FILE_QUEUE_MAX)
-                queue.push_back(std::move(line));
+            const int64_t t = log_file_clock();
+            if (budget_ms >= 0 && t > budget_ms)
+                budget = std::min((double)kLogFileBurst, budget + (double)(t - budget_ms) * kLogFileBytesPerS / 1000.0);
+            budget_ms = t;
+            std::string note;
+            if (left_lines) {
+                char left[200];
+                std::snprintf(left, sizeof left,
+                              "%llu lines (%llu bytes) left out of this file: it takes %zu bytes a second; stderr has "
+                              "them",
+                              (unsigned long long)left_lines, (unsigned long long)left_bytes, kLogFileBytesPerS);
+                note = format_file_line('W', left);
+            }
+            /* After lines were left out, the file takes lines again with
+             * kLogFileResume bytes of budget, so a flood goes in as samples
+             * with one note each, within the budget. */
+            const double need = (double)(note.size() + line.size()) + (left_lines ? (double)kLogFileResume : 0.0);
+            if (need > budget || queue.size() + (note.empty() ? 1 : 2) > FILE_QUEUE_MAX) {
+                left_lines++;
+                left_bytes += line.size();
+                return;
+            }
+            budget -= (double)(note.size() + line.size());
+            if (!note.empty()) {
+                queue.push_back(std::move(note));
+                left_lines = left_bytes = 0;
+            }
+            queue.push_back(std::move(line));
         }
         cv.notify_one();
     }
@@ -190,6 +222,9 @@ struct FileWriter {
             on = !new_path.empty() && !stopping;
             active_.store(on, std::memory_order_release);
             queue.clear();
+            budget = kLogFileBurst;
+            budget_ms = -1;
+            left_lines = left_bytes = 0;
             if (!on)
                 return false;
             cur_path = path;
@@ -221,11 +256,8 @@ struct FileWriter {
             {
                 std::unique_lock<std::mutex> lock(mu);
                 cv.wait(lock, [this] { return stopping || !queue.empty(); });
-                if (queue.empty()) {
-                    if (stopping)
-                        break;
-                    continue;
-                }
+                if (queue.empty())
+                    break;
                 if (!on) {
                     queue.clear();
                     idle_cv.notify_all();

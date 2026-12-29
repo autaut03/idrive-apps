@@ -38,7 +38,8 @@
  *   (Port::take_over), at most once per kTakeOverMs[] step: 1.5 s apart
  *   four times, then 10 s, then every 30 s, the count starting over once
  *   the target has been shown kTakeOverSettleMs, or when it is released
- *   (a hold's only after kTakeOverSettleMs shown). The KOMBI shows ours
+ *   (a hold's only after kTakeOverSettleMs shown; a release for a scene
+ *   file change keeps it). The KOMBI shows ours
  *   when the HMI's map is not mapped again first, a race lost about 30% of
  *   the time (VERIFIED on the car); the HMI maps its content again, parked
  *   behind ours, so it comes back when ours goes.
@@ -121,13 +122,10 @@
  *   and flushes nothing. The scene goes only when another target needs its
  *   scene id: two targets with one scene id cannot both be requested (the
  *   second waits until the first is released), and the second's request
- *   takes the first's scene down before it publishes its own. A scene the
- *   scenes report stale (a scene file came or went) is unpublished: a
- *   requested target that is wanted is released first and asked for again,
- *   one not wanted keeps it until its release (the linger). A requested
- *   target whose scene is outdated (its file replaced) keeps its slot: its
- *   scene is unpublished and published again at once, and the renderer's
- *   subscription is awaited as after a showing (rendering, below).
+ *   takes the first's scene down before it publishes its own. A scene file arriving,
+ *   leaving or being replaced makes the publication stale. A wanted
+ *   target releases its slot and requests the new scene once the release
+ *   settles. An unwanted target keeps its scene through the linger.
  * - Fallback: a target with TargetSpec::fallback_scene_id (the panel) goes
  *   over to the fallback id, logged, until the service restarts, when the
  *   display refuses its scene id as unknown (Refusal::UnknownContent). Its
@@ -209,6 +207,22 @@
  *   slots; a wait on the ladder carries over. A hold the display refuses
  *   for its slot (Refusal::NoSlot) is not asked for again until the service
  *   restarts.
+ * - Hidden slot: the iDrive 7 KOMBI shows an offscreen-buffer slot (the
+ *   map's 0x100) through a node of its own scene that it sets visible
+ *   whenever a content is mapped there, and invisible whenever a content
+ *   it remembers in that slot reports unmapped, even while ours stays
+ *   mapped and shown: a map of the stock HMI's content whose fetch failed
+ *   ends in such an unmap, and the slot shows black from then on while the
+ *   slot table still reports ours in the foreground (VERIFIED in the KOMBI
+ *   firmware; seen on the car after a head-unit boot, when the HMI maps its
+ *   navigation content before that scene is published). So when a content
+ *   not ours is reported unmapped within kHiddenWindowMs of its failed
+ *   fetch, with no completed fetch of it since, a shown take-over target
+ *   (the map) whose slot lists it is unmapped, kept fetched, and mapped
+ *   again once its row is reported unmapped (reshow()): the KOMBI sets the
+ *   node visible again with that map. One failed fetch makes one reshow at
+ *   most. A guide hold following the map is released meanwhile and taken
+ *   up again once the map is shown.
  * - Alternate slot: a target with TargetSpec::alt_slot (the HUD with
  *   hud_slot = auto, holds.h) moves there for the rest of the process, at
  *   alt_width x alt_height and giving way to alt_yield_slots, once the slot
@@ -301,6 +315,8 @@
 
 namespace crs {
 
+constexpr uint64_t kGuideWarning = 0x01000314;
+
 /* Where a target's scene goes: its slot, content class and scene. On
  * iDrive 8 the slot is a DCSM category and the scene goes as the content
  * offered in it (dcsm27_port.h). */
@@ -312,6 +328,7 @@ struct TargetSpec {
     bool scene_files = false;
     uint32_t content_class = 0;
     uint64_t content = 0;   /* iDrive 8 */
+    bool static_focus = false;
     uint64_t scene_id = 0;
     uint32_t width = 0, height = 0;   /* scene size in pixels */
     int linger_ms = 2000;             /* kept mapped this long after the last layer stops wanting it */
@@ -347,7 +364,7 @@ struct TargetSpec {
     uint32_t alt_width = 0, alt_height = 0;
     std::vector<uint64_t> alt_yield_slots;
     /* Its layers write from the HUD's share of the upload budget, and its
-     * evidence never moves the upload cap (compositor.h). The HUD's. */
+     * own failures do not move the upload cap (compositor.h). */
     bool share = false;
 };
 
@@ -385,6 +402,8 @@ public:
     /* Show the target's published scene in its slot. Answered by
      * SlotManager::on_shown or on_refused. */
     virtual void request(const TargetSpec &t) = 0;
+    /* The active layers' choice for an offered iDrive 8 widget. */
+    virtual void set_remember(uint64_t /*content*/, bool /*remember*/) {}
     /* Take it out of its slot. No answer is awaited. */
     virtual void release(const TargetSpec &t) = 0;
     /* The display unmapped t's scene with a lock of its slot: keep it
@@ -450,14 +469,8 @@ public:
     /* The display took t's published scene again (parked or shown): the
      * renderer that subscribed to it at the fetch got it whole. */
     virtual void resent(const TargetSpec &, int64_t) {}
-    /* t's published scene is not the one its content needs any more (a
-     * scene file came or went, compositor.h): the slot manager takes it
-     * down and publishes it again, at once while the target is wanted or
-     * not requested, else once it is released. */
+    /* A scene file arrived, left or changed since publication. */
     virtual bool stale(const TargetSpec &) const { return false; }
-    /* t's published scene is of a file since replaced: published again in
-     * place, the target not released (republish()). */
-    virtual bool outdated(const TargetSpec &) const { return false; }
 };
 
 enum class TargetState { Idle, Acquiring, Parked, Shown, Lingering, Waiting, Unavailable, Loading, Loaded };
@@ -486,6 +499,9 @@ public:
      * waits for its map status, the port asking again meanwhile, and a
      * target the slot table reports unmapped waits to be mapped again. */
     static const int64_t kNotMappedMs = 3000;
+    /* A failed fetch this recent makes the content's unmap hide the slot
+     * (Hidden slot). */
+    static const int64_t kHiddenWindowMs = 60000;
     /* How often the slot manager wakes for a request the display accepted
      * (Port::remind). */
     static const int64_t kRemindMs = 250;
@@ -496,8 +512,8 @@ public:
     static const int64_t kVerdictMs = 1000;
     /* Take-overs of the stock HMI's content: the gap after each, the last
      * for every later one. The count starts over once the target has been
-     * shown kTakeOverSettleMs, or when it is released (not a hold); the
-     * first gap is then the least to the next. */
+     * shown kTakeOverSettleMs, or when it is released (not a hold, nor for
+     * a scene file change); the first gap is then the least to the next. */
     static const int64_t kTakeOverMs[6];
     static const int64_t kTakeOverSettleMs = 10000;
     /* A report of a disabled slot holds its targets' requests this long at
@@ -555,7 +571,8 @@ public:
      * the holds that follow it hold (guide_hold) and lets it give way to the
      * stock pop-ups (yield), and whether any of its layers, visible or
      * not, has preload 1 (Preload, above). */
-    void want(int target, bool wanted, bool contend, bool guide_hold = true, bool yield = true, bool preload = false);
+    void want(int target, bool wanted, bool contend, bool guide_hold = true, bool yield = true, bool preload = false,
+              bool remember = false);
     /* After the compositor's wants: each hold is wanted, contending, exactly
      * while the target it follows is shown and its wanting layers let it
      * hold (none has guide_hold false), one of take_over_contents is mapped
@@ -571,7 +588,8 @@ public:
      * scene is lost (removed, unmapped, parked again behind other content,
      * or released to yield) with the slot not locked, or moves to another
      * slot (TargetSpec::table_slots), more than kHoldLosses times within
-     * kHoldLossMs. */
+     * kHoldLossMs. Giving way to kGuideWarning, including a park before
+     * the table shows it, is not a loss. */
     void follow(int64_t now_ms);
     static const int kHoldLosses = 3;
     static const int64_t kNoMapping = INT64_MIN / 2;
@@ -593,11 +611,21 @@ public:
     void on_parked(uint64_t scene_id, int64_t now_ms);
     void on_refused(uint64_t scene_id, Refusal r, const std::string &why, int64_t now_ms);
     void on_lost(uint64_t scene_id, const std::string &why, int64_t now_ms);
+    /* Another content's fetch failed or completed, or it was unmapped
+     * (iDrive 7, Hidden slot above). */
+    void on_other_fetch_failed(uint64_t content, int64_t now_ms);
+    void on_other_fetched(uint64_t content) { failed_fetch_.erase(content); }
+    void on_other_unmapped(uint64_t content, int64_t now_ms);
     void on_slots(const std::vector<SlotInfo> &slots, int64_t now_ms);
     /* The display may drop what it keeps (heartbeat replies stopped): every
      * kept target released (Kept through a lock), every loaded one released
      * and loaded again on the ladder (Preload). */
     void drop_kept(const char *why, int64_t now_ms);
+    /* Link loss uses drawing on the target that actually went away. */
+    void written(int target, bool frame, int64_t now_ms);
+    void heartbeat_silent(int64_t now_ms);
+    void slept();
+    Drawing lost_drawing() const { return lost_drawing_; }
 
     void tick(int64_t now_ms);
 
@@ -613,6 +641,26 @@ public:
     /* True when the target is requested (Acquiring, Parked, Shown,
      * Lingering): its layers are staged and flushed. */
     bool requested(int target) const { return t_[target].requested; }
+    /* A layer or scene content wants the target (want()). */
+    bool wanted(int target) const { return t_[target].wanted; }
+    /* The display is fetching the target's scene: published for a request
+     * or a load (also while publishing it for one), not yet had. */
+    bool fetching(int target) const
+    {
+        const TargetState st = t_[target].status.state;
+        return preparing_ == target || st == TargetState::Acquiring || st == TargetState::Loading;
+    }
+    /* The display has the target's scene: Shown, Lingering, Parked, or
+     * Loaded with its fetch done. */
+    bool fetched(int target) const;
+    /* The target's last mapping event (our request of it, or the display's
+     * first showing after that, as on_availability logs it) or fetch of its
+     * scene for a preload; kNoMapping: none. */
+    int64_t mapping_ms(int target) const { return std::max(t_[target].mapped_ms, t_[target].load_ms); }
+    /* The display service came back less than kSettleMs ago, or the boot
+     * hold waits for the stock HMI's content (as of the last tick()): no
+     * target is asked for. */
+    bool settling() const { return settling_; }
     /* Its scene is fetched, or being fetched, with no map (Loading,
      * Loaded, or Waiting to be mapped): its layers are staged and flushed. */
     bool loaded(int target) const { return t_[target].loaded; }
@@ -666,6 +714,11 @@ public:
     /* The upload cap and ceiling for incident lines ("cap 5000 ceiling
      * 5500"). Unset: left out. */
     std::function<std::string()> budget_text;
+    /* The display service going away (up false) or coming back (true),
+     * called before anything of it is taken down, so the targets' requests
+     * and mapping events are still as they were (the loss guard,
+     * loss_guard.h). Unset: none. */
+    std::function<void(bool up, int64_t now_ms)> on_display;
     /* The display service went away and a target's loss was logged with
      * it as an INCIDENT ("display service gone"): called once per loss,
      * after those lines. A loss with nothing shown (the car switched off, a
@@ -685,16 +738,19 @@ public:
     void end_alts(const char *why);
 
 private:
+    enum class ParkLoss { None, Pending, Counted };
     struct Target {
         TargetStatus status;
         bool wanted = false, contend = false, guide_hold = true;
         bool yield = true;   /* no wanting layer has yield false (popup_blocks) */
+        bool remember = false;
         bool requested = false;
         bool refused = false;        /* a hold whose slot the display refused: not asked for again */
         bool declined = false;       /* a hold: the target it follows does not let it hold */
         /* The last mapping event (on_availability); kNoMapping: none since
          * the last request, or logged already. */
         int64_t mapped_ms = kNoMapping;
+        int64_t load_ms = kNoMapping;   /* the last load() */
         uint64_t mapped_seq = 0;     /* its order among all targets' mapping events */
         bool first_show = false;     /* requested and not shown since: its showing is a mapping event */
         bool scene = false;          /* published */
@@ -702,6 +758,10 @@ private:
         int64_t scene_ms = 0;        /* when it was published */
         int fresh_retries = 0;       /* fetch failures since, asked again after kFreshRetryMs */
         bool fresh_retry = false;    /* the next request may go kFreshRetryMs after the last */
+        struct Writes {
+            int64_t last_ms = -1, frame_ms = -1, moving_ms = -1;
+            Drawing at_stall = Drawing::None;
+        } writes;
         int64_t shown_ms = 0;        /* the display showed it */
         int64_t check_ms = 0;        /* Checking since */
         /* Its renderer's subscription is read from then on if the console is
@@ -720,8 +780,9 @@ private:
         uint64_t verdict_seq = 0;
         int64_t lost_ms = 0;
         /* The display last removed the shown scene then (-1: not since it
-         * was last shown or released), and fetch failures since, asked
-         * again after kNotReadyRetryMs. */
+         * was last shown or released, a release for a scene file change
+         * aside), and fetch failures since, asked again after
+         * kNotReadyRetryMs. */
         int64_t removed_ms = -1;
         int not_ready = 0;
         /* Waiting on the ladder: the table has since reported the slot
@@ -747,7 +808,7 @@ private:
         /* A hold's losses within kHoldLossMs: when. */
         std::vector<int64_t> losses;
         bool given_up = false;
-        bool lost_parked = false;       /* a hold: parked again, counted as a loss, since last shown */
+        ParkLoss park_loss = ParkLoss::None;
         /* A hold: the box counts as mapped in its slot (follow()), and the
          * last pass that saw it mapped (-1: none). */
         bool boxed = false;
@@ -788,6 +849,11 @@ private:
          * mapped_ms (-1: not reported mapped). */
         bool unmapping = false;
         int64_t still_mapped_ms = -1;
+        /* Unmapped by reshow(): mapped again once its row is reported
+         * unmapped (map status 0, unmapping false), never before; released
+         * and asked for in full when no report says so within
+         * kNotMappedMs. */
+        bool reshow = false;
         /* Alternate slot (above): the reports that move it since then (-1:
          * not now). */
         int64_t alt_since_ms = -1;
@@ -804,6 +870,7 @@ private:
     void set(int i, TargetState s, Holder h, const std::string &reason, int64_t now_ms, int64_t retry_ms = -1);
     /* Incidents (above): the lost line of target i's open incident. */
     void log_incident(int i, TargetState s, Holder h, const std::string &reason);
+    bool prepare_scene(int i, int64_t now_ms, bool preload);
     void acquire(int i, int64_t now_ms);
     /* Kept through a lock instead of released; false: the port cannot. */
     bool keep(int i, int64_t now_ms);
@@ -819,6 +886,10 @@ private:
     /* A mapped target nothing wants unmapped, its fetch kept: Loaded. False,
      * nothing done: the port has lost the fetch. */
     bool unmap(int i, int64_t now_ms);
+    /* A shown target out of its slot and back in (Hidden slot). */
+    void reshow(int i, uint64_t other, int64_t now_ms);
+    /* Unmapped by the port, its scene kept fetched: Loaded. */
+    void to_loaded(int i, int64_t now_ms);
     /* A Loading, Loaded or Waiting loaded target's tick. */
     void tick_loaded(int i, int64_t now_ms, bool *poll_slots);
     /* Loaded targets not wanted that hold target i's scene id are released
@@ -834,9 +905,6 @@ private:
     bool lock_trusted(int i, int64_t now_ms) const;
     void take_down(int i, int64_t now_ms);
     void drop_scene(int i);
-    /* A requested target's scene unpublished and published again, the
-     * target kept requested; refused, it waits on the ladder. */
-    void republish(int i, int64_t now_ms);
     /* The last release of the target's scene id is confirmed by the display
      * and its renderer has unsubscribed, or neither is awaited any longer. */
     bool settled(int i, int64_t now_ms) const;
@@ -945,12 +1013,16 @@ private:
     /* Per slot: when its latest report had it disabled (locked by the
      * display); -1: that report had it enabled. */
     std::map<uint64_t, int64_t> disabled_;
+    /* Contents not ours whose fetch failed: when (Hidden slot). */
+    std::map<uint64_t, int64_t> failed_fetch_;
     uint64_t slots_seq_ = 0;   /* table reports so far */
     int64_t available_since_ms_ = -1;
     /* The boot hold lasts: no table report since the display service came
      * up has had the stock HMI's content mapped, and kBootHoldMs has not
      * passed. */
     bool boot_hold_ = false;
+    bool settling_ = false;   /* settling(), as of the last tick() */
+    int preparing_ = -1;      /* the target acquire() or load() publishes now */
     int64_t reconnect_ms_ = kNoMapping;   /* the last on_renderer_stuck */
     int64_t slot_poll_ms_ = 0;
     std::map<uint64_t, int64_t> released_;   /* scene id -> its release not yet followed by a request */
@@ -962,6 +1034,7 @@ private:
     std::string loss_hint_;
     /* An incident logged as the display service gone (on_display_gone). */
     bool gone_logged_ = false;
+    Drawing lost_drawing_ = Drawing::None;
     uint64_t status_gen_ = 0;
 };
 

@@ -247,7 +247,7 @@ mfxStatus MFXVideoDECODE_DecodeFrameAsync(mfxSession, mfxBitstream *bs, mfxFrame
 mfxStatus MFXVideoVPP_QueryIOSurf(mfxSession, mfxVideoParam *, mfxFrameAllocRequest r[2])
 {
     r[0].NumFrameSuggested = 2;
-    return MFX_ERR_NONE;
+    return fault("VPP_QueryIOSurf", g.gpu_copy);
 }
 
 mfxStatus MFXVideoVPP_Init(mfxSession, mfxVideoParam *par)

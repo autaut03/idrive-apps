@@ -36,16 +36,18 @@ public:
 
     bool start(const Options &o, std::string *err);
     void stop();
+    /* The slowest heartbeat reply since the last call, in ms; -1: none. */
+    int64_t take_slowest_heartbeat_ms();
 
     /* Readable when something is queued; then drain() on the render thread. */
     int fd() const { return wake_[0]; }
     void drain(Dcsm2Port *port, int64_t now_ms);
 
-    void fetch(uint64_t scene) override;
-    void map(uint64_t scene, uint32_t content_class, uint64_t slot) override;
-    void unmap(uint64_t scene) override;
-    void unmap_as(uint64_t client_handle, uint64_t scene) override;
-    void unfetch(uint64_t scene) override;
+    uint16_t fetch(uint64_t scene) override;
+    uint16_t map(uint64_t scene, uint32_t content_class, uint64_t slot) override;
+    uint16_t unmap(uint64_t scene) override;
+    uint16_t unmap_as(uint64_t client_handle, uint64_t scene) override;
+    uint16_t unfetch(uint64_t scene) override;
     void slots() override;
 
 private:
@@ -55,6 +57,7 @@ private:
         bool up = false, ok = false;
         char level = 'I';                   /* Log */
         uint16_t method = 0;                /* Undecoded, Subscription: the event id */
+        uint16_t session = 0;               /* Reply: the SOME/IP session */
         uint32_t status = 0, initial = 0;   /* Undecoded: the length; Subscription: the code */
         std::string text;
         uint64_t scene = 0;

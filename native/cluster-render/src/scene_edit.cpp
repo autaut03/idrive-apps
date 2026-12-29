@@ -7,32 +7,34 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
 #include <iterator>
 
 #include "cluster_render/protocol.h"
 
 namespace crs {
 
-namespace {
-
-/* lo to hi finite numbers separated by commas or spaces, the whole text. */
-bool numbers(const std::string &text, size_t lo, size_t hi, std::vector<float> *out)
+bool numbers(const std::string &text, size_t lo, size_t hi, std::vector<float> *out, NumberList kind)
 {
+    const char *separators = kind == NumberList::Scene ? " ," : kind == NumberList::Field ? " ,\t" : " \t\n\v\f\r";
     out->clear();
     const char *p = text.c_str();
     for (;;) {
-        while (*p == ' ' || *p == ',')
-            p++;
+        p += std::strspn(p, separators);
         if (!*p)
-            return out->size() >= lo;
+            return p == text.data() + text.size() && out->size() >= lo;
         char *end = nullptr;
         const float f = std::strtof(p, &end);
         if (end == p || !std::isfinite(f) || out->size() >= hi)
+            return false;
+        if (kind == NumberList::Uniform && *end && !std::strchr(separators, *end))
             return false;
         out->push_back(f);
         p = end;
     }
 }
+
+namespace {
 
 /* A line for a message: at most 80 characters of it. */
 std::string quoted(const std::string &line)

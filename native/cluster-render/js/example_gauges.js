@@ -212,8 +212,7 @@ function main() {
         }, args.phaseMs));
     };
 
-    cr.on('ready', async () => {
-        if (results.length) return;   /* a reconnect: the client made everything again */
+    cr.once('ready', async () => {
         log('ready: backend ' + cr.backend + ', render_state ' + cr.renderState + ', samplers ' + cr.samplers);
         const s0 = sent, m0 = messages;
         /* setup: assets first, then the layers that sample them */

@@ -7,15 +7,9 @@
 #include <cstdio>
 
 #include "../src/keyframe_wait.h"
+#include "check.h"
 
 using namespace woc;
-
-static int failures;
-static void ok(const char *name, bool cond)
-{
-    std::printf("%-4s %s\n", cond ? "ok" : "FAIL", name);
-    if (!cond) failures++;
-}
 
 int main()
 {
@@ -66,11 +60,28 @@ int main()
         d.sample(t, (uint64_t)t / 10, 0, 4);
     ok("and still none after the stream pauses and resumes", d.wait_ms(40000) == 0);
 
+    /* A map that does not move, joined mid-stream: a frame every 10 s. */
+    KeyframeWait m;
+    uint64_t got = 0;
+    for (int64_t t = 1000; t <= 40000; t += 1000)
+        m.sample(t, got += (t % 10000 == 0 ? 3000 : 0), 0, 0);
+    ok("frames 10 s apart: no wait (it ends at each pause)", m.wait_ms(40000) == 0);
+    ok("but the stall runs from the first one (10 s)", m.stall_ms(40000) == 30000);
+    m.sample(41000, got += 3000, 1, 0);
+    ok("a decoded frame ends the stall", m.stall_ms(41000) == 0);
+    m.sample(42000, got, 1, 0);
+    ok("and a pause starts none", m.stall_ms(50000) == 0);
+    m.sample(43000, got += 3000, 1, 2);
+    m.sample(44000, got += 3000, 1, 2);
+    ok("a keyframe that decodes nothing holds the stall at 0 too", m.stall_ms(50000) == 0);
+    ok("a normal start: no stall", s.stall_ms(3000) == 0);
+    ok("keyframes before the first sample: no stall", d.stall_ms(40000) == 0);
+
     /* Nothing arrives (no stream, or the phone paused it). */
     KeyframeWait q;
     for (int64_t t = 1000; t <= 30000; t += 1000)
         q.sample(t, 0, 0, 0);
-    ok("no stream: no wait", q.wait_ms(30000) == 0);
+    ok("no stream: no wait", q.wait_ms(30000) == 0 && q.stall_ms(30000) == 0);
 
     if (failures) {
         std::printf("%d FAILED\n", failures);

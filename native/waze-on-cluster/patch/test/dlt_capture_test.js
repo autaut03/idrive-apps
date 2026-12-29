@@ -5,7 +5,7 @@ var assert = require('assert'), fs = require('fs');
 var net = require('net'), path = require('path'), cp = require('child_process');
 var dir = require('./tmp.js').dir();
 var helper = path.join(__dirname, '..', 'dlt_capture.js');
-var children = [], sockets = [], modes = [], levels = [], reqs = [], behavior = 'ok', tcp, level = 4;
+var children = [], modes = [], levels = [], reqs = [], behavior = 'ok', level = 4;
 var env = Object.assign({}, process.env, {
     WOC_CAPTURE_DIR: path.join(dir, 'capture'), WOC_DLT_SOCKET: path.join(dir, 'ctrl'),
     WOC_TRACE_DIR: dir, WOC_CAPTURE_MS: '400',
@@ -31,9 +31,6 @@ function spawn(args) {
     child.stderr.on('data', function(d) { text += d; });
     child.result = new Promise(function (resolve) { child.on('exit', function (code, sig) { resolve({code:code, signal:sig, text:text}); }); });
     return child;
-}
-function trace(mode) {
-    fs.writeFileSync(path.join(dir, '12_dltd.idlt'), mode === 0 ? '2026/10/26 12:00:00 1 Tracing OFF: Switched to log mode off state \n' : '2026/10/26 12:00:00 1 Tracing ON: Switched to buffer state for socket connections \n');
 }
 // Replaces every iDLT file of the trace directory with the given ones.
 function records(files) {
@@ -74,28 +71,8 @@ async function refusedFrom(files, pattern, what) {
     assert(pattern.test(state().error), what + ': ' + state().error);
     assert.deepStrictEqual(reqs.slice(from).filter(function (r) { return r !== 'get'; }), [], what);
 }
-function netState(open) {fs.writeFileSync(path.join(env.WOC_DLT_PROC,'net','tcp'),open ? '0: 0100007F:'+Number(env.WOC_DLT_PORT).toString(16)+' 00000000:0000 0A\n' : 'sl local_address rem_address st\n');}
-async function openTCP() {
-    if (tcp) return;
-    tcp = net.createServer(function(c) { sockets.push(c); c.on('error', function() {}); c.on('data', function() {}); });
-    await listen(tcp, {host:'127.0.0.1', port:Number(env.WOC_DLT_PORT)});
-    netState(true);
-}
-async function closeTCP() {
-    if (!tcp) return;
-    netState(false);
-    sockets.forEach(function(c) { c.destroy(); }); sockets = [];
-    var old = tcp; tcp = null;
-    await new Promise(function(r) { old.close(r); });
-}
 (async function() {
-    fs.mkdirSync(env.WOC_DLT_PROC);fs.mkdirSync(path.join(env.WOC_DLT_PROC,'9'));
-    fs.writeFileSync(path.join(env.WOC_DLT_PROC,'9','comm'),'dlt-daemon\n');
-    fs.mkdirSync(path.join(env.WOC_DLT_PROC,'9','fd'));
-    var clientFD=path.join(env.WOC_DLT_PROC,'9','fd','10');
-    fs.symlinkSync('/run/dlt-files/dltpipes/dlt99',clientFD);
-    var reserve = net.createServer(); await listen(reserve, {host:'127.0.0.1',port:0});
-    env.WOC_DLT_PORT = String(reserve.address().port);fs.mkdirSync(path.join(env.WOC_DLT_PROC,'net'));netState(false); await new Promise(function(r) { reserve.close(r); });
+    var { clientFD, openTCP, closeTCP, trace, open } = await require('./fake_dlt.js').listener(env, true);
     var ctrl = net.createServer(function(c) {
         var buf = Buffer.alloc(0);
         c.on('error', function() {});
@@ -113,14 +90,14 @@ async function closeTCP() {
                 assert.strictEqual(req.slice(0,26).toString('hex'), '3500001f4d47485300000000160141505000434f4e0011000000');
                 assert.strictEqual(req.slice(27).toString(), 'remo');
                 reqs.push('level ' + req[26]); levels.push(req[26]);
-                if (behavior === 'hang' || (behavior === 'restore-hang' && req[26] !== 4)) return;
+                if (behavior === 'hang') return;
                 var refuse = behavior === 'reject' || (behavior === 'restore-level-reject' && req[26] !== 4);
                 if (!refuse) level = req[26];
                 reply = '3500001b4d47485300000000260141505000434f4e00110000000' + (refuse ? '1' : '0');
             } else {
                 assert.strictEqual(req.slice(0,26).toString('hex'), '3500001b4d47485300000000160141505000434f4e00130f0000');
                 var mode = req[26]; modes.push(mode); reqs.push('mode ' + mode);
-                if (behavior === 'hang' || (behavior === 'restore-hang' && mode !== 1)) return;
+                if (behavior === 'hang') return;
                 if (behavior !== 'reject') {
                     if (mode === 1) await openTCP(); else { await closeTCP(); trace(mode); }
                 }
@@ -169,7 +146,7 @@ async function closeTCP() {
     daemon.kill('SIGKILL'); await daemon.result;
     assert.strictEqual(state().owned,true);
     var cleanup = spawn(['restore']); assert.strictEqual((await cleanup.result).code,0);
-    assert.strictEqual(state().owned,false); assert.strictEqual(tcp,null);
+    assert.strictEqual(state().owned,false); assert.strictEqual(open(), false);
     console.log('ok independent ExecStopPost restores owned lease after SIGKILL');
     before=modes.length; cleanup=spawn(['restore']); assert.strictEqual((await cleanup.result).code,0);
     assert.strictEqual(modes.length,before,'no owned lease means no restore command');
@@ -248,7 +225,6 @@ async function closeTCP() {
     cleanup = spawn(['restore']); assert.strictEqual((await cleanup.result).code, 0);
     assert.strictEqual(state().owned, false); assert.strictEqual(level, 0); assert.strictEqual(modes[modes.length-1], 0);
     console.log('ok ExecStopPost restores the default log level after SIGKILL');
-    daemon.kill('SIGTERM'); await daemon.result;
     await new Promise(function(r) { ctrl.close(r); }); await closeTCP();
     console.log('DLT capture lifecycle passed');
 })().catch(function(err) { console.error(err.stack); process.exitCode=1; }).then(function() {

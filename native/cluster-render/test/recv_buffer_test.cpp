@@ -13,34 +13,35 @@
 
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
 #include "../src/recv_buffer.h"
 #include "cluster_render/protocol.h"
+#include "test_ok.h"
 
 using crs::RecvBuffer;
-
-static int failures;
-
-static void ok(const char *name, bool cond)
-{
-    std::printf("%-4s %s\n", cond ? "ok" : "FAIL", name);
-    if (!cond) failures++;
-}
 
 struct Pair {
     int w = -1, r = -1;
     Pair()
     {
         int sv[2];
-        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0)
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) < 0) {
             std::perror("socketpair");
+            std::exit(1);
+        }
         w = sv[0];
         r = sv[1];
-        for (int s : sv)
-            fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
+        for (int s : sv) {
+            const int flags = fcntl(s, F_GETFL);
+            if (flags < 0 || fcntl(s, F_SETFL, flags | O_NONBLOCK) < 0) {
+                std::perror("fcntl");
+                std::exit(1);
+            }
+        }
     }
     ~Pair()
     {
@@ -88,38 +89,51 @@ static std::string pattern(size_t n, unsigned seed)
     return s;
 }
 
-/* Writes all of m through p, reading into b whenever the socket is full;
- * the messages taken on the way are appended to got. The largest capacity
- * seen is kept in *peak. */
-static void push(Pair &p, RecvBuffer &b, const std::string &m, std::vector<Msg> *got, size_t *peak = nullptr)
-{
-    size_t off = 0;
-    while (off < m.size()) {
-        const ssize_t k = write(p.w, m.data() + off, m.size() - off);
-        if (k > 0) {
-            off += (size_t)k;
-            continue;
-        }
-        while (b.fill(p.r) > 0) {
-            for (Msg &x : take(b))
-                got->push_back(std::move(x));
-            b.settle();
-            if (peak && b.capacity() > *peak)
-                *peak = b.capacity();
-        }
-    }
-}
-
 /* Reads until the socket is empty, taking and settling after each read. */
-static void drain(Pair &p, RecvBuffer &b, std::vector<Msg> *got, size_t *peak = nullptr)
+static bool drain(Pair &p, RecvBuffer &b, std::vector<Msg> *got, size_t *peak = nullptr)
 {
-    while (b.fill(p.r) > 0) {
+    bool read_any = false;
+    int interrupted = 0;
+    for (;;) {
+        const ssize_t n = b.fill(p.r);
+        if (n < 0 && errno == EINTR && ++interrupted < 100)
+            continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            return read_any;
+        if (n <= 0) {
+            ok("drain: socket readable until empty", false);
+            std::exit(1);
+        }
+        interrupted = 0;
+        read_any = true;
         if (peak && b.capacity() > *peak)
             *peak = b.capacity();
         for (Msg &x : take(b))
             got->push_back(std::move(x));
         b.settle();
     }
+}
+
+/* Read on backpressure and once more to collect the final messages. */
+static void push(Pair &p, RecvBuffer &b, const std::string &m, std::vector<Msg> *got, size_t *peak = nullptr)
+{
+    size_t off = 0;
+    int interrupted = 0;
+    while (off < m.size()) {
+        const ssize_t k = write(p.w, m.data() + off, m.size() - off);
+        if (k > 0) {
+            off += (size_t)k;
+            interrupted = 0;
+            continue;
+        }
+        if (k < 0 && errno == EINTR && ++interrupted < 100)
+            continue;
+        if (k == 0 || (errno != EAGAIN && errno != EWOULDBLOCK) || !drain(p, b, got, peak)) {
+            ok("push: write or drain made progress", false);
+            std::exit(1);
+        }
+    }
+    drain(p, b, got, peak);
 }
 
 static void split()
@@ -146,7 +160,6 @@ static void split()
     bool early = false;
     for (size_t cut : cuts) {
         push(p, b, f.substr(from, cut - from), &got);
-        drain(p, b, &got);
         from = cut;
         early = early || (cut < f.size() && !got.empty());
     }
@@ -190,7 +203,6 @@ static void largest_and_refused()
         std::vector<Msg> got;
         size_t peak = 0;
         push(p, b, m, &got, &peak);
-        drain(p, b, &got, &peak);
         ok("a message of the largest length is taken, and the one after it",
            got.size() == 2 && got[0].body.size() == cr::kMaxMessage - 1 &&
                got[0].body == pattern(cr::kMaxMessage - 1, 3) && got[1].body == "{}");
@@ -266,7 +278,6 @@ static void random_cuts()
         const size_t n = 1 + rnd(rnd(4) ? 3000 : 400000);
         const std::string piece = stream.substr(off, n);
         push(p, b, piece, &got, &peak);
-        drain(p, b, &got, &peak);
         off += piece.size();
     }
     bool same = got.size() == sent.size();
@@ -286,12 +297,10 @@ static void room()
     const std::string frame = cr::encode(cr::kFrame, pattern(783360 + 14, 9));
     std::vector<Msg> got;
     push(p, b, frame, &got);
-    drain(p, b, &got);
     const size_t cap = b.capacity();
     bool kept = true;
     for (int i = 0; i < 5; i++) {
         push(p, b, frame, &got);
-        drain(p, b, &got);
         kept = kept && b.capacity() == cap;
     }
     ok("video frames keep the buffer's room: no allocation per frame",
@@ -315,26 +324,21 @@ static void room()
     } else {
         std::printf("skip a frame all in the socket: the socket holds %d bytes\n", sndbuf);
         push(p, b, frame.substr(k > 0 ? (size_t)k : 0), &got);
-        drain(p, b, &got);
     }
 
     /* After a large image, small messages: the room goes back. */
     const std::string image = cr::encode(cr::kFrame, pattern(cr::kMaxMessage - 1, 4));
     got.clear();
     push(p, b, image + cr::encode(cr::kJson, "{\"after\":1}").substr(0, 9), &got);
-    drain(p, b, &got);
     ok("after a large image with the next message part read: room for what it needs",
        got.size() == 1 && b.size() == 9 && b.capacity() <= RecvBuffer::kKeep);
     const std::string rest = cr::encode(cr::kJson, "{\"after\":1}").substr(9);
     push(p, b, rest, &got);
-    drain(p, b, &got);
     for (int i = 0; i < 50; i++) {
         push(p, b, cr::encode(cr::kJson, "{\"n\":" + std::to_string(i) + "}"), &got);
-        drain(p, b, &got);
     }
     ok("and small messages after it keep one read's room", got.size() == 52 && b.capacity() <= RecvBuffer::kChunk + 64);
     push(p, b, image, &got);
-    drain(p, b, &got);
     ok("a large image taken with nothing after it: one read's room held",
        got.size() == 53 && b.capacity() == RecvBuffer::kChunk);
 }

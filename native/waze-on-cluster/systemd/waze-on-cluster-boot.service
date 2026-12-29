@@ -26,6 +26,9 @@ RemainAfterExit=yes
 # to recovery.js. Where current/ holds no woc-recovery that runs and knows
 # the step (--check boot; a rollback to an earlier release keeps this unit),
 # the unit runs recovery.js's own step.
+# The layouts folder carplay writes its session file into (PATCH.md
+# "CarPlay's cluster map layouts"), there before carplay starts.
+ExecStartPre=-/bin/sh -c 'd=/run/waze-on-cluster/layouts; mkdir -p "$$d" && chown hmi_5000:video "$$d" && chmod 2775 "$$d"'
 ExecStart=-/bin/sh -c 'd=/var/opt/waze-on-cluster/current; [ "$$("$$d/woc-recovery" --check boot 2>/dev/null)" = boot ] && exec "$$d/woc-recovery" boot carplay; exec /usr/bin/node "$$d/recovery.js" boot carplay'
 # The step exits by 66 s whatever hangs (recovery.js BOOT_EXIT_MS: up to
 # 10 s for the head unit's clock to be set, up to 10 s for the other boot

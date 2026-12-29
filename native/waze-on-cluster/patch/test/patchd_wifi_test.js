@@ -10,7 +10,7 @@
 'use strict';
 var cp = require('child_process');
 var fs = require('fs');
-var net = require('net');
+var request = require('./patchd_request.js');
 var path = require('path');
 var tmp = require('./tmp.js');
 
@@ -57,24 +57,11 @@ function writeDev() {
 }
 writeDev();
 
-var ENV = Object.assign({}, process.env, {
+var ENV = require('./patchd_env.js')(dir, {
     WOC_PATCH_SOCK: SOCK,
     WOC_PATCH_GROUP: '',
     WOC_LOCAL_CONF: path.join(dir, 'local.conf'),
     WOC_STATE_DIR: dir,
-    WOC_CARPLAY: path.join(dir, 'no-carplay'),
-    WOC_STREAM_STATE: path.join(dir, 'no-stream.json'),
-    WOC_RESYNC_FILE: path.join(dir, 'resync.json'),
-    WOC_RECMGR_CONF: path.join(dir, 'no-recmgr'),
-    WOC_RECMGR_AT_BOOT: path.join(dir, 'no-recmgr-at-boot.json'),
-    WOC_PROC_STAT: path.join(dir, 'no-stat'),
-    WOC_BOOT_ID: path.join(dir, 'no-boot-id'),
-    WOC_MOUNT: path.join(dir, 'no-mount'),
-    WOC_PROC_MOUNTS: path.join(dir, 'no-mounts'),
-    WOC_CAPTURE_SOCK: path.join(dir, 'no-capture.sock'),
-    WOC_DLT_RECEIVE: path.join(dir, 'no-dlt-receive'),
-    WOC_DLT_RETRY_MS: '600000',
-    WOC_REMOUNT_LOCK: path.join(dir, 'remount.lock'),
     WOC_PROC_NET_DEV: DEV,
     WOC_PROC_NET_TCP: TCP6,
     WOC_BUSCTL: BUSCTL,
@@ -96,32 +83,10 @@ function ok(name, cond) {
     process.stdout.write((cond ? 'ok   ' : 'FAIL ') + name + '\n');
 }
 
-/* A client keeping every message. */
-function client() {
-    var c = { msgs: [], buf: '' };
-    c.s = net.connect(SOCK);
-    c.s.setEncoding('utf8');
-    c.s.on('data', function (d) {
-        c.buf += d;
-        var lines = c.buf.split('\n');
-        c.buf = lines.pop();
-        lines.forEach(function (l) { try { c.msgs.push(JSON.parse(l)); } catch (e) { /* not ours */ } });
-    });
-    c.wait = async function (what, test) {
-        for (var t = 0; t < 8000; t += 50) {
-            var m = c.msgs.filter(test);
-            if (m.length) return m[m.length - 1];
-            await sleep(50);
-        }
-        throw new Error('no ' + what);
-    };
-    return c;
-}
-
 (async function () {
     /* patchd's line once its socket takes connections (the file is there a moment before) */
     for (var t = 0; t < 5000 && out.indexOf('patchd listening on') < 0; t += 50) await sleep(50);
-    var c = client();
+    var c = request.client(SOCK, { interval: 50, latest: true });
     var st = await c.wait('status', function (m) { return m.ev === 'status'; });
     ok('no CarPlay: wifi null in the status', st.wifi === null);
     await sleep(300);
@@ -142,7 +107,7 @@ function client() {
         file.band === '2.4' && file.iface === 'p2p-wlan0-1' && file.freq === 2462 && file.carplay === true &&
         file.rates['p2p-wlan0-1'].rx > 0 && 'p2p-wlan0-0' in file.rates);
     ok('busctl run without starting wpa_supplicant', /^--system --auto-start=no --timeout=2 get-property fi\.w1\.wpa_supplicant1 /.test(fs.readFileSync(CALLS, 'utf8')));
-    var c2 = client();
+    var c2 = request.client(SOCK, { interval: 50 });
     st = await c2.wait('status', function (m) { return m.ev === 'status'; });
     ok('a client connecting later gets the band in its first status', st.wifi && st.wifi.band === '2.4');
     c2.s.end();
@@ -150,8 +115,9 @@ function client() {
     put(TCP6, TCP6_HDR);
     clearInterval(timer);
     var n = c.msgs.length;
-    st = await c.wait('a status without the band', function (m) { return c.msgs.indexOf(m) >= n && m.ev === 'status' && m.wifi === null; });
-    ok('CarPlay ended: wifi null again in a new status', st.wifi === null);
+    await c.wait('a status without the band', function (m) { return m.ev === 'status' && m.wifi === null; }, n);
+    file = JSON.parse(fs.readFileSync(path.join(dir, 'sock', 'wifi-band.json'), 'utf8'));
+    ok('CarPlay ended: wifi-band.json reports no session', file.carplay === false && file.band === null && file.reason === 'no CarPlay session');
     ok('logged: unknown', out.indexOf('CarPlay Wi-Fi: unknown (no CarPlay session)') >= 0);
     c.s.end();
 })().catch(function (e) {
@@ -159,7 +125,6 @@ function client() {
 }).then(function () {
     clearInterval(timer);   /* a failed wait leaves it running into the removed folder */
     p.kill();
-    try { fs.rmSync ? fs.rmSync(dir, { recursive: true, force: true }) : null; } catch (e) {}
     process.stdout.write(passed + '/' + total + ' passed\n');
     if (passed !== total) { process.stdout.write(out); process.exitCode = 1; }
 });

@@ -83,7 +83,7 @@ function startHelper() {
 
     var h = await startHelper();
     await command('start');
-    await until(function () { return /open|refused|restore_failed/.test(state().state); }, 'capture open');
+    await until(function () { return /^(open|refused|restore_failed)$/.test(state().state); }, 'capture open');
     assert.strictEqual(state().state, 'open', JSON.stringify(state()));
     // As in patchd: dlt-receive runs until the restore drops its connection,
     // and only then flushes its block-buffered stdout.
@@ -127,7 +127,7 @@ function startHelper() {
     assert.strictEqual(await helper.getLevel(), 0);
     h = await startHelper();
     await command('start');
-    await until(function () { return /open|refused|restore_failed/.test(state().state); }, 'capture open after resume');
+    await until(function () { return /^(open|refused|restore_failed)$/.test(state().state); }, 'capture open after resume');
     assert.strictEqual(state().state, 'open', JSON.stringify(state()));
     assert.strictEqual(state().restore_mode, 0);
     assert.strictEqual(state().restore_level, 0);
@@ -144,7 +144,7 @@ function startHelper() {
     console.log('ok after resume: OFF read from the manager record, marker received, mode and default log level restored');
 
     await command('start');
-    await until(function () { return /open|refused|restore_failed/.test(state().state); }, 'capture open again');
+    await until(function () { return /^(open|refused|restore_failed)$/.test(state().state); }, 'capture open again');
     assert.strictEqual(state().state, 'open', JSON.stringify(state()));
     assert.strictEqual(state().restore_mode, 0);
     await command('stop');

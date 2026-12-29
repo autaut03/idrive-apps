@@ -29,6 +29,13 @@ var NONE = 'nicht_aktiv';
  * release's boot recovery compares. */
 var NUMBER = { nicht_aktiv: 0, high_35up: 1, mid_35up_apix: 2, high_4_1: 7, ic_box_high: 9, ic_box_mid: 10 };
 
+/* Earlier plans without a coding and plans made with unreadable coding
+ * both target high_4_1. */
+function plannedFor(rec) {
+    if (typeof rec.coding !== 'number') return WANT;
+    return Object.keys(NUMBER).filter(function (n) { return NUMBER[n] === rec.coding; })[0] || 'KI_KOMBI_VARIANT ' + rec.coding;
+}
+
 function kombiDir(dir) { return dir || process.env.WOC_KOMBI || KOMBI_DIR; }
 
 /* {kombi} or {err}: a folder that cannot be read or holds nothing (not
@@ -50,7 +57,7 @@ function readCoding(dir) {
  * or none. high_4_1 and an unreadable folder are taken as read; any other
  * reading is read again SETTLE_MS later until two reads in a row agree,
  * at most SETTLE_TRIES times, and a folder still changing then is
- * unreadable (planned as high_4_1 on trial; nothing is turned off).
+ * unreadable.
  * settled(dir, cb) waits with timers; readSettled(dir) blocks, for the
  * patchers. WOC_CODING_SETTLE_MS sets SETTLE_MS for tests. */
 var SETTLE_MS = Number(process.env.WOC_CODING_SETTLE_MS) || 1000;
@@ -98,7 +105,7 @@ function folderKey(dir) {
 /* Why the patch is not for a coding readCoding read ({kombi} or {err}), or
  * null. high_4_1 is the supported cluster; ic_box_high and ic_box_mid
  * stream the map natively; nicht_aktiv codes no cluster display; a coding
- * that cannot be read is planned as high_4_1 on trial. */
+ * that cannot be read is planned as high_4_1 on trial only on iDrive 7. */
 function codingRefusal(cd) {
     if (cd.err || cd.kombi === WANT) return null;
     return cd.kombi === NONE ? 'not supported on this car (kombi ' + NONE + ': no cluster display is coded)'
@@ -122,4 +129,4 @@ function readStatusFile(p) {
 }
 
 module.exports = { KOMBI_DIR: KOMBI_DIR, WANT: WANT, NUMBER: NUMBER, UNEXPECTED: UNEXPECTED, BUILT_IN: BUILT_IN, NONE: NONE, kombiDir: kombiDir, readCoding: readCoding, settled: settled, readSettled: readSettled, folderKey: folderKey,
-    codingRefusal: codingRefusal, statusText: statusText, STATUS_RE: STATUS_RE, readStatusFile: readStatusFile };
+    codingRefusal: codingRefusal, plannedFor: plannedFor, statusText: statusText, STATUS_RE: STATUS_RE, readStatusFile: readStatusFile };

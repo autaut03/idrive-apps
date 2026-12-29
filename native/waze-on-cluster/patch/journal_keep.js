@@ -55,8 +55,9 @@
  *
  * Every LOAD_MS it logs a load line (to the journal, which brings it back
  * here): the load averages, MemAvailable, the processes in D state and the
- * TOP processes by CPU over the interval, from /proc/<pid>/stat (name and
- * pid, never a command line), and the time the sample took.
+ * TOP processes by CPU over the interval (processes.js: name, the app or
+ * service it belongs to, pid, percent of one CPU and resident memory, never
+ * a command line), and the time the sample took.
  *
  * The caps hold the last 10 minutes whatever the units log: every rotated
  * file holds more than FILE_MAX - LINE_MAX bytes, so the files keep at least
@@ -84,6 +85,7 @@ var fs = require('fs');
 var os = require('os');
 var path = require('path');
 var cp = require('child_process');
+var processes = require('./processes.js');
 
 var DIR = process.env.WOC_JOURNAL_DIR || '/run/waze-on-cluster-journal';
 var KEPT = process.env.WOC_JOURNAL_KEPT || '/var/opt/waze-on-cluster/journal';
@@ -91,6 +93,7 @@ var JOURNALCTL = process.env.WOC_JOURNALCTL || 'journalctl';
 var FILE = 'journal.log';
 var FILES = 10;
 var FILE_MAX = 384 * 1024;
+var INPUT_MAX = 64 * 1024;
 var LINE_MAX = 1024;
 var RATE = 256 * 1024;
 var FLUSH_MS = Number(process.env.WOC_JOURNAL_FLUSH_MS) || 1000;
@@ -99,9 +102,8 @@ var PENDING_MAX = 256 * 1024;
 var BOOT_S = 10;
 var LOAD_MS = Number(process.env.WOC_JOURNAL_LOAD_MS) || 30000;
 var PROC = process.env.WOC_PROC || '/proc';
-var TOP = 5;
-var PIDS_MAX = 4096;
-var CLK_TCK = 100;
+var DEPLOY_STATE = process.env.WOC_DEPLOY_STATE || '/var/opt/mgu-deploy/state.json';
+var TOP = 12;
 var MARK = 'kept-last';
 var KEEP_DELAY_MS = Number(process.env.WOC_JOURNAL_KEEP_DELAY_MS) || 5000;
 var KEEP_AFTER_MS = Number(process.env.WOC_JOURNAL_KEEP_AFTER_MS) || 60000;
@@ -264,11 +266,13 @@ Filter.prototype.endBoot = function (out) {
     }
 };
 
+function mono() { var t = process.hrtime(); return t[0] * 1000 + t[1] / 1e6; }
+
 /* A token bucket of rate bytes a minute holding at most a minute's worth.
  * now() in ms. */
 function Limiter(rate, now) {
     this.rate = rate;
-    this.now = now || Date.now;
+    this.now = now || mono;
     this.tokens = rate;
     this.at = this.now();
     this.droppedLines = 0;
@@ -522,55 +526,30 @@ function prune(dir, keep) {
     }
 }
 
-function readSmall(file, buf) {
-    var fd = fs.openSync(file, 'r');
-    try { return buf.toString('latin1', 0, fs.readSync(fd, buf, 0, buf.length, 0)); } finally { fs.closeSync(fd); }
-}
-
-/* The load line's sampler over proc (see the top). line() takes a sample
- * and gives the line for the interval since the last, or null (the first,
- * or /proc unreadable). now(): a clock in ms that the wall clock's steps
- * leave alone. */
-function LoadSampler(proc, now) {
+/* The load line's sampler over proc (see the top), the apps' names from the
+ * deploy tool's state file. line() takes a sample and gives the line for the
+ * interval since the last, or null (the first, or /proc unreadable). now():
+ * a clock in ms that the wall clock's steps leave alone. */
+function LoadSampler(proc, now, state) {
     this.proc = proc;
-    this.now = now || function () { var t = process.hrtime(); return t[0] * 1000 + t[1] / 1e6; };
+    this.state = state || DEPLOY_STATE;
+    this.now = now || mono;
     this.prev = null;
-    this.buf = Buffer.alloc(1024);
 }
-LoadSampler.prototype.sample = function () {
-    var names = fs.readdirSync(this.proc), procs = {}, d = 0, n = 0;
-    for (var i = 0; i < names.length && n < PIDS_MAX; i++) {
-        if (!/^\d+$/.test(names[i])) continue;
-        var s;
-        try { s = readSmall(this.proc + '/' + names[i] + '/stat', this.buf); } catch (e) { continue; }
-        var open = s.indexOf('('), close = s.lastIndexOf(')');
-        if (open < 0 || close < open) continue;
-        /* the fields after the name: [0] state, [11] utime, [12] stime, [19] starttime */
-        var f = s.slice(close + 2).split(' ', 20);
-        n++;
-        if (f[0] === 'D') d++;
-        procs[names[i] + '/' + f[19]] = { name: s.slice(open + 1, close).replace(/[^\x21-\x7e]/g, '_'), pid: names[i],
-            ticks: Number(f[11]) + Number(f[12]) };
-    }
-    return { at: this.now(), procs: procs, d: d };
-};
 LoadSampler.prototype.line = function () {
-    var t0 = this.now(), cur;
-    try { cur = this.sample(); } catch (e) { return null; }
+    var t0 = this.now(), cur, proc = this.proc;
+    try { cur = processes.sample(proc); } catch (e) { return null; }
+    cur.at = this.now();
     var prev = this.prev;
     this.prev = cur;
     if (!prev || cur.at <= prev.at) return null;
-    var secs = (cur.at - prev.at) / 1000, top = [];
-    Object.keys(cur.procs).forEach(function (k) {
-        var p = cur.procs[k], was = prev.procs[k], dt = p.ticks - (was ? was.ticks : 0);
-        if (dt > 0) top.push({ p: p, pct: dt / CLK_TCK / secs * 100 });
-    });
-    top.sort(function (a, b) { return b.pct - a.pct; });
+    var secs = (cur.at - prev.at) / 1000, apps = processes.appNames(this.state);
+    var top = processes.usage(prev, cur, secs).filter(function (p) { return p.cpu > 0; }).slice(0, TOP);
     var load = '?', avail = '?';
-    try { load = fs.readFileSync(this.proc + '/loadavg', 'utf8').split(' ').slice(0, 3).join(' '); } catch (e) { /* none */ }
-    try { avail = Math.round(Number(/^MemAvailable:\s+(\d+)/m.exec(fs.readFileSync(this.proc + '/meminfo', 'utf8'))[1]) / 1024) + ' MiB'; } catch (e) { /* none */ }
+    try { load = fs.readFileSync(proc + '/loadavg', 'utf8').split(' ').slice(0, 3).join(' '); } catch (e) { /* none */ }
+    try { avail = Math.round(Number(/^MemAvailable:\s+(\d+)/m.exec(fs.readFileSync(proc + '/meminfo', 'utf8'))[1]) / 1024) + ' MiB'; } catch (e) { /* none */ }
     return 'load ' + load + '; MemAvailable ' + avail + '; D state ' + cur.d + '; CPU over ' + Math.round(secs) + ' s: ' +
-        (top.slice(0, TOP).map(function (x) { return x.p.name + '[' + x.p.pid + '] ' + x.pct.toFixed(1) + '%'; }).join(', ') || 'none') +
+        (top.map(function (p) { return processes.brief(p, processes.owner(proc, p.pid, apps).name); }).join(', ') || 'none') +
         '; sampled in ' + Math.round(this.now() - t0) + ' ms';
 };
 
@@ -579,7 +558,6 @@ function main() {
     var pending = [], pendingBytes = 0, flushTimer = null, cursor = null, child = null, quitting = false, warned = '';
     var keepTimer = null, keepWhy = null, lastKeep = -Infinity;
     function warn(msg) { if (msg !== warned) { warned = msg; console.error('journal-keep: ' + msg); } }
-    function mono() { var t = process.hrtime(); return t[0] * 1000 + t[1] / 1e6; }
     try { ring.trim(); } catch (e) { warn(e.message); }
 
     /* The files' newest lines to KEPT (see the top). */
@@ -684,21 +662,22 @@ function main() {
     }
     /* journalctl with journalArgs(follow), each entry to onEntry; ended(ok) */
     function run(follow, onEntry, ended) {
-        var buf = '';
+        var buf = Buffer.alloc(0), dropping = false;
         child = cp.spawn(JOURNALCTL, journalArgs(follow), { stdio: ['ignore', 'pipe', 'pipe'] });
-        child.stdout.setEncoding('utf8');
         child.stdout.on('data', function (d) {
-            buf += d;
+            buf = buf.length ? Buffer.concat([buf, d]) : d;
             var start = 0, i;
-            while ((i = buf.indexOf('\n', start)) >= 0) {
-                var line = buf.slice(start, i);
+            while ((i = buf.indexOf(10, start)) >= 0) {
+                if (!dropping && i - start <= INPUT_MAX) {
+                    var entry = null;
+                    try { entry = JSON.parse(buf.toString('utf8', start, i)); } catch (e) { /* not an entry */ }
+                    if (entry) onEntry(entry);
+                }
+                dropping = false;
                 start = i + 1;
-                var entry = null;
-                try { entry = JSON.parse(line); } catch (e) { /* not an entry */ }
-                if (entry) onEntry(entry);
             }
-            if (start > 0) buf = start < buf.length ? buf.slice(start) : '';
-            if (buf.length > 64 * LINE_MAX) buf = '';
+            dropping = dropping || buf.length - start > INPUT_MAX;
+            buf = dropping ? Buffer.alloc(0) : buf.slice(start);
         });
         child.stderr.setEncoding('utf8');
         child.stderr.on('data', function (d) { warn('journalctl: ' + d.trim().slice(0, 200)); });

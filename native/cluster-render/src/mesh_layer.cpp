@@ -165,18 +165,6 @@ Pose MeshLayer::pose(uint32_t part) const
     return it == parts_.end() ? Pose() : it->second.pose;
 }
 
-bool MeshLayer::set_uniform(uint32_t part, const std::string &name, const float *v, int n)
-{
-    auto it = parts_.find(part);
-    return it != parts_.end() && it->second.uniforms.set(name, v, n);
-}
-
-bool MeshLayer::set_uniform(uint32_t part, const std::string &name, UniformType t, const float *v, uint32_t elements)
-{
-    auto it = parts_.find(part);
-    return it != parts_.end() && it->second.uniforms.set(name, t, v, elements);
-}
-
 std::vector<int> MeshLayer::effects() const
 {
     std::vector<int> out;

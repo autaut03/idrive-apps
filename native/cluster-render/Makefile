@@ -9,8 +9,9 @@
 #
 #   make test                 every host test: the kit, slot arbitration, the
 #                             RAMSES console reader, the upload governor, the
-#                             stack, layers, compositor, video composites and
-#                             hidden tiles on a fake renderer, the receive buffer,
+#                             upload's step timings, the stack, layers,
+#                             compositor, video composites and hidden tiles
+#                             on a fake renderer, the receive buffer,
 #                             scene files and their edits, the settings and their
 #                             drop-ins, the service over its socket
 #                             with the C++ client, its memory over a day of
@@ -60,11 +61,11 @@ T = $(BUILD)/target
 H = $(BUILD)/host
 
 KIT_SRC  = kit/dirty_tiles.cpp kit/yuv_atlas.cpp kit/block_pack.cpp
-CORE_SRC = src/slots.cpp src/governor.cpp src/stack.cpp src/recv_buffer.cpp src/layer.cpp src/video_layer.cpp \
+CORE_SRC = src/slots.cpp src/governor.cpp src/stack.cpp src/recv_buffer.cpp src/layer.cpp src/map_upload.cpp src/stage_times.cpp src/video_layer.cpp \
            src/video_composite.cpp src/mesh_layer.cpp src/occlusion.cpp src/asset.cpp src/canvas.cpp src/curves.cpp src/compositor.cpp src/scene_file.cpp \
            src/scene_edit.cpp src/text_layer.cpp \
            src/server.cpp src/service.cpp src/dcsm2_port.cpp src/dcsm27_port.cpp src/ramses_console.cpp \
-           src/ceiling_memory.cpp src/link_trace.cpp client/protocol.cpp src/log.cpp
+           src/ceiling_memory.cpp src/widget_memory.cpp src/link_trace.cpp src/link_probe.cpp src/loss_guard.cpp client/protocol.cpp src/log.cpp
 CORE_H   = $(wildcard src/*.h kit/*.h include/cluster_render/*.h)
 UNIT_SRC = src/main.cpp src/settings.cpp src/head_unit.cpp src/refused.cpp src/holds.cpp src/unit_idrive7.cpp src/ramses_dlt.cpp src/graph_ramses19.cpp src/dcsm2_link.cpp src/config.cpp dcsm/dcsm_client.cpp
 UNIT8_SRC = src/main.cpp src/settings.cpp src/head_unit.cpp src/refused.cpp src/holds.cpp src/unit_idrive8.cpp src/graph_ramses27.cpp src/config.cpp
@@ -75,11 +76,12 @@ CLIENT_SRC = client/client.cpp client/protocol.cpp client/text.cpp
 	test-ramses test-ramses27 test-dlt clean
 
 KIT_TESTS = $(H)/map_upload_test $(H)/yuv_atlas_test $(H)/frame_clock_test $(H)/block_pack_test
-CPP_TESTS = $(H)/log_test $(H)/slots_test $(H)/governor_test $(H)/ceiling_test $(H)/compositor_test $(H)/video_composite_test \
-	$(H)/occlusion_test \
+CPP_TESTS = $(H)/log_test $(H)/stage_times_test $(H)/slots_test $(H)/governor_test $(H)/ceiling_test $(H)/compositor_test $(H)/video_composite_test \
+	$(H)/occlusion_test $(H)/widget_memory_test \
 	$(H)/service_test $(H)/idle_memory_test \
 	$(H)/dcsm2_port_test $(H)/ramses_console_test $(H)/ramses_dlt_test $(H)/dcsm27_port_test $(H)/generation_test $(H)/holds_test \
-	$(H)/head_unit_test $(H)/refused_test $(H)/recv_buffer_test $(H)/scene_test $(H)/settings_test $(H)/text_gl_check
+	$(H)/head_unit_test $(H)/refused_test $(H)/recv_buffer_test $(H)/scene_test $(H)/settings_test $(H)/text_gl_check \
+	$(H)/loss_guard_test
 
 all: test
 
@@ -166,41 +168,31 @@ $(KO)/%.o: %.cpp
 
 -include $(wildcard $(O)/*/*.d $(KO)/*/*.d)
 
+$(H)/stage_times_test: $(O)/test/stage_times_test.o $(O)/src/stage_times.o
+	$(CXX) $(CXXFLAGS) -o $@ $^
+
+$(addprefix $(H)/,$(addsuffix _test,log slots ramses_console governor ceiling widget_memory compositor \
+		video_composite occlusion dcsm2_port dcsm27_port loss_guard scene settings)):
+	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
+
 $(H)/log_test: $(O)/test/log_test.o $(O)/src/log.o
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
-
 $(H)/slots_test: $(O)/test/slots_test.o $(O)/src/slots.o $(O)/src/governor.o $(O)/src/log.o
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
-
 $(H)/ramses_console_test: $(O)/test/ramses_console_test.o $(O)/src/ramses_console.o $(O)/src/log.o
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
 
 $(H)/ramses_dlt_test: $(O)/test/ramses_dlt_test.o $(O)/src/ramses_dlt.o $(O)/src/log.o
 	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread -ldl
 
 $(H)/governor_test: $(O)/test/governor_test.o $(O)/src/governor.o $(O)/src/log.o
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
-
-$(H)/ceiling_test: $(O)/test/ceiling_test.o $(O)/src/ceiling_memory.o $(O)/src/link_trace.o $(O)/src/governor.o \
+$(H)/ceiling_test: $(O)/test/ceiling_test.o $(O)/src/ceiling_memory.o $(O)/src/link_trace.o $(O)/src/link_probe.o $(O)/src/governor.o \
 		$(O)/src/log.o
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
-
+$(H)/widget_memory_test: $(O)/test/widget_memory_test.o $(O)/src/widget_memory.o $(O)/src/log.o
 $(H)/compositor_test: $(O)/test/compositor_test.o $(CORE_OBJ)
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
-
 $(H)/video_composite_test: $(O)/test/video_composite_test.o $(CORE_OBJ)
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
-
 $(H)/occlusion_test: $(O)/test/occlusion_test.o $(CORE_OBJ)
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
-
 $(H)/dcsm2_port_test: $(O)/test/dcsm2_port_test.o $(O)/src/dcsm2_port.o $(O)/src/slots.o $(O)/src/governor.o \
 		$(O)/src/log.o
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
-
-$(H)/dcsm27_port_test: $(O)/test/dcsm27_port_test.o $(O)/src/dcsm27_port.o $(O)/src/slots.o $(O)/src/governor.o \
-		$(O)/src/log.o
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
+$(H)/dcsm27_port_test: $(O)/test/dcsm27_port_test.o $(O)/src/dcsm27_port.o $(O)/src/widget_memory.o \
+		$(O)/src/slots.o $(O)/src/governor.o $(O)/src/log.o
 
 $(H)/generation_test: $(O)/test/generation_test.o $(O)/src/generation.o
 	$(CXX) $(CXXFLAGS) -o $@ $^
@@ -218,14 +210,13 @@ $(H)/refused_test: $(O)/test/refused_test.o $(O)/client/protocol.o $(H)/cluster-
 $(H)/holds_test: $(O)/test/holds_test.o $(O)/src/holds.o
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
+$(H)/loss_guard_test: $(O)/test/loss_guard_test.o $(O)/src/loss_guard.o $(O)/src/log.o
+
 $(H)/recv_buffer_test: $(O)/test/recv_buffer_test.o $(O)/src/recv_buffer.o $(O)/client/protocol.o
 	$(CXX) $(CXXFLAGS) -o $@ $^
 
 $(H)/scene_test: $(O)/test/scene_test.o $(CORE_OBJ)
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
-
 $(H)/settings_test: $(O)/test/settings_test.o $(O)/src/settings.o $(O)/src/config.o $(O)/src/holds.o $(O)/src/log.o
-	$(CXX) $(CXXFLAGS) -o $@ $^ -lpthread
 
 # The text layers' glyph runs drawn on the host, EGL loaded at run time
 # (skipped without it).
@@ -307,41 +298,21 @@ $(T)/shared/%.o: %.cpp
 	@mkdir -p $(@D)
 	g++ $(SHARED_FLAGS) -MD -MP -c -o $@ $<
 
-$(T)/launch/src/main.o: src/main.cpp component.json
-	@mkdir -p $(@D)
-	g++ $(LAUNCH_FLAGS) -DCR_VERSION='"$(VERSION)"' -MD -MP -c -o $@ $<
-
-$(T)/launch/src/refused.o: src/refused.cpp component.json
-	@mkdir -p $(@D)
-	g++ $(LAUNCH_FLAGS) -DCR_VERSION='"$(VERSION)"' -MD -MP -c -o $@ $<
+VERSION_OBJ = $(foreach platform,launch idrive7 idrive8,$(addprefix $(T)/$(platform)/src/,main.o refused.o))
+VERSION_FLAG = $(if $(filter $(VERSION_OBJ),$@),-DCR_VERSION='"$(VERSION)"')
+$(VERSION_OBJ): component.json
 
 $(T)/launch/%.o: %.cpp
 	@mkdir -p $(@D)
-	g++ $(LAUNCH_FLAGS) -MD -MP -c -o $@ $<
-
-$(T)/idrive7/src/main.o: src/main.cpp component.json
-	@mkdir -p $(@D)
-	g++ $(IDRIVE7_FLAGS) -DCR_VERSION='"$(VERSION)"' -MD -MP -c -o $@ $<
-
-$(T)/idrive7/src/refused.o: src/refused.cpp component.json
-	@mkdir -p $(@D)
-	g++ $(IDRIVE7_FLAGS) -DCR_VERSION='"$(VERSION)"' -MD -MP -c -o $@ $<
+	g++ $(LAUNCH_FLAGS) $(VERSION_FLAG) -MD -MP -c -o $@ $<
 
 $(T)/idrive7/%.o: %.cpp
 	@mkdir -p $(@D)
-	g++ $(IDRIVE7_FLAGS) -MD -MP -c -o $@ $<
-
-$(T)/idrive8/src/main.o: src/main.cpp component.json
-	@mkdir -p $(@D)
-	g++ $(IDRIVE8_FLAGS) -DCR_VERSION='"$(VERSION)"' -MD -MP -c -o $@ $<
-
-$(T)/idrive8/src/refused.o: src/refused.cpp component.json
-	@mkdir -p $(@D)
-	g++ $(IDRIVE8_FLAGS) -DCR_VERSION='"$(VERSION)"' -MD -MP -c -o $@ $<
+	g++ $(IDRIVE7_FLAGS) $(VERSION_FLAG) -MD -MP -c -o $@ $<
 
 $(T)/idrive8/%.o: %.cpp
 	@mkdir -p $(@D)
-	g++ $(IDRIVE8_FLAGS) -MD -MP -c -o $@ $<
+	g++ $(IDRIVE8_FLAGS) $(VERSION_FLAG) -MD -MP -c -o $@ $<
 
 -include $(wildcard $(T)/shared/*/*.d $(T)/launch/*/*.d $(T)/idrive7/*/*.d $(T)/idrive8/*/*.d)
 
@@ -380,7 +351,8 @@ test-ramses:
 		> $(T)/ramses_check.log 2>&1; rc=$$?; grep -v "Info " $(T)/ramses_check.log; \
 		if grep -q "\[ Error \]" $(T)/ramses_check.log; then echo "FAIL libramses logged errors"; exit 1; fi; exit $$rc'
 
-$(T)/ramses_check: test/ramses_check.cpp test/fake_port.h src/graph_ramses19.cpp $(CORE_SRC) $(KIT_SRC) $(CORE_H) \
+$(T)/ramses_check: test/ramses_check.cpp test/test_ok.h test/test_dir.h test/fake_port.h \
+		src/graph_ramses19.cpp $(CORE_SRC) $(KIT_SRC) $(CORE_H) \
 		$(wildcard abi/include/ramses19/*.h) \
 		$(T)/stub/$(RAMSES_SONAME)
 	g++ $(CXXFLAGS) $(CPPFLAGS) -Wl,--dynamic-linker=/lib/ld-linux-x86-64.so.2 -pthread -o $@ test/ramses_check.cpp \
@@ -418,7 +390,8 @@ test-ramses27:
 		> $(T)/ramses_check27.log 2>&1; rc=$$?; grep -v "Info " $(T)/ramses_check27.log; \
 		if grep -q "\[ Error \]" $(T)/ramses_check27.log; then echo "FAIL libramses logged errors"; exit 1; fi; exit $$rc'
 
-$(T)/ramses_check27: test/ramses_check.cpp test/fake_port.h src/graph_ramses27.cpp $(CORE_SRC) $(KIT_SRC) $(CORE_H) \
+$(T)/ramses_check27: test/ramses_check.cpp test/test_ok.h test/test_dir.h test/fake_port.h \
+		src/graph_ramses27.cpp $(CORE_SRC) $(KIT_SRC) $(CORE_H) \
 		$(wildcard abi/include/ramses27/ramses-client-api/*.h) \
 		$(T)/stub/$(RAMSES27_SONAME)
 	g++ $(CXXFLAGS) $(CPPFLAGS27) -DCRS_RAMSES27 -Wl,--dynamic-linker=/lib/ld-linux-x86-64.so.2 -pthread -o $@ \

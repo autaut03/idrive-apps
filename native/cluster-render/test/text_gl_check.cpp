@@ -46,24 +46,30 @@ bool context(std::string *why)
     }
     get_proc = (GetProc)dlsym(egl, "eglGetProcAddress");
     typedef void *Display;
-    auto platform_display = (Display(*)(unsigned, void *, const int *))get_proc("eglGetPlatformDisplayEXT");
     auto initialize = (unsigned (*)(Display, int *, int *))dlsym(egl, "eglInitialize");
     auto bind_api = (unsigned (*)(unsigned))dlsym(egl, "eglBindAPI");
     auto choose = (unsigned (*)(Display, const int *, void **, int, int *))dlsym(egl, "eglChooseConfig");
     auto create = (void *(*)(Display, void *, void *, const int *))dlsym(egl, "eglCreateContext");
     auto make_current = (unsigned (*)(Display, void *, void *, void *))dlsym(egl, "eglMakeCurrent");
+    if (!get_proc || !initialize || !bind_api || !choose || !create || !make_current) {
+        *why = "missing EGL entry points";
+        return false;
+    }
+    auto platform_display = (Display(*)(unsigned, void *, const int *))get_proc("eglGetPlatformDisplayEXT");
     Display d = platform_display ? platform_display(0x31DD /* EGL_PLATFORM_SURFACELESS_MESA */, nullptr, nullptr)
                                  : nullptr;
     int major = 0, minor = 0;
-    if (!d || !initialize || !initialize(d, &major, &minor)) {
+    if (!d || !initialize(d, &major, &minor)) {
         *why = "no surfaceless EGL display";
         return false;
     }
-    bind_api(0x30A0 /* EGL_OPENGL_ES_API */);
     const int config_attrs[] = {0x3040 /* EGL_RENDERABLE_TYPE */, 4 /* EGL_OPENGL_ES2_BIT */, 0x3038};
     void *config = nullptr;
     int n = 0;
-    choose(d, config_attrs, &config, 1, &n);
+    if (!bind_api(0x30A0 /* EGL_OPENGL_ES_API */) || !choose(d, config_attrs, &config, 1, &n)) {
+        *why = "cannot select a GLES configuration";
+        return false;
+    }
     /* GLES 3 where the host has it (it draws GLSL ES 1.00 too), else 2 */
     const int es3_attrs[] = {0x3098 /* EGL_CONTEXT_CLIENT_VERSION */, 3, 0x3038};
     const int es2_attrs[] = {0x3098, 2, 0x3038};

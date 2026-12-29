@@ -36,16 +36,9 @@
 #include <vector>
 
 #include "../src/settings.h"
+#include "test_ok.h"
 
 using namespace crs;
-
-static int failures;
-
-static void ok(const char *name, bool cond)
-{
-    std::printf("%-4s %s\n", cond ? "ok" : "FAIL", name);
-    if (!cond) failures++;
-}
 
 static std::string dir;
 
@@ -147,6 +140,9 @@ int main()
         cld::Config c;
         define_keys(&c);
         ok("the shipped cluster-render.conf loads", c.load("cluster-render.conf", &err));
+        GovernorConfig budget;
+        ok("the shipped upload budget", load_budget(c, &budget, &err) && budget.max_bps == 5500 * 1024 &&
+           budget.floor_bps == 2000 * 1024 && budget.step_bps == 500 * 1024);
         ok("drop_ins as shipped",
            c.str("drop_ins") == "/var/opt/cluster-render/conf.d/*.conf /var/opt/*/current/cluster-render.d/*.conf");
         ok("instances as shipped: on on iDrive 7, off on iDrive 8",
@@ -154,9 +150,55 @@ int main()
     }
 
     {
-        /* The iDrive 7 hud target with the shipped conf (or the defaults)
-         * and pairs over it, as from the local conf. */
-        const auto hud = [&err](bool shipped_conf, const std::vector<std::string> &pairs, TargetSpec *out) {
+        const std::string path = dir + "/main.conf";
+        put("main.conf", "local_conf = " + dir + "/local.conf\nupload_kb_per_s = 0x1000 # ceiling\n");
+        put("local.conf", "upload_floor_kb_per_s = 0\nupload_step_kb_per_s = 0100\n");
+        cld::Config c = base();
+        bool user_set = false;
+        GovernorConfig b;
+        ok("local step and zero floor keep the remembered ceiling eligible",
+           load_option(&c, true, path, &user_set, &err) && !user_set && load_budget(c, &b, &err) &&
+               b.max_bps == 4096 * 1024 && b.floor_bps == 0 && b.step_bps == 64 * 1024);
+        put("local.conf", "upload_kb_per_s = 0x1000\n");
+        ok("a local cap overrides the remembered ceiling even if it matches the main file",
+           load_option(&c, true, path, &user_set, &err) && user_set && load_budget(c, &b, &err) &&
+               b.max_bps == 4096 * 1024);
+        put("local.conf", "upload_floor_kb_per_s = 2000\n");
+        ok("a later main cap uses memory again", load_option(&c, true, path, &user_set, &err) && !user_set);
+        ok("-s with spaces overrides memory and clamps the floor to the cap",
+           load_option(&c, false, " upload_kb_per_s = 1500 ", &user_set, &err) && user_set &&
+               load_budget(c, &b, &err) && b.max_bps == 1500 * 1024 && b.floor_bps == b.max_bps);
+        ok("-s can explicitly disable the limit",
+           load_option(&c, false, "upload_kb_per_s=0", &user_set, &err) && load_budget(c, &b, &err) &&
+               b.max_bps == 0 && b.floor_bps == 0);
+        put("local.conf", "upload_kb_per_s = O8000\n");
+        ok("a malformed local cap fails unless a later override supplies a valid cap",
+           load_option(&c, true, path, &user_set, &err) && !load_budget(c, &b, &err) &&
+               load_option(&c, false, "upload_kb_per_s=5500", &user_set, &err) && load_budget(c, &b, &err) &&
+               b.max_bps == 5500 * 1024);
+    }
+    {
+        for (const std::string pair : {"upload_kb_per_s=", "upload_kb_per_s=8,000", "upload_kb_per_s=08000",
+                                       "upload_kb_per_s=5500k", "upload_kb_per_s=-1", "upload_kb_per_s=1048577",
+                                       "upload_step_kb_per_s=0", "upload_step_kb_per_s=500k",
+                                       "upload_step_kb_per_s=18014398509481984", "upload_floor_kb_per_s=-1",
+                                       "upload_floor_kb_per_s=abc", "upload_floor_kb_per_s=999999999999999999999"}) {
+            cld::Config c = base();
+            GovernorConfig b;
+            bool user_set = false;
+            const std::string key = pair.substr(0, pair.find('='));
+            std::istringstream in(pair);
+            ok(("config rejects " + pair).c_str(), c.load(in, "test", &err) && !load_budget(c, &b, &err) &&
+                                                      starts(err, key));
+            c = base();
+            ok(("-s rejects " + pair).c_str(), load_option(&c, false, pair, &user_set, &err) &&
+                                                   !load_budget(c, &b, &err) && starts(err, key));
+        }
+    }
+
+    {
+        const auto target = [&err](const char *name, bool shipped_conf, const std::vector<std::string> &pairs,
+                                   TargetSpec *out) {
             cld::Config c;
             define_keys(&c);
             if (shipped_conf && !c.load("cluster-render.conf", &err))
@@ -168,7 +210,7 @@ int main()
             if (!load_targets(c, 7, &t, &err))
                 return false;
             for (const TargetSpec &s : t)
-                if (s.name == "hud") {
+                if (s.name == name) {
                     *out = s;
                     return true;
                 }
@@ -178,57 +220,27 @@ int main()
         TargetSpec h;
         ok("hud_slot = auto as shipped: 0x323 at 800x480 giving way to 0x321,0x322, the F Series HUD's 0x373 at 480x240 "
            "giving way to 0x371,0x372 its alternate",
-           hud(true, {}, &h) && h.slot == 0x323 && h.width == 800 && h.height == 480 && h.yield_slots == standard_yield &&
+           target("hud", true, {}, &h) && h.slot == 0x323 && h.width == 800 && h.height == 480 && h.yield_slots == standard_yield &&
                h.alt_slot == 0x373 && h.alt_width == 480 && h.alt_height == 240 && h.alt_yield_slots == f_yield);
-        h = TargetSpec();
-        ok("hud_slot = auto by default as well", hud(false, {}, &h) && h.slot == 0x323 && h.alt_slot == 0x373);
-        h = TargetSpec();
+        ok("hud_slot = auto by default as well", target("hud", false, {}, &h) && h.slot == 0x323 && h.alt_slot == 0x373);
         ok("the F Series HUD's three lines in the local conf: taken as they are, no alternate",
-           hud(true, {"hud_slot = 0x373", "hud_size = 480x240", "hud_yield_slots = 0x371,0x372"}, &h) &&
+           target("hud", true, {"hud_slot = 0x373", "hud_size = 480x240", "hud_yield_slots = 0x371,0x372"}, &h) &&
                h.slot == 0x373 && h.width == 480 && h.height == 240 && h.yield_slots == f_yield && !h.alt_slot);
-        h = TargetSpec();
         ok("hud_slot = 0x323 in the local conf: the standard HUD, no alternate",
-           hud(true, {"hud_slot = 0x323"}, &h) && h.slot == 0x323 && h.width == 800 && !h.alt_slot);
-        h = TargetSpec();
+           target("hud", true, {"hud_slot = 0x323"}, &h) && h.slot == 0x323 && h.width == 800 && !h.alt_slot);
         ok("a hud_size of its own in the local conf: 0x323 at that size, no alternate, as before auto",
-           hud(true, {"hud_size = 640x320"}, &h) && h.slot == 0x323 && h.width == 640 && !h.alt_slot);
-        h = TargetSpec();
+           target("hud", true, {"hud_size = 640x320"}, &h) && h.slot == 0x323 && h.width == 640 && !h.alt_slot);
         ok("hud_yield_slots of its own in the local conf: 0x323, no alternate, as before auto",
-           hud(true, {"hud_yield_slots = 0x322"}, &h) && h.slot == 0x323 &&
+           target("hud", true, {"hud_yield_slots = 0x322"}, &h) && h.slot == 0x323 &&
                h.yield_slots == (std::vector<uint64_t>{0x322}) && !h.alt_slot);
-    }
 
-    {
-        /* The iDrive 7 map target's yield slots: the assisted driving view's
-         * 0x111 as shipped and by default, none when the local conf empties
-         * them. */
-        const auto map = [&err](bool shipped_conf, const std::vector<std::string> &pairs, TargetSpec *out) {
-            cld::Config c;
-            define_keys(&c);
-            if (shipped_conf && !c.load("cluster-render.conf", &err))
-                return false;
-            for (const std::string &p : pairs)
-                if (!c.set_pair(p, &err))
-                    return false;
-            std::vector<TargetSpec> t;
-            if (!load_targets(c, 7, &t, &err))
-                return false;
-            for (const TargetSpec &s : t)
-                if (s.name == "map") {
-                    *out = s;
-                    return true;
-                }
-            return false;
-        };
         const std::vector<uint64_t> adv = {0x111};
         TargetSpec m;
         ok("map_yield_slots as shipped: 0x111, 1500 ms",
-           map(true, {}, &m) && m.slot == 0x100 && m.yield_slots == adv && m.yield_ms == 1500);
-        m = TargetSpec();
-        ok("map_yield_slots by default: 0x111", map(false, {}, &m) && m.yield_slots == adv);
-        m = TargetSpec();
+           target("map", true, {}, &m) && m.slot == 0x100 && m.yield_slots == adv && m.yield_ms == 1500);
+        ok("map_yield_slots by default: 0x111", target("map", false, {}, &m) && m.yield_slots == adv);
         ok("map_yield_slots = (empty) in the local conf: no yield slots",
-           map(true, {"map_yield_slots ="}, &m) && m.yield_slots.empty());
+           target("map", true, {"map_yield_slots ="}, &m) && m.yield_slots.empty());
     }
 
     {
@@ -253,8 +265,9 @@ int main()
         ok("upper case name refused", refused(&c, "id8_Mine_size = 64x64"));
         ok("name with _ refused", refused(&c, "id8_my_widget_size = 64x64"));
         ok("empty name refused", refused(&c, "id8__size = 64x64") && refused(&c, "id8_size = 64x64"));
-        ok("guard_path, which nothing reads, accepted", !refused(&c, "guard_path = /tmp/g.txt") &&
-                                                           !refused(&c, "guard_path ="));
+        ok("guard_path accepted in local configs and visible to the warning",
+           c.set_pair("guard_path = /tmp/g.txt", &err) && c.has("guard_path"));
+        ok("empty guard_path accepted without a warning", c.set_pair("guard_path =", &err) && !c.has("guard_path"));
         ok("other prefixes refused", refused(&c, "id7_mine_size = 64x64") && refused(&c, "mine_size = 64x64") &&
                                          refused(&c, "foo = 1") && refused(&c, "foo += 1"));
         cld::Config plain;
@@ -282,6 +295,8 @@ int main()
         ok("a target by its keys alone loads on iDrive 8",
            loaded && t.size() == 6 && t[5].name == "mine" && t[5].slot == 43100301 && t[5].content == 43204020 &&
                t[5].scene_id == 0x4d4755000020ull && t[5].width == 2240 && t[5].height == 896 && t[5].linger_ms == 2000);
+        ok("only the shipped pop-up asks for static focus",
+           loaded && t.size() == 6 && !t[3].static_focus && t[4].static_focus && !t[5].static_focus);
         cld::Config d;
         define_keys(&d);
         d.set_pair("id8_targets += mine", &err);

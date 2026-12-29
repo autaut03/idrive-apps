@@ -7,6 +7,7 @@
  * It reads the head unit's current user account
  * (de.bmw.infotainment.personalization.SessionManager, field
  * currentUserAccountReference, a getter), read-only, when the app starts,
+ * once after each successful subscription,
  * every POLL_MS while a signed-in driver's currentUserOnChange subscription
  * is inactive (backing off when no user is signed in or reads fail), and
  * READ_RETRY_MS after a read that failed until
@@ -24,7 +25,8 @@
  * own render connection while the page is open (it owns the render's
  * control socket), else through a short connection of its own. setOwn(on)
  * asks patchd {"cmd":"profile-own","id","on"} the same way, for the Own
- * settings for this driver checkbox; refused, the profile is told again.
+ * settings for this driver checkbox, after checking the driver again.
+ * A missing reply leaves the set unknown until patchd confirms it.
  *
  * patchd not running is asked again at the next read. One that takes the
  * connection and does not answer is asked again after NO_ANSWER_MS,
@@ -301,6 +303,7 @@ class ProfileSync extends EventEmitter {
         this.profile = undefined;
         this.own = null;
         this._askedOwn = null;      /* the checkbox as pressed, until patchd answers */
+        this._ownUnknown = false;   /* a lost reply can also invalidate a shared-only status */
         this._confirmed = undefined; /* the profile that counts: the last valid id read, or NONE for good */
         this._loading = false;      /* the page's load runs */
         this._loadTries = 0;
@@ -323,9 +326,8 @@ class ProfileSync extends EventEmitter {
         }
         if (this._read && typeof this._read.onSubscribed === 'function') {
             this._read.onSubscribed(() => {
-                if (!this._stopped && !this._polling && !this._loading && this._failed === 0) {
-                    this._schedule(false);
-                }
+                // A switch between the getter and registration may send no event.
+                if (!this._stopped) this._poll(false);
             });
         }
     }
@@ -412,7 +414,8 @@ class ProfileSync extends EventEmitter {
      * says no driver has own settings, when the shared settings are the
      * only ones. */
     writeTarget() {
-        if (this._control && this._control.ownSettings === false && this._askedOwn === null) {
+        if (this._ownUnknown || this._askedOwn !== null) return null;
+        if (this._control && this._control.ownSettings === false) {
             return {};
         }
         return this.settled() ? { profile: this.profile, own: this.own ? 1 : 0 } : null;
@@ -428,7 +431,8 @@ class ProfileSync extends EventEmitter {
      * profile counts at once, so the page greys until patchd has it. */
     confirmWrite(w) {
         if (!('profile' in w)) {
-            return Promise.resolve(true);
+            const now = this.writeTarget();
+            return Promise.resolve(!!now && !('profile' in now));
         }
         const switches = this._switches;
         return Promise.resolve().then(() => this._read()).then((id) => {
@@ -538,13 +542,37 @@ class ProfileSync extends EventEmitter {
         return undefined;
     }
 
+    // Check inside the queue, even when the shared set is the only one.
+    // _take queues a switch behind this command, so do not await it here.
+    async _confirmOwn(id) {
+        const switches = this._switches;
+        let current;
+        try {
+            current = await this._read();
+        } catch (e) {
+            this.load();
+            return false;
+        }
+        if (this._stopped || switches !== this._switches) return false;
+        this._take(current, false);
+        return current === id;
+    }
+
     /* One command at a time; the reply sets profile and own and, when the
      * settings in effect changed, moves the render. */
     _ask(msg) {
-        const run = () => {
+        const run = async () => {
             if (this._stopped) {
                 this._askedOwn = null;
-                return undefined;
+                return;
+            }
+            if (msg.cmd === 'profile-own') {
+                const confirmed = await this._confirmOwn(msg.id);
+                if (!confirmed || this._stopped || !this.canChooseOwn() || this.profile !== msg.id) {
+                    this._askedOwn = null;
+                    this.emit('change');
+                    return;
+                }
             }
             const ev = `${msg.cmd}-reply`;
             /* an answer older than a page write since does not show what is stored */
@@ -568,6 +596,7 @@ class ProfileSync extends EventEmitter {
                     if (r && r.ev === ev && r.ok) {
                         this._retryAt = 0;
                         this._warned = null;
+                        this._ownUnknown = false;
                         this.profile = r.id;
                         this.own = r.own === true;
                         this._log.info(`driver profile: ${r.own ? 'its own' : 'the shared'} map settings${r.changed ? ', applied' : ''}`);
@@ -580,7 +609,8 @@ class ProfileSync extends EventEmitter {
                             this._warned = why;
                             this._log.warn(`patchd did not take ${msg.cmd}: ${why}`);
                         }
-                        if (msg.cmd === 'profile') {
+                        if (msg.cmd === 'profile' || !r) {
+                            if (msg.cmd === 'profile-own') this._ownUnknown = true;
                             this.profile = undefined;
                             this.own = null;
                             /* no answer outside a page load: asked again after a backoff */
@@ -600,7 +630,7 @@ class ProfileSync extends EventEmitter {
                     return shown;
                 });
         };
-        const p = this._chain.then(run, run);
+        const p = this._chain.then(run);
         this._chain = p.catch(() => {});
         return p;
     }
@@ -632,4 +662,4 @@ class ProfileSync extends EventEmitter {
     }
 }
 
-module.exports = { ProfileSync, sessionReader, IFACE, INSTANCE, FIELD, POLL_MS };
+module.exports = { ProfileSync, sessionReader, IFACE, INSTANCE, FIELD };

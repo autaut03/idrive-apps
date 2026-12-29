@@ -180,7 +180,9 @@ Every client's layers on a target are drawn in that target's scene.
   shown and the stock HMI's CarPlay turn box (content 0x01000310) is in its
   slot (0x105 or 0x103, found by itself with `guide_slots = auto`), the
   service covers that slot with an empty scene, so the box is hidden while
-  the map shows. A layer on `map` with `guide_hold` 0 keeps the box shown.
+  the map shows. BMW's seat-belt warning takes priority. The hold resumes
+  when the warning clears and the box returns. A layer on `map` with
+  `guide_hold` 0 keeps the box shown.
   A car that needs a fixed slot sets `guide_slots = 0x103` (or any slot) in
   `cluster-render.local.conf`.
 - **Scene ids** come from `scene_ids_allowed`: `map` 0x010004f0, the guide
@@ -205,6 +207,14 @@ Every client's layers on a target are drawn in that target's scene.
   with the head unit. From the second in a row the scene is published again, and every third in a row
   the service reconnects to RAMSES, at most once a minute. Each is logged
   as an `INCIDENT` line.
+- **Hidden map area** (iDrive 7). The KOMBI hides the map's area whenever
+  a content it remembers in that slot is unmapped, even while ours is
+  shown there: after a head-unit boot, a navigation map the HMI asks for
+  before it is ready fails to load, its unmap hides the area, and the map
+  shows black while the KOMBI still reports it shown. When content that
+  is not ours is unmapped within 60 s of a failed fetch (and not fetched
+  since) and the shown map's slot lists it, the map is unmapped and mapped again (no
+  fetch), which shows the area again; logged as `INCIDENT` lines.
 
 ### Upload budget
 
@@ -214,11 +224,24 @@ within one budget (`src/governor.h`, `kit/upload_pacer.h`):
 
 - The cap starts at the ceiling: `upload_kb_per_s` (5500 KB/s), or the
   remembered ceiling below it. When the link shows congestion (a shown
-  scene removed, heartbeat replies stalling, refused or slow flushes) it
+  scene removed, heartbeat replies stalling or slow, the display not
+  taking data, refused or slow flushes) it
   steps down by 500 KB/s, to 2000 KB/s at the least, and recovers slowly, up
   to the ceiling. A shown scene the KOMBI removes while the cap is above
   4000 KB/s lowers the ceiling for the rest of the drive. Clients get a
   `budget` event when the cap changes.
+- **Link loss.** The renderer watches for the display service to disappear
+  within 5 s of a heartbeat silence while a target is shown. That target
+  must have written during active upload in the last second or shown two
+  video updates at most a second apart, the last within 3 s of the silence
+  report. The report itself takes at least 2 s. This includes video on the
+  HUD even when the cluster map is off. HUD writes give no congestion points.
+  If the display stays away for 2 min with the head unit awake, the loss
+  counts as a removal. Sleep or a return within 2 min cancels the wait.
+  A step down without a removal in the 30 s before the loss counts toward
+  the same loss, so the cap falls just once. A pending loss is kept in
+  `upload-ceiling.lost` beside the remembered ceiling and counted at the
+  next start within 10 min if the head unit restarts during the wait.
 - **Remembered ceiling.** A removal also lowers the ceiling for later
   drives to one step below the level it came at, kept in
   `/var/opt/cluster-render/state/upload-ceiling`. After 3 clean drives at
@@ -233,13 +256,41 @@ within one budget (`src/governor.h`, `kit/upload_pacer.h`):
   cluster). On a removal, and when the display service goes away while a
   target is shown, the 30 s before it second by second: KB written, budget
   holds, offer-to-flush time and the deepest TCP send queue on the head
-  unit with its peer; once a minute, a summary of the same. In the car
-  logs none of these rose reliably before a removal, so none steers the
-  cap.
+  unit with its peer; once a minute, a summary of the same. With them, on
+  iDrive 7:
+  - The TCP connection the writes go over (the one whose send queue held
+    the most in a second of writes), read from `/proc/net/tcp` every
+    100 ms while writes go (`src/link_probe.h`): how low its queue came,
+    how long it went without draining to 16 KB, its retransmission
+    timeouts in a row, time with a window probe pending, and its
+    congestion window.
+  - The head unit's TCP segments retransmitted (`/proc/net/snmp`).
+  - The slowest reply to a DCSM heartbeat.
+
+  A second with a sign a healthy link does not show is evidence that the
+  link to the display falls behind (3 points, as a heartbeat silence; two
+  within 30 s step the cap down): a heartbeat reply of 500 ms to 1.5 s
+  (14-40 ms on a test unit at full upload; slower ones are left to the
+  heartbeat silence), a retransmission timeout on that
+  connection, or window probes pending 500 ms or more in the second.
 - Within the cap the top layers write first. A video frame whose exact
-  write the budget cannot cover goes as packed 4x4 blocks (with
-  `pan_blocks`), the exact picture follows when the budget allows, and only
-  the newest frame waits.
+  write the budget cannot cover (on the HUD: while the cluster's writes
+  wait, below) goes as packed 4x4 blocks (with `pan_blocks`), the exact
+  picture follows when the budget allows, and only the newest frame waits.
+- **Map updates.** A map can ask for smaller uploads with `map_updates` 1.
+  The service keeps at most one waiting shared slot and releases superseded
+  pictures without copying them. It trims exact writes to changed bytes,
+  subdividing small regions along 32-pixel luma and 16-sample chroma
+  boundaries when the savings cover the extra writes. A direct 1088×480
+  map compares each packed update with its destination buffer. When cheaper
+  it sends a table of distinct 4×4 blocks and their indices in that same
+  buffer. A refused map shader falls back to direct blocks. To keep colours
+  steady during a pan, the cluster map stays packed for at least 250 ms
+  after a large change. With only a marker moving, the exact picture can
+  return when the upload budget covers it. Once motion stops, a whole
+  exact refresh can span several flushes while the packed picture stays
+  visible. At 30 fps the map leaves at least 16 ms between ordinary
+  writes even when a deadline was missed.
 - **Always packed.** A video layer sent with `always_packed` 1 (optional,
   PROTOCOL.md; only to a service whose hello has `always_packed` 1) writes
   every update as packed 4x4 blocks, never the exact atlas, for about a
@@ -267,7 +318,10 @@ within one budget (`src/governor.h`, `kit/upload_pacer.h`):
 - **The HUD's share.** While `hud` has a layer, its layers and assets write
   from up to half of the budget, only as much as they spend; what the HUD
   leaves goes to the cluster. With the cluster idle the HUD gets the whole
-  cap. Together they never exceed it.
+  cap. Together they never exceed it. A new HUD video frame (with
+  `pan_blocks`) goes as packed blocks while the cluster's side of the budget
+  is in debt, and exact otherwise, so a moving map on both keeps the HUD at
+  its rate and leaves the cluster most of the cap.
 - Video tiles wholly covered by opaque layers drawn above them are not
   written while they stay hidden (`src/occlusion.h`). Opaque means a video,
   or an image where its pixels have alpha 255, drawn unturned, unanimated
@@ -275,6 +329,48 @@ within one budget (`src/governor.h`, `kit/upload_pacer.h`):
 
 `cluster-render status` and `/run/cluster-render/status.txt` show the cap,
 why it is what it is, and the remembered ceiling.
+`/run/cluster-render/counters.txt` holds the bytes, frames and budget holds
+every layer has written since the start (`upload: bytes=… frames=…
+holds=…`), rewritten each second something is written, for the upload's
+rate a second.
+
+### Stage timing
+
+`/run/cluster-render/stages.txt` shows where the video layers' uploads
+spend their time, in windows of 10 s. It holds the last 30 windows that had
+any upload or flush, oldest first, a blank line between them, and is
+rewritten as each window closes. It lives in RAM and "Save logs" collects
+it with the other files of `/run/cluster-render`. A window:
+
+```
+window: unix=1797606266 ms=10000 frames=287 writes=290 bytes=31457280 loop_cpu_ms=1734
+take: n=287 wall_mean=812 wall_p95=1203 wall_max=2101 cpu_mean=800 cpu_p95=1190 cpu_max=2080
+tiles: n=290 ...
+pack: n=12 ... pool_mean=4100 pool_p95=5200 pool_max=6020
+```
+
+- `window:` the time of day it closed (`unix`, seconds), its length in ms,
+  the new frames and the writes (frames, settled tiles, the exact atlas
+  coming back) that flushes carried, their bytes, and the CPU time of the
+  service's loop thread over the window.
+- One line a step that ran in the window: `n` samples, then the mean, 95th
+  percentile and largest of their wall time (`wall_…`) and of the CPU time
+  of the loop thread they ran on (`cpu_…`), all in µs. The 95th percentile
+  is taken from the window's first 4096 samples of a step; the count, mean
+  and largest from all of them.
+
+| Step | What it times |
+|---|---|
+| `take` | copying a frame into the layer, rounding its levels on the way (one pass): out of its shared slot when the layer stages it, or out of the client's message or slot when it arrives |
+| `tiles` | comparing the frame with what the buffer holds, 64x64 tile by tile, and planning the write (whole, rects, quiet tiles); also the packed picture's comparison and held tiles' check |
+| `trim` | narrowing a map's planned rects to the bytes that differ (`map_updates`) |
+| `pack` | packing 4x4 blocks: the picture's blocks on the loop thread and two helpers, or with `always_packed` finding the blocks that changed and packing those; `pool_…` is the CPU time of every packing thread together |
+| `map` | the map's block dictionary and its diff with the bank written before (`map_updates`) |
+| `write` | handing the rects to the renderer (`setData`), each rect's rows gathered first |
+| `stage` | a layer's update once its frame clock and the budget let it go, the steps above included (`take` only for a frame from a shared slot); updates that find nothing to write count too |
+| `flush` | every target's flush to the display, all its layers' writes together |
+
+Timing costs a few clock reads a step and is always on.
 
 ### Layers
 
@@ -394,6 +490,75 @@ holds its target until its whole rewrite goes.
   whose frames (or repeats) stop for `stall_ms` stops wanting its slot.
 - On SIGTERM every target is released.
 
+### Shader pacing
+
+On iDrive 7 the KOMBI's renderer runs under a watchdog that restarts the
+cluster and the HUD when one pass of its render loop takes 1.2 s. Uploads
+and scene changes are spread over its frames, but each app shader it has not
+had since its display service came up is compiled inside one pass, and
+compiled shaders stay until it restarts. Many new shaders at once (a theme
+of dozens of pieces, each with a shader of its own, or every scene mapped
+again after a restart) add up to one long pass. cluster-render therefore
+lets up to `shader_burst` (16) new shaders reach it at once, then one every
+`shader_pace_ms` (125 ms) across targets: an app with up to a burst of
+shaders of its own shows at once, and a layer or mesh part bringing one past
+that waits its turn (`a new shader waits its turn on the display`). A layer
+whose shaders the KOMBI already has goes at once. A new shader goes into a
+target's scene only while the KOMBI fetches it or has it; what goes in
+while it fetches counts against the burst until it has it, and if the fetch
+fails the layers that brought it wait their turn again for the next.
+When the display service goes away the scenes go too, and they are published
+again the same way. `shader_pace_ms = 0`: no pacing. Nothing is refused:
+pacing only spreads new shaders out. A single shader too costly to compile
+or draw is left to the loss guard, which counts a layer's paced arrival as
+its app's change.
+
+### Loss guard
+
+An app's layers too heavy for the KOMBI make it restart 1-3 s after they
+reach it (iDrive 7, seen on the car): the cluster and the HUD go dark, the
+display service (Dcsm2) goes away and comes back 8-60 s later, and the same
+layers are mapped again. The loss guard (`src/loss_guard.h`) keeps such an
+app off the display so the loop ends, while the other apps keep drawing:
+
+- **Suspects.** When the display service goes away, an app is a suspect
+  when, within `loss_guard_window_ms` (10 s) before it, a target it draws on
+  (a visible layer or a scene) was mapped (or fetched for a preload), or it
+  made a layer, asset, canvas or scene on a target asked for, or sent a
+  layer's first content. Every target is mapped again when the display
+  service comes back, so a loop always has suspects.
+- **Strikes.** The display service back within `loss_guard_ignition_ms` (2
+  min) is a strike against a lone suspect. With two or more suspects no one
+  is struck.
+- **One at a time.** After a loss with any suspect, the apps come back one
+  at a time: the first (fewest strikes, then the one connected first) keeps
+  its connection; every other app's connections close, so their layers leave
+  the scenes, and their reconnects are not answered until their turn. The
+  next app's turn comes once the one before has had its content on the
+  display (a visible layer or a scene shown, each target it wants shown, no
+  layer waiting for its first frame) longer than the window, or at the
+  latest after 30 s (20 s past the window when that is longer). A loss
+  meanwhile can strike only the app let in last, one let in before that
+  which made something within the window, or one whose turn ended before its
+  content was shown. Two of them in the window strike nobody; a second such
+  loss in a row strikes the one whose event came last before it (of two at
+  once, the one let in later), so the loop ends. A loss with no suspect (the
+  KOMBI restarting by itself) strikes nobody and leaves every app connected.
+- **Quarantine.** `loss_guard_strikes` (2) strikes within
+  `loss_guard_span_ms` (10 min) quarantine the app until the next ignition
+  cycle or service start: its connections close, and its reconnects get a
+  `quarantine` event with the reason in place of the hello, and nothing they
+  send reaches the display. One log line names the app and the timings;
+  `cluster-render status` lists strikes, quarantines and the apps waiting
+  their turn.
+- **Ignition cycle.** The display service away `loss_guard_ignition_ms` or
+  more, or the head unit asleep that long, forgets every strike, ends every
+  quarantine and lets every app back at once. What came before a sleep is
+  never a suspect.
+- Nothing is kept on disk. `loss_guard_window_ms = 0` or `loss_guard_strikes
+  = 0` turns the guard off. iDrive 8's DCSM never reports going away, so the
+  guard only acts on iDrive 7.
+
 ### Identity and packaging
 
 `hmi_5000` (the one uid allowed Dcsm2 and the RAMSES offers), participant
@@ -437,8 +602,8 @@ node release/tool_artifact.js native/cluster-render --out /tmp/kit   # runs make
 [`cluster-render.conf`](cluster-render.conf) lists every setting with its
 default: the generation (`auto`, `7` or `8`), the identity, the targets
 (slot, content class, scene id, size, linger; on iDrive 8 the `id8_` ones),
-the targets that take scene files, the guide hold, the upload budget and
-the tick. A unit's own settings go in
+the targets that take scene files, the guide hold, the upload budget,
+shader pacing, the loss guard and the tick. A unit's own settings go in
 `/var/opt/cluster-render/cluster-render.local.conf`, which updates keep;
 each key there replaces the shipped value, and `key += a,b` adds to a list.
 `-s key=value` on the command line overrides both. An error in the shipped
@@ -456,9 +621,11 @@ show it ([abi/ABI27.md](abi/ABI27.md)). A target's slot is a category and
 `id8_<target>_content` the content offered in it. An offered target is
 `parked` until the cluster shows it; the cluster shows some categories by
 itself (the middle, the HUD, and the head unit's own guiding panel) and a
-widget once it is picked in its widget menu. It takes a shown widget back on every layout
-change and shows it again 1 to 7 s later. There is no take-over and no
-guide hold, and `panel` does not exist (a layer on it is refused).
+widget once it is picked in its widget menu. On `23w50`, KOMBI takes back
+the shown widget on a layout change and leaves it parked. With `remember`,
+the service requests focus to restore the saved widget for the new layout.
+There is no take-over and no guide hold, and `panel` does not exist (a layer
+on it is refused).
 
 | Target | Category | Content | Size | Where |
 |---|---|---|---|---|
@@ -480,6 +647,23 @@ guide hold, and `panel` does not exist (a layer on it is refused).
   widget), `_layouts` (a mask of the cluster views it is shown in; 1 is
   ROAD) and `_focus` 1 (the cluster switches to the widget by itself
   when it is offered).
+- **Remember a widget.** Set `remember` to 1 on a layer of a dynamic widget
+  with `_focus = 0`. The default is 0. A visible layer that is ready or
+  prewarmed opts its target in, and `set` can change this while it is offered.
+  The service saves the last widget shown in each layout in
+  `/var/opt/cluster-render/state/widget-selection`; showing a dynamic widget
+  with no layer opted in clears that layout's entry. It asks the cluster for
+  the saved widget 300 ms after the first layout report of a new offer (start
+  or wake), a layout change, a release of the widget while a system overlay
+  hid it, the end of a static-focus pop-up that interrupted it, or the layer
+  opting in while the widget is parked. The request stays, the widget hidden
+  or not, until the cluster releases the shown widget, the layout changes,
+  another widget shows, the layer opts out, the offer stops or a static-focus
+  pop-up is offered. A refused request waits for the next of the moments
+  that ask for the widget. When the cluster reports `NotFocused` while the
+  widget is shown and then releases it, the driver picked another widget:
+  2 s later, unless it is focused again or the layout changes, that layout's
+  entry is cleared, at once if the offer ends or the layer opts out first.
 - **Your own widget.** A target is its keys: `id8_<name>_<field>` for any
   name of lowercase letters and digits, with the fields `category`,
   `content`, `scene_id`, `size`, `linger_ms`, `description`, `order`,

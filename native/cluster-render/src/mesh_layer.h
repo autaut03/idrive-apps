@@ -74,8 +74,6 @@ public:
     bool set_pose(uint32_t part, const Pose &p);
     /* The part's pose as the client set it. */
     Pose pose(uint32_t part) const;
-    bool set_uniform(uint32_t part, const std::string &name, const float *v, int n);
-    bool set_uniform(uint32_t part, const std::string &name, UniformType t, const float *v, uint32_t elements);
     /* The effects its parts are drawn by. */
     std::vector<int> effects() const;
     /* The part's effect; 0 for a pivot or no such part. */

@@ -23,11 +23,7 @@ var CASES = path.join(__dirname, '..', '..', '..', 'cluster-render', 'test', 'he
 var CARPLAY_PATCH = path.join(__dirname, '..', 'carplay_patch.js');
 var AAPD_PATCH = path.join(__dirname, '..', 'aapd_patch.js');
 
-var fails = 0;
-function ok(name, cond, detail) {
-    process.stdout.write((cond ? 'ok   ' : 'FAIL ') + name + (detail !== undefined && !cond ? '  — ' + detail : '') + '\n');
-    if (!cond) fails++;
-}
+var ok = require('./checks.js')();
 function run(script, args) {
     var r = cp.spawnSync(process.execPath, [script].concat(args), { encoding: 'utf8' });
     return { code: r.status, out: (r.stdout || '') + (r.stderr || '') };
@@ -79,7 +75,8 @@ try {
 
     fresh();
     headUnit.set(headUnit.HIGH);
-    run(earlier.script(), ['apply', '--panel', 'high', '--target', tgt, '--yes', '--unproven']);
+    var applied = run(earlier.script(), ['apply', '--panel', 'high', '--target', tgt, '--yes', '--unproven']);
+    ok('HIGH: 0.10.12 patches carplay on disk', applied.code === 0 && !fs.readFileSync(tgt).equals(stock), applied.out);
     headUnit.set(headUnit.NONE);
     var r = run(CARPLAY_PATCH, ['revert', '--target', tgt, '--yes']);
     ok('no hwvariant=: carplay revert restores the original an earlier release patched', r.code === 0 && fs.readFileSync(tgt).equals(stock), r.out);
@@ -98,5 +95,5 @@ try {
     cp.execFileSync('rm', ['-rf', dir]);
 }
 
-process.stdout.write(fails ? fails + ' FAILED\n' : 'all passed\n');
-process.exit(fails ? 1 : 0);
+process.stdout.write(ok.fails ? ok.fails + ' FAILED\n' : 'all passed\n');
+process.exit(ok.fails ? 1 : 0);

@@ -146,6 +146,18 @@ fs.readFileSync(path.join(root, 'daemon', 'Cargo.lock'), 'utf8').split('[[packag
         assert(notices.indexOf('\n' + n + ' ' + v + '\n') >= 0, 'THIRD_PARTY_NOTICES names ' + n + ' ' + v + ': run daemon/tools/notices.js');
     });
 assert(/\nmusl libc /.test(notices) && /\nThe Rust Standard Library \d/.test(notices), 'musl and the Rust standard library noticed');
+/* The turn card's font is Roboto, under the Apache License 2.0: its text
+ * ships beside the binary that holds the glyphs. */
+assert(c.files.some(function (f) { return f.path === 'LICENSE-Apache-2.0.txt' && f.from === 'LICENSES/Apache-2.0.txt' && f.mode === '0644'; }) &&
+    /Apache License\s+Version 2\.0/.test(fs.readFileSync(path.join(root, 'LICENSES', 'Apache-2.0.txt'), 'utf8')), 'the Apache License 2.0 installed');
+/* The road font's packs of other scripts are drawn from Noto, under the SIL
+ * Open Font License 1.1: every pack in fonts/ installed under its name, the
+ * license's text beside them. */
+fs.readdirSync(path.join(root, 'fonts')).forEach(function (n) {
+    assert(c.files.some(function (f) { return f.path === 'fonts/' + n && f.from === 'fonts/' + n && f.mode === '0644'; }), n + ' installed');
+});
+assert(c.files.some(function (f) { return f.path === 'LICENSE-OFL-1.1.txt' && f.from === 'LICENSES/OFL-1.1.txt' && f.mode === '0644'; }) &&
+    /SIL OPEN FONT LICENSE Version 1\.1/.test(fs.readFileSync(path.join(root, 'LICENSES', 'OFL-1.1.txt'), 'utf8')), 'the SIL Open Font License 1.1 installed');
 assert(c.files.some(function (f) { return f.path === 'journal_keep.js'; }), 'journal_keep.js installed: what the units run in an earlier release\'s current/');
 console.log('ok   journal and logs units: in recmgr, ordered against none of the head unit\'s, started by a timer 10 s after boot or on demand, no core dumps, root only in node and the firewall unit');
 
@@ -201,6 +213,10 @@ fallback(rec.ExecStart[0], 'woc-recovery', 'recovery.js', '', RECOVERY_MODES);
     var b = unit(svc === 'aapd' ? 'waze-on-cluster-aa-boot.service' : 'waze-on-cluster-boot.service').ExecStart;
     assert.strictEqual(b.length, 1);
     fallback(b[0].replace(/^-/, ''), 'woc-recovery', 'recovery.js', 'boot ' + svc, RECOVERY_MODES);
+});
+['waze-on-cluster-boot.service', 'waze-on-cluster-aa-boot.service'].forEach(function (name) {
+    assert.deepStrictEqual(unit(name).ExecStartPre, ["-/bin/sh -c 'd=/run/waze-on-cluster/layouts; " +
+        "mkdir -p \"$$d\" && chown hmi_5000:video \"$$d\" && chmod 2775 \"$$d\"'"], name + ': the layouts folder there before carplay and aapd start');
 });
 assert(c.files.some(function (f) { return f.path === 'woc-recovery' && f.from === 'build/target/woc-recovery' && f.mode === '0755'; }), 'woc-recovery installed');
 assert(c.files.some(function (f) { return f.path === 'recovery.js'; }), 'recovery.js installed: the boot steps, the watcher\'s boot decision, an earlier release\'s unit');

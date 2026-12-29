@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MPL-2.0
  * Copyright (C) 2026 Robert Nisipeanu */
 #include "block_pack.h"
+#include "block_shader.h"
+
+#include <time.h>
 
 #include <algorithm>
 #include <cmath>
@@ -17,30 +20,37 @@
 namespace crk {
 
 /* Pixel p = floor(v_uv * u_size), as the atlas shader places it (row 0 at
- * the top). Its block's two texels are fetched at their centres; every value
- * is an integer held exactly in a highp float, so floor, mod and the powers
- * of two below are exact. */
-const char *const kBlockFragmentShader = R"(#version 100
+ * the top). Four rows of blocks share one row of two indices per texel.
+ * Divide at the centre of an index so an approximate reciprocal cannot
+ * round an exact row boundary down to the previous row. */
+const char *const kMapLookup = R"(
+uniform float u_indexed;
+vec2 map_block(vec2 blk) {
+    if (u_indexed < 0.5) return blk;
+    float x = mod(blk.y, 4.0) * 136.0 + floor(blk.x * 0.5);
+    vec2 uv = (vec2(x, floor(blk.y * 0.25)) + 0.5) / vec2(544.0, 120.0);
+    vec4 ids = texture2D(u_image, uv);
+    vec2 id = mod(blk.x, 2.0) < 0.5 ? ids.rg : ids.ba;
+    float ix = byte_of(id.x) + 256.0 * byte_of(id.y);
+    float row = floor((ix + 0.5) / 272.0);
+    return vec2(ix - row * 272.0, 30.0 + row);
+}
+)";
+
+static const char *const kBlockHeader = R"(#version 100
 precision highp float;
 uniform sampler2D u_image;
 uniform vec2 u_size;
 uniform float u_opacity;
 varying vec2 v_uv;
-float byte_of(float s) { return floor(s * 255.0 + 0.5); }
-vec3 rgb565(float lo, float hi) {
-    float r = floor(hi * 0.125);
-    float g_hi = hi - r * 8.0;
-    float g_lo = floor(lo * 0.03125);
-    float b = lo - g_lo * 32.0;
-    float g = g_hi * 8.0 + g_lo;
-    return vec3(r * (1.0 / 31.0), g * (1.0 / 63.0), b * (1.0 / 31.0));
-}
-void main() {
+)" CRK_BLOCK_DECODE_GLSL;
+static const char *const kBlockCoords = R"(void main() {
     vec2 p = clamp(floor(v_uv * u_size), vec2(0.0), u_size - 1.0);
     vec2 blk = floor(p * 0.25);
     vec2 q = p - blk * 4.0;
     vec2 inv_tex = vec2(2.0, 4.0) / u_size;
-    float ty = (blk.y + 0.5) * inv_tex.y;
+)";
+static const char *const kBlockColor = R"(    float ty = (blk.y + 0.5) * inv_tex.y;
     vec4 e = texture2D(u_image, vec2((blk.x * 2.0 + 0.5) * inv_tex.x, ty));
     vec4 s = texture2D(u_image, vec2((blk.x * 2.0 + 1.5) * inv_tex.x, ty));
     vec3 c0 = rgb565(byte_of(e.r), byte_of(e.g));
@@ -52,6 +62,14 @@ void main() {
     float w = sel < 0.5 ? 0.0 : sel < 1.5 ? 1.0 : sel < 2.5 ? (1.0 / 3.0) : (2.0 / 3.0);
     gl_FragColor = vec4(mix(c0, c1, w), u_opacity);
 })";
+
+static const std::string direct = std::string(kBlockHeader) + kBlockCoords + kBlockColor;
+const char *const kBlockFragmentShader = direct.c_str();
+
+std::string map_block_shader()
+{
+    return std::string(kBlockHeader) + kMapLookup + kBlockCoords + "    blk = map_block(blk);\n" + kBlockColor;
+}
 
 namespace {
 
@@ -461,6 +479,14 @@ void pack_rows(const uint8_t *atlas, uint32_t w, uint32_t h, uint32_t by0, uint3
     pack_part(atlas, w, h, 0, bw, by0, by1, out + (size_t)by0 * bw * 8, bw, simd, scratch);
 }
 
+int64_t thread_cpu_ns()
+{
+    struct timespec ts;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+        return 0;
+    return (int64_t)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
 /* Persistent worker pool for multi-threaded pack_blocks(): lazily grows up to
  * the requested helper count and joins cleanly at process exit. */
 class PackPool {
@@ -473,29 +499,28 @@ public:
         }
         cv_work_.notify_all();
         for (std::thread &t : workers_)
-            if (t.joinable())
-                t.join();
+            t.join();
     }
 
-    void run(const uint8_t *atlas, uint32_t w, uint32_t h, uint8_t *out, uint32_t n)
+    void run(const uint8_t *atlas, uint32_t w, uint32_t h, uint8_t *out, uint32_t n, uint64_t *cpu_ns)
     {
         std::lock_guard<std::mutex> call_lock(call_mu_);
         const uint32_t want = n - 1;
-        if (workers_.size() < want) {
-            try {
-                while (workers_.size() < want) {
-                    const uint32_t idx = (uint32_t)workers_.size();
-                    workers_.emplace_back([this, idx] { worker(idx); });
-                }
-            } catch (const std::system_error &) {
-                /* No thread to spare: pack with the workers already running. */
+        try {
+            while (workers_.size() < want) {
+                const uint32_t idx = (uint32_t)workers_.size();
+                workers_.emplace_back([this, idx] { worker(idx); });
             }
+        } catch (const std::system_error &) {
+            /* No thread to spare: pack with the workers already running. */
         }
         const uint32_t active_workers = std::min<uint32_t>(want, (uint32_t)workers_.size());
         const uint32_t parts = active_workers + 1;
         const uint32_t rows = h / 4;
         if (active_workers == 0) {
             pack_rows(atlas, w, h, 0, rows, out, true, &caller_scratch_);
+            if (cpu_ns)
+                *cpu_ns = 0;
             return;
         }
         {
@@ -508,12 +533,16 @@ public:
             parts_ = parts;
             active_workers_ = active_workers;
             remaining_ = active_workers;
+            timed_ = cpu_ns != nullptr;
+            workers_cpu_ns_ = 0;
             gen_++;
         }
         cv_work_.notify_all();
         pack_rows(atlas, w, h, 0, rows / parts, out, true, &caller_scratch_);
         std::unique_lock<std::mutex> lock(mu_);
         cv_done_.wait(lock, [this] { return remaining_ == 0; });
+        if (cpu_ns)
+            *cpu_ns = workers_cpu_ns_;
     }
 
 private:
@@ -525,30 +554,31 @@ private:
             const uint8_t *atlas = nullptr;
             uint8_t *out = nullptr;
             uint32_t w = 0, h = 0, by0 = 0, by1 = 0;
-            bool run_slice = false;
+            bool timed = false;
             {
                 std::unique_lock<std::mutex> lock(mu_);
                 cv_work_.wait(lock, [this, seen] { return stop_ || gen_ != seen; });
                 if (stop_)
                     return;
                 seen = gen_;
-                if (idx < active_workers_) {
-                    run_slice = true;
-                    atlas = atlas_;
-                    w = w_;
-                    h = h_;
-                    out = out_;
-                    const uint32_t t = idx + 1;
-                    by0 = rows_ * t / parts_;
-                    by1 = rows_ * (t + 1) / parts_;
-                }
+                if (idx >= active_workers_)
+                    continue;
+                atlas = atlas_;
+                w = w_;
+                h = h_;
+                out = out_;
+                const uint32_t t = idx + 1;
+                by0 = rows_ * t / parts_;
+                by1 = rows_ * (t + 1) / parts_;
+                timed = timed_;
             }
-            if (run_slice) {
-                pack_rows(atlas, w, h, by0, by1, out, true, &scratch);
-                std::lock_guard<std::mutex> lock(mu_);
-                if (--remaining_ == 0)
-                    cv_done_.notify_one();
-            }
+            const int64_t cpu0 = timed ? thread_cpu_ns() : 0;
+            pack_rows(atlas, w, h, by0, by1, out, true, &scratch);
+            const int64_t spent = timed ? std::max<int64_t>(0, thread_cpu_ns() - cpu0) : 0;
+            std::lock_guard<std::mutex> lock(mu_);
+            workers_cpu_ns_ += (uint64_t)spent;
+            if (--remaining_ == 0)
+                cv_done_.notify_one();
         }
     }
 
@@ -562,7 +592,8 @@ private:
     uint8_t *out_ = nullptr;
     uint32_t w_ = 0, h_ = 0, rows_ = 0, parts_ = 1, active_workers_ = 0, remaining_ = 0;
     uint64_t gen_ = 0;
-    bool stop_ = false;
+    uint64_t workers_cpu_ns_ = 0;   /* the workers' CPU time on the call, when timed_ */
+    bool stop_ = false, timed_ = false;
 };
 
 PackPool &pack_pool()
@@ -594,15 +625,17 @@ void pack_blocks_scalar(const uint8_t *atlas, uint32_t w, uint32_t h, uint8_t *o
     pack_rows(atlas, w, h, 0, h / 4, out, false, &local_scratch());
 }
 
-void pack_blocks(const uint8_t *atlas, uint32_t w, uint32_t h, uint8_t *out, unsigned threads)
+void pack_blocks(const uint8_t *atlas, uint32_t w, uint32_t h, uint8_t *out, unsigned threads, uint64_t *cpu_ns)
 {
     const uint32_t rows = h / 4;
     const uint32_t n = std::max(1u, std::min(threads, rows));
     if (n <= 1) {
         pack_rows(atlas, w, h, 0, rows, out, true, &local_scratch());
+        if (cpu_ns)
+            *cpu_ns = 0;
         return;
     }
-    pack_pool().run(atlas, w, h, out, n);
+    pack_pool().run(atlas, w, h, out, n, cpu_ns);
 }
 
 void pack_block_rect(const uint8_t *atlas, uint32_t w, uint32_t h, uint32_t bx0, uint32_t by0, uint32_t bx1,

@@ -29,6 +29,9 @@ public:
      * id8_<target>_<field>, settings.h). Unset: none. */
     std::function<bool(const std::string &key)> extra_keys;
 
+    /* Reports the parsed key even when an override repeats its current value. */
+    std::function<void(const std::string &key)> on_set;
+
     bool load(const std::string &path, std::string *err);
     /* The same from a stream already open; name stands for it in errors. */
     bool load(std::istream &in, const std::string &name, std::string *err);

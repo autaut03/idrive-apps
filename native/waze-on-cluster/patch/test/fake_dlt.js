@@ -26,27 +26,26 @@ var path = require('path');
 
 function listen(server, address) { return new Promise(function (r) { server.listen(address, r); }); }
 
-module.exports = async function fakeDlt(dir) {
-    var CAP = path.join(dir, 'capture'), PROC = path.join(dir, 'proc'), TRACE = path.join(dir, 'trace');
-    var env = { WOC_CAPTURE_DIR: CAP, WOC_DLT_SOCKET: path.join(dir, 'ctrl'), WOC_TRACE_DIR: TRACE, WOC_DLT_PROC: PROC,
-        WOC_CAPTURE_SOCK: path.join(CAP, 'control.sock') };
-    var modes = [], tcp = null, conns = [];
+async function listener(env, lowerCase) {
+    var PROC = env.WOC_DLT_PROC, TRACE = env.WOC_TRACE_DIR;
+    var tcp = null, conns = [];
     fs.mkdirSync(path.join(PROC, '9', 'fd'), { recursive: true });
     fs.mkdirSync(path.join(PROC, 'net'));
-    fs.mkdirSync(TRACE);
     fs.writeFileSync(path.join(PROC, '9', 'comm'), 'dlt-daemon\n');
-    fs.symlinkSync('/run/dlt-files/dltpipes/dlt99', path.join(PROC, '9', 'fd', '10'));
+    var clientFD = path.join(PROC, '9', 'fd', '10');
+    fs.symlinkSync('/run/dlt-files/dltpipes/dlt99', clientFD);
     var reserve = net.createServer();
     await listen(reserve, { host: '127.0.0.1', port: 0 });
     env.WOC_DLT_PORT = String(reserve.address().port);
     await new Promise(function (r) { reserve.close(r); });
+    var port = Number(env.WOC_DLT_PORT).toString(16);
     function netState(open) {
-        fs.writeFileSync(path.join(PROC, 'net', 'tcp'), open ? '0: 0100007F:' + Number(env.WOC_DLT_PORT).toString(16).toUpperCase() +
+        fs.writeFileSync(path.join(PROC, 'net', 'tcp'), open ? '0: 0100007F:' + (lowerCase ? port : port.toUpperCase()) +
             ' 00000000:0000 0A\n' : 'sl local_address rem_address st\n');
     }
     async function openTCP() {
         if (tcp) return;
-        tcp = net.createServer(function (c) { conns.push(c); c.on('error', function () {}); });
+        tcp = net.createServer(function (c) { conns.push(c); c.on('error', function () {}); c.resume(); });
         await listen(tcp, { host: '127.0.0.1', port: Number(env.WOC_DLT_PORT) });
         netState(true);
     }
@@ -63,6 +62,17 @@ module.exports = async function fakeDlt(dir) {
         fs.writeFileSync(path.join(TRACE, '12_dltd.idlt'), mode === 0 ? '2026/10/26 12:00:00 1 Tracing OFF: Switched to log mode off state \n'
             : '2026/10/26 12:00:00 1 Tracing ON: Switched to buffer state for socket connections \n');
     }
+    netState(false);
+    return { clientFD, openTCP, closeTCP, trace, open: function () { return !!tcp; } };
+}
+
+module.exports = async function fakeDlt(dir) {
+    var CAP = path.join(dir, 'capture'), PROC = path.join(dir, 'proc'), TRACE = path.join(dir, 'trace');
+    var env = { WOC_CAPTURE_DIR: CAP, WOC_DLT_SOCKET: path.join(dir, 'ctrl'), WOC_TRACE_DIR: TRACE, WOC_DLT_PROC: PROC,
+        WOC_CAPTURE_SOCK: path.join(CAP, 'control.sock') };
+    var modes = [];
+    var { openTCP, closeTCP, trace, open } = await listener(env);
+    fs.mkdirSync(TRACE);
     var ctrl = net.createServer(function (c) {
         var buf = Buffer.alloc(0);
         c.on('error', function () {});
@@ -83,14 +93,13 @@ module.exports = async function fakeDlt(dir) {
             c.end(Buffer.from(reply, 'hex'));
         });
     });
-    netState(false);
     trace(2);
     await listen(ctrl, env.WOC_DLT_SOCKET);
     var api = {
         delay: 0,
         env: env,
         modes: modes,
-        open: function () { return !!tcp; },
+        open: open,
         trace: trace,
         state: function () { try { return JSON.parse(fs.readFileSync(path.join(CAP, 'state.json'), 'utf8')); } catch (e) { return {}; } },
         command: function (cmd) {
@@ -112,3 +121,5 @@ module.exports = async function fakeDlt(dir) {
     };
     return api;
 };
+
+module.exports.listener = listener;

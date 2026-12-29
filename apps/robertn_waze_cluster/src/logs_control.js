@@ -100,7 +100,14 @@ class LogsControl extends EventEmitter {
     /* ROWS rows: the archives, newest first, then empty ones. */
     rows() {
         const list = (this.state && this.state.archives) || [];
-        return Array.from({ length: ROWS }, (_, i) => (list[i] ? `${list[i].name} · ${size(list[i].size)}` : ''));
+        return Array.from({ length: ROWS }, (_, i) => {
+            if (!list[i]) {
+                return '';
+            }
+            // The archive's UTC timestamp and size fit together on one line.
+            const label = list[i].name.replace(/^woc-logs-(\d{4})(\d\d)(\d\d)T(\d\d)(\d\d)(\d\d)Z\.tar\.gz$/, '$1-$2-$3 $4:$5:$6 UTC');
+            return `${label} · ${size(list[i].size)}`;
+        });
     }
 }
 

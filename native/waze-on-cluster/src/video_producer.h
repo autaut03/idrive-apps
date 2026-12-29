@@ -51,6 +51,19 @@
  * watch and the minute's tally as the whole frame's do, sampled at their
  * size. Without set_part nothing of it runs.
  *
+ * Layouts (set_layout, layout_state.h). The decoder serves the layout asked
+ * for from the access unit switch_at picks for it: the first IDR arriving
+ * soon after the view notice, else the first frame arriving a frame interval
+ * after it (an RTP access unit's arrival is its last packet's; raw bytes
+ * arrive as they are read). The notice reaches this process on the main
+ * loop, so a frame decoded before it got here keeps the layout before. Its
+ * frames come at the layout's size (take()), the first after a switch
+ * counted as a change, sampled as a part's are. No keyframe is asked for.
+ * Each projection's stream (CarPlay's, Android Auto's) has its layout, each
+ * switched so; a picture takes the one whose crop is of its sequence's
+ * size (Decoder::set_layout), from the first picture of a stream of the
+ * other's size on. Without set_layout nothing of it runs.
+ *
  * Losses (stream_health.h). A lost packet costs only the NAL unit it was in
  * (rtp_h264.h); the decoder decodes through it and the frames it flags
  * corrupted are shown all the same. A gap is a new stream or a loss
@@ -77,6 +90,7 @@
 #include "gap_settler.h"
 #include "h264_source.h"
 #include "keyframe_wait.h"
+#include "layout_state.h"
 #include "packet_queue.h"
 #include "picture_pace.h"
 #include "rtp_h264.h"
@@ -129,19 +143,19 @@ public:
      * buffer comes back for the next one), or with *same the picture last
      * taken again (*frame untouched); false when there is none. With part,
      * the part of the frame it is (set_part; unset: the whole frame). */
-    bool take(std::vector<uint8_t> *frame, uint64_t *id, bool *same, OutputPart *part = nullptr);
+    bool take(std::vector<uint8_t> *frame, uint64_t *id, bool *same, OutputPart *part = nullptr, uint32_t *w = nullptr,
+              uint32_t *h = nullptr, HudPart *hud = nullptr);
+    /* The layout of projection `stream` (Decoder::kLayouts of them) the
+     * decoder serves from the access unit switch_at picks (the header's
+     * "Layouts"). Main thread. */
+    void set_layout(const LayoutServe &l, int stream = 0);
+    /* How the last layout switch was timed, for the diagnostics ("" before
+     * the first). */
+    std::string layout_switch() const;
     /* hosted_vpp_scale: the frames from the next picture on are this part
      * of the frame, at its size, made by VPP (Decoder::set_part), as far as
      * VPP can; unset: the whole frame. Main thread. */
     void set_part(const OutputPart &p);
-    /* Every decoded frame the same blank picture while they keep coming,
-     * after the stream showed a picture (freeze_watch.h). */
-    bool frozen(int64_t now_ms) const;
-    /* What the stream has to show (FreezeWatch::picture). */
-    Picture picture(int64_t now_ms) const;
-    /* Whether CarPlay's cluster stream is live (FreezeWatch::live). Main
-     * thread. */
-    void set_live(bool on, int64_t now_ms);
     struct StreamState {
         bool frozen = false;
         Picture picture = Picture::None;
@@ -171,9 +185,19 @@ public:
     /* The newest decoded frame has no picture yet and gets one late
      * (picture_pace.h): at once when the rate goes up. */
     bool picture_pending() const { return paced_.load(); }
-    /* When the last frame of the decode size was decoded; -1 for none. */
+    /* When the last frame of the decode size (or a part's or a layout's)
+     * was decoded; -1 for none. */
     int64_t last_frame_ms() const { return last_frame_ms_.load(); }
-    /* The last minute's pictures of the decode size, how many of them
+    /* The picture size of the last sequence's SPS; false before the first. */
+    bool sequence(uint32_t *w, uint32_t *h) const
+    {
+        const uint64_t s = sequence_.load();
+        *w = (uint32_t)(s >> 32);
+        *h = (uint32_t)s;
+        return s != 0;
+    }
+    /* The last minute's pictures of the decode size (or a part's or a
+     * layout's), how many of them
      * changed and whether the last was blank (FrameTally), once a minute
      * while pictures come, with the stream's losses and corrupted frames,
      * the queue's waits and the frames decoded without a picture, how the
@@ -190,12 +214,12 @@ public:
     uint32_t decode_errors(std::string *last) const;
     /* Readable once a frame waits to be taken. */
     int ready_fd() const { return ready_[0]; }
-    size_t frame_bytes() const { return atlas_bytes_; }
 
     /* Joins the media bus and opens the FIFO again if either failed, at most
      * once a second: at boot the AVB bridge can come up after this service,
      * and the stream's keyframes are only at its start. Main thread. */
     void retry_sources(int64_t now_ms);
+    void rejoin_avb();
 
     /* The sources' states, the depacketiser and decoder, and what the 2nd
      * stream looks like on the wire, for the diagnostics. */
@@ -207,6 +231,9 @@ public:
      * about once a second from the main loop, which also tells the stream's
      * health. */
     int64_t keyframe_wait_ms(int64_t now_ms) const { return keyframe_wait_.wait_ms(now_ms); }
+    /* The keyframe wait's stall (keyframe_wait.h), as last sampled (main
+     * thread). */
+    int64_t keyframe_stall_ms(int64_t now_ms) const { return keyframe_wait_.stall_ms(now_ms); }
     void track_keyframe_wait(int64_t now_ms);
 
 private:
@@ -251,6 +278,9 @@ private:
     void on_frame(const VideoFrame &f, bool late, int64_t now_ms);
     /* The part set_part asked for, to the decoder. Under decode_mutex_. */
     void pass_part();
+    /* Each access unit before the decoder takes it: the layout asked for,
+     * once switch_at says this one. Under decode_mutex_. */
+    void access_unit(const AccessUnit &au);
 
     struct PendingLog {
         bool warn;
@@ -271,7 +301,6 @@ private:
     void publish_probe(bool force, bool wake_decode, int64_t now_ms);
 
     VideoConfig cfg_;
-    size_t atlas_bytes_;
 
     Decoder decoder_;
     H264Source source_;
@@ -298,6 +327,9 @@ private:
     std::vector<PendingLog> pending_logs_;
     mutable std::mutex stats_mutex_; /* leaf lock for probe_report() snapshot */
     ProbeSnapshot probe_snap_;
+    /* The largest access unit since probe_report last read it, under
+     * stats_mutex_. */
+    mutable uint64_t probe_largest_au_ = 0;
     std::atomic<int64_t> probe_published_ms_{-1};
     std::atomic<bool> probe_dirty_{false};
     bool sps_dirty_ = false, probe_decoder_up_ = false, probe_decoding_ = false, probe_display_order_ = false;
@@ -313,6 +345,7 @@ private:
     int ready_[2] = {-1, -1};        /* a byte written when a frame waits to be taken */
     uint32_t back_w_ = 0, back_h_ = 0;
     OutputPart back_part_;           /* the part of the frame it is */
+    HudPart back_hud_;               /* its part for the HUD (VideoFrame::hud) */
     uint64_t back_id_ = 0;           /* its number in the decoder's lifetime */
     uint64_t same_total_ = 0;        /* pictures the same as the last (frame_mutex_) */
     ChangeSampler change_;           /* source thread */
@@ -321,6 +354,12 @@ private:
     std::unique_ptr<ChangeSampler> part_change_;
     uint32_t part_change_w_ = 0, part_change_h_ = 0;
     OutputPart part_asked_;          /* main thread */
+    LayoutServe layout_wanted_[Decoder::kLayouts];   /* set_layout's (frame_mutex_) */
+    std::atomic<bool> layout_due_{false};   /* layout_wanted_ not taken by the decode side yet */
+    LayoutServe layout_pending_[Decoder::kLayouts];  /* each projection's, its switch_at awaited while waiting (decode_mutex_) */
+    bool layout_waiting_[Decoder::kLayouts] = {false, false};   /* decode_mutex_ */
+    int64_t au_arrival_ms_ = 0;      /* the access unit being fed's arrival (decode_mutex_) */
+    std::string layout_switch_;      /* frame_mutex_ */
     OutputPart part_wanted_;         /* frame_mutex_ */
     std::atomic<bool> part_due_{false};   /* part_wanted_ is not the decoder's yet */
     FreezeWatch freeze_;             /* frame_mutex_ */
@@ -349,6 +388,7 @@ private:
     std::atomic<uint64_t> paced_total_{0};
     uint64_t paced_seen_ = 0;            /* paced_total_ at the last take_paced (main thread) */
     std::atomic<int64_t> last_frame_ms_{-1};
+    std::atomic<uint64_t> sequence_{0};   /* width << 32 | height (sequence()) */
     KeyframeWait keyframe_wait_;            /* main thread */
     std::string udp_status_, avb_status_, fifo_status_;   /* each source's state, for the probe report */
 

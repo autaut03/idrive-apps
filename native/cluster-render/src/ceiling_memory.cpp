@@ -9,6 +9,7 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <sstream>
 
 #include "log.h"
@@ -66,6 +67,49 @@ std::string clean_text(const std::string &s)
 }
 
 const char *or_unknown(const std::string &s) { return s.empty() ? "unknown" : s.c_str(); }
+
+/* text written to path through a temporary file renamed over it; 0 or the
+ * errno. */
+int write_text(const std::string &path, const std::string &text)
+{
+    const CeilingFileCalls &c = ceiling_file_calls;
+    const std::string tmp = path + ".tmp";
+    const int fd = c.open_file(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0)
+        return errno;
+    int err = 0;
+    errno = 0;
+    if (c.write_file(fd, text.data(), text.size()) != (ssize_t)text.size())
+        err = errno ? errno : EIO;
+    /* the data on flash before the rename: a reset after it finds the whole
+     * file or the one before it, never an empty one */
+    if (!err && ::fsync(fd) != 0)
+        err = errno;
+    if (c.close_file(fd) != 0 && !err)
+        err = errno;
+    if (!err && c.rename_file(tmp.c_str(), path.c_str()) != 0)
+        err = errno;
+    if (err)
+        c.unlink_file(tmp.c_str());
+    return err;
+}
+
+/* The ".lost" file's level and time; false when either is missing. */
+bool parse_lost(const std::string &text, uint64_t *kb, int64_t *at)
+{
+    std::istringstream in(text);
+    std::string key;
+    long long v = 0;
+    *kb = 0;
+    *at = -1;
+    while (in >> key >> v) {
+        if (key == "level_kb" && v > 0 && (uint64_t)v <= kMaxKb)
+            *kb = (uint64_t)v;
+        else if (key == "at_s" && v >= 0)
+            *at = v;
+    }
+    return *kb && *at >= 0;
+}
 
 }  // namespace
 
@@ -158,6 +202,19 @@ CeilingMemory::CeilingMemory(const CeilingSettings &s) : s_(s), start_kb_(s.max_
     }
     if (!s_.firmware.empty())
         rec_.firmware = s_.firmware;
+    const std::string lost_path = s_.path + ".lost";
+    std::string lost_text;
+    if (read_small(lost_path, &lost_text)) {
+        if (!parse_lost(lost_text, &left_kb_, &left_at_s_)) {
+            left_kb_ = 0;
+            log_info("upload: %s is malformed: dropped", lost_path.c_str());
+            ceiling_file_calls.unlink_file(lost_path.c_str());
+        } else if (wall() < left_at_s_) {
+            log_info("upload: a link loss the last run left at %llu KB/s waits for the clock to pass its time",
+                     (unsigned long long)left_kb_);
+        }
+        settle_left(false);
+    }
     if (!rec_.ceiling_kb) {
         log_info("upload: no remembered ceiling (firmware %s)", or_unknown(s_.firmware));
         return;
@@ -174,28 +231,41 @@ CeilingMemory::CeilingMemory(const CeilingSettings &s) : s_(s), start_kb_(s.max_
              (unsigned long long)start_kb_, or_unknown(s_.firmware));
 }
 
+void CeilingMemory::settle_left(bool running)
+{
+    const int64_t now = wall();
+    if (!left_kb_ || now < left_at_s_)
+        return;
+    const uint64_t kb = left_kb_;
+    left_kb_ = 0;
+    if (!lost_kb_)
+        ceiling_file_calls.unlink_file((s_.path + ".lost").c_str());
+    const std::string when = std::to_string((long long)(now - left_at_s_)) + " s ago";
+    if (now - left_at_s_ > kLostKeptS) {
+        log_info("upload: a link loss the last run left at %llu KB/s, %s: dropped", (unsigned long long)kb,
+                 when.c_str());
+        return;
+    }
+    if (running) {
+        /* this run's outcome no longer counts: no clean run, no probe kept */
+        counted_ = true;
+        gen_++;
+    }
+    lower(kb, "a link loss the last run left at " + std::to_string((unsigned long long)kb) + ", " + when);
+}
+
 void CeilingMemory::update(int64_t shown_ms, uint64_t removal_kb)
 {
     if (!active_)
         return;
+    settle_left(true);
     if (shown_ms > 0)
         shown_ms_ += shown_ms;
     if (removal_kb && (!removal_kb_ || removal_kb < removal_kb_)) {
         removal_kb_ = removal_kb;
         counted_ = true;
         gen_++;
-        const uint64_t was =
-            rec_.ceiling_kb ? std::max(s_.floor_kb, std::min(rec_.ceiling_kb, s_.max_kb)) : s_.max_kb;
-        const uint64_t to =
-            std::min(was, removal_kb > s_.floor_kb + s_.step_kb ? removal_kb - s_.step_kb : s_.floor_kb);
-        if (to == rec_.ceiling_kb && rec_.clean == 0)
-            return;
-        log_warn("upload: remembered ceiling %llu KB/s (was %llu), clean runs 0 of %d: the display removed a "
-                 "shown scene at %llu",
-                 (unsigned long long)to, (unsigned long long)was, kCleanRuns, (unsigned long long)removal_kb);
-        rec_.ceiling_kb = to;
-        rec_.clean = 0;
-        save("lowered");
+        lower(removal_kb, "the display lost a shown scene at " + std::to_string((unsigned long long)removal_kb));
         return;
     }
     if (counted_ || removal_kb_ || shown_ms_ < kCleanShownMs)
@@ -216,35 +286,58 @@ void CeilingMemory::update(int64_t shown_ms, uint64_t removal_kb)
     }
 }
 
-void CeilingMemory::save(const char *why)
+void CeilingMemory::lower(uint64_t removal_kb, const std::string &what)
 {
-    const CeilingFileCalls &c = ceiling_file_calls;
-    int err = 0;
-    if (!rec_.ceiling_kb || rec_.ceiling_kb >= s_.max_kb) {
-        if (c.unlink_file(s_.path.c_str()) != 0 && errno != ENOENT)
-            err = errno;
-    } else {
-        const std::string tmp = s_.path + ".tmp", text = format_ceiling(rec_);
-        const int fd = c.open_file(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
-        if (fd < 0) {
-            err = errno;
-        } else {
-            errno = 0;
-            const bool whole = c.write_file(fd, text.data(), text.size()) == (ssize_t)text.size();
-            if (!whole)
-                err = errno ? errno : EIO;
-            if (c.close_file(fd) != 0 && !err)
-                err = errno;
-            if (!err && c.rename_file(tmp.c_str(), s_.path.c_str()) != 0)
-                err = errno;
-            if (err)
-                c.unlink_file(tmp.c_str());
-        }
+    const uint64_t was = rec_.ceiling_kb ? std::max(s_.floor_kb, std::min(rec_.ceiling_kb, s_.max_kb)) : s_.max_kb;
+    const uint64_t to = std::min(was, removal_kb > s_.floor_kb + s_.step_kb ? removal_kb - s_.step_kb : s_.floor_kb);
+    if (to == rec_.ceiling_kb && rec_.clean == 0)
+        return;
+    log_warn("upload: remembered ceiling %llu KB/s (was %llu), clean runs 0 of %d: %s", (unsigned long long)to,
+             (unsigned long long)was, kCleanRuns, what.c_str());
+    rec_.ceiling_kb = to;
+    rec_.clean = 0;
+    save("lowered");
+}
+
+void CeilingMemory::lost(uint64_t level_kb)
+{
+    if (!active_ || level_kb == lost_kb_)
+        return;
+    lost_kb_ = level_kb;
+    const std::string path = s_.path + ".lost";
+    if (!level_kb) {
+        if (ceiling_file_calls.unlink_file(path.c_str()) != 0 && errno != ENOENT)
+            report(errno, path, "link loss ended");
+        return;
     }
+    report(write_text(path, "level_kb " + std::to_string((unsigned long long)level_kb) + "\nat_s " +
+                                std::to_string((long long)wall()) + "\n"),
+           path, "link loss");
+}
+
+int64_t CeilingMemory::wall() const
+{
+    return s_.wall_s ? s_.wall_s() : (int64_t)::time(nullptr);
+}
+
+void CeilingMemory::report(int err, const std::string &path, const char *why)
+{
     if (!err || err == EROFS || err == ENOSPC || warned_)
         return;
     warned_ = true;
-    log_warn("upload: %s: not written (%s): %s", s_.path.c_str(), why, strerror(err));
+    log_warn("upload: %s: not written (%s): %s", path.c_str(), why, strerror(err));
+}
+
+void CeilingMemory::save(const char *why)
+{
+    int err = 0;
+    if (!rec_.ceiling_kb || rec_.ceiling_kb >= s_.max_kb) {
+        if (ceiling_file_calls.unlink_file(s_.path.c_str()) != 0 && errno != ENOENT)
+            err = errno;
+    } else {
+        err = write_text(s_.path, format_ceiling(rec_));
+    }
+    report(err, s_.path, why);
 }
 
 std::string CeilingMemory::status_text() const

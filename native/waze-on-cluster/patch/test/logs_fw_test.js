@@ -63,7 +63,9 @@ var RULE = 'iifname "wlan_bridge" tcp dport 8475 accept comment "waze-on-cluster
     assert.strictEqual(chain.filter(function (r) { return r.text === RULE; }).length, 1, 'still one');
     await fw.close(nft);
     assert.deepStrictEqual(chain.map(function (r) { return r.text; }), ['ct state established,related accept', 'iifname "lo" accept']);
+    writes = nft.calls.length;
     await fw.close(nft);
+    assert.deepStrictEqual(nft.calls.slice(writes), ['-a list chain ip filter input']);
     console.log('ok   close: every tagged rule removed, the others kept; closing again changes nothing');
 
     var none = fakeNft(null);

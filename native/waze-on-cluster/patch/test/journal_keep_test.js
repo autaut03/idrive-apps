@@ -19,6 +19,18 @@ async function until(what, fn) {
     throw new Error('timed out waiting for ' + what);
 }
 
+(function () {
+    var clock = Date.now, wall = 3600000;
+    try {
+        Date.now = function () { return wall; };
+        var limiter = new jk.Limiter(100);
+        wall = 0;
+        assert(limiter.take(100), 'a wall clock rollback does not empty a full bucket');
+        wall = 3600000;
+        assert(!limiter.take(100), 'a forward jump does not refill it');
+    } finally { Date.now = clock; }
+})();
+
 /* rotation: never more than `files` files, none past fileMax, oldest dropped */
 (function () {
     var dir = fresh('caps'), ring = new jk.Ring(dir, { files: 4, fileMax: 1000 });
@@ -365,31 +377,35 @@ var USEFUL = [
 })();
 
 /* The load line from a stand-in /proc: the load averages, MemAvailable, the
- * processes in D state, the top 5 by CPU over the interval (name[pid] and
- * percent of one CPU), no command line; a process that ended or started
- * meanwhile, a pid reused (its start time differs) counted right. */
+ * processes in D state, the top 12 by CPU over the interval (name, app or
+ * service, pid, percent of one CPU and memory), no command line; a process
+ * that ended or started meanwhile, a pid reused (its start time differs)
+ * counted right. */
 (function () {
     var proc = fresh('proc');
-    function stat(pid, name, state, ticks, start) {
+    function stat(pid, name, state, ticks, start, uid, unit) {
         fs.mkdirSync(path.join(proc, String(pid)), { recursive: true });
         var f = [state, '1', pid, pid, '0', '-1', '4194560', '1', '0', '0', '0', String(ticks), '0', '0', '0', '20', '0', '1', '0',
-            String(start || 100), '1000', '10'];
+            String(start || 100), '1000', String(pid * 256)];
         fs.writeFileSync(path.join(proc, String(pid), 'stat'), pid + ' (' + name + ') ' + f.join(' ') + '\n');
         fs.writeFileSync(path.join(proc, String(pid), 'cmdline'), name + '\0--token\0SECRET-ARG\0');
+        fs.writeFileSync(path.join(proc, String(pid), 'status'), 'Name:\t' + name + '\nUid:\t' + (uid || 0) + '\t0\t0\t0\nVmSwap:\t    2048 kB\n');
+        fs.writeFileSync(path.join(proc, String(pid), 'cgroup'), '4:cpu:/x.service\n1:name=systemd:' + (unit || '/') + '\n');
     }
     fs.writeFileSync(path.join(proc, 'loadavg'), '28.14 25.39 19.08 3/412 9999\n');
     fs.writeFileSync(path.join(proc, 'meminfo'), 'MemTotal:        7900000 kB\nMemFree:          100000 kB\nMemAvailable:     831488 kB\n');
     fs.writeFileSync(path.join(proc, 'uptime'), '1.0 1.0\n');
     stat(1, 'systemd', 'S', 50); stat(812, 'carplay', 'S', 1000); stat(1152, 'cluster-render', 'R', 2000); stat(77, 'gone', 'S', 5);
     stat(400, 'reused', 'S', 9000, 100); stat(901, 'Main Thread', 'D', 10);
-    var now = 1000000, s = new jk.LoadSampler(proc, function () { return now; });
+    var now = 1000000, state = path.join(tmp, 'deploy-state.json');
+    fs.writeFileSync(state, JSON.stringify({ apps: { my_app: { uid: 12210, version: '1.0.0' }, other: { uid: 12211 } } }));
+    var s = new jk.LoadSampler(proc, function () { return now; }, state);
     assert.strictEqual(s.line(), null, 'the first sample has no interval');
     now += 30000;
-    stat(812, 'carplay', 'D', 1000 + 900); stat(1152, 'cluster-render', 'R', 2000 + 2400); fs.rmSync(path.join(proc, '77'), { recursive: true });
-    stat(500, 'newcomer', 'S', 300); stat(400, 'reused', 'S', 30, 2000); stat(1, 'systemd', 'S', 53); stat(902, 'idle', 'S', 0);
+    stat(812, 'carplay', 'D', 1000 + 900, 0, 13002, '/standard.slice/carplay.service'); stat(1152, 'cluster-render', 'R', 2000 + 2400); fs.rmSync(path.join(proc, '77'), { recursive: true });
+    stat(500, 'node', 'S', 300, 0, 12210, '/oap.slice/oap-foreground.slice/oapcontroller.service'); stat(501, 'node', 'S', 150, 0, 12201, '/oap.slice/oapcontroller.service'); stat(400, 'reused', 'S', 30, 2000); stat(1, 'systemd', 'S', 53); stat(902, 'idle', 'S', 0);
     var l = s.line();
-    assert(/^load 28\.14 25\.39 19\.08; MemAvailable 812 MiB; D state 2; CPU over 30 s: cluster-render\[1152\] 80\.0%, carplay\[812\] 30\.0%, newcomer\[500\] 10\.0%, reused\[400\] 1\.0%, systemd\[1\] 0\.1%; sampled in \d+ ms$/.test(l), l);
-    assert(l.indexOf('SECRET') < 0 && l.indexOf('--token') < 0, 'no command line');
+    assert(/^load 28\.14 25\.39 19\.08; MemAvailable 812 MiB; D state 2; CPU over 30 s: cluster-render\[1152\] 80\.0% 1152M, carplay\[812\] 30\.0% 812M, node\(my_app\)\[500\] 10\.0% 500M, node\(oapcontroller\)\[501\] 5\.0% 501M, reused\[400\] 1\.0% 400M, systemd\[1\] 0\.1% 1M; sampled in \d+ ms$/.test(l), l);
     assert(l.length < jk.LINE_MAX, 'one short line');
     /* the cost on this machine's /proc, where there is one */
     if (fs.existsSync('/proc/self/stat')) {
@@ -401,7 +417,7 @@ var USEFUL = [
         assert(/^load [\d.]+ [\d.]+ [\d.]+; MemAvailable \d+ MiB; D state \d+; CPU over 0 s: /.test(line), line);
         console.log('ok   the load line: /proc sampled in ' + ms + ' ms over ' + n + ' processes');
     }
-    console.log('ok   the load line: load, MemAvailable, D state, the top 5 by CPU over the interval, names and pids only');
+    console.log('ok   the load line: load, MemAvailable, D state, the top 12 by CPU over the interval with app or service and memory, no command line');
 })();
 
 /* The service with a stand-in journalctl: without -f it prints `backlog`
@@ -589,21 +605,37 @@ var USEFUL = [
      * (the journal brings them back) */
     var lproc = fresh('lproc');
     fs.mkdirSync(path.join(lproc, '42'));
-    fs.writeFileSync(path.join(lproc, '42', 'stat'), '42 (busy) R 1 42 42 0 -1 0 0 0 0 0 100 0 0 0 20 0 1 0 100 1000 10\n');
+    function busy(ticks) {
+        fs.writeFileSync(path.join(lproc, '42', 'stat'), '42 (node) R 1 42 42 0 -1 0 0 0 0 0 ' + ticks + ' 0 0 0 20 0 1 0 100 1000 25600 18446744073709551615 1 1\n');
+        fs.writeFileSync(path.join(lproc, '43', 'stat'), '43 (natp) R 1 43 43 0 -1 0 0 0 0 0 ' + 2 * ticks + ' 0 0 0 20 0 1 0 100 1000 2560\n');
+        fs.writeFileSync(path.join(lproc, '44', 'stat'), '44 (AlsaRoutingAdap) R 1 44 44 0 -1 0 0 0 0 0 ' + 3 * ticks + ' 0 0 0 20 0 1 0 100 1000 5120\n');
+    }
+    fs.mkdirSync(path.join(lproc, '43'));
+    fs.mkdirSync(path.join(lproc, '44'));
+    fs.writeFileSync(path.join(lproc, '42', 'status'), 'Name:\tnode\nUid:\t12210\t12210\t12210\t12210\n');
+    fs.writeFileSync(path.join(lproc, '42', 'cgroup'), '1:name=systemd:/oap.slice/oap-foreground.slice/oapcontroller.service\n');
+    fs.writeFileSync(path.join(lproc, '43', 'cgroup'), '4:cpu:/other.service\n1:name=systemd:/standard.slice/natp.service\n');
+    fs.writeFileSync(path.join(lproc, '44', 'cgroup'), '1:name=systemd:/audio.slice/AlsaRoutingAdapters.service\n');
+    fs.writeFileSync(path.join(lproc, 'state.json'), '{"apps":{"my_app":{"uid":12210,"version":"1.0.0"},"broken":null}}');
+    busy(100);
     fs.writeFileSync(path.join(lproc, 'loadavg'), '1.00 0.50 0.25 1/100 42\n');
     fs.writeFileSync(path.join(lproc, 'meminfo'), 'MemAvailable:     102400 kB\n');
     fs.writeFileSync(path.join(lproc, 'boot_id'), '0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d\n');
     put(backlogFile, []);
     var outText = '';
     c = keeper.spawn([], { stdio: ['ignore', 'pipe', 'ignore'],
-        env: Object.assign({}, env, { WOC_JOURNAL_DIR: fresh('loadrun'), WOC_JOURNAL_LOAD_MS: '150', WOC_PROC: lproc,
+        env: Object.assign({}, env, { WOC_JOURNAL_DIR: fresh('loadrun'), WOC_JOURNAL_LOAD_MS: '150', WOC_PROC: lproc, WOC_DEPLOY_STATE: path.join(lproc, 'state.json'),
             WOC_BOOT_ID: path.join(lproc, 'boot_id') }) });
     c.stdout.on('data', function (d) { outText += d; });
     await until('two load lines', function () { return (outText.match(/^load /mg) || []).length >= 2; });
+    busy(200);
+    /* a sample may fall between the writes: the three may be in two lines */
+    var named = [/ AlsaRoutingAdap\(AlsaRoutingAdapters\)\[44\] \d+\.\d% 20M/, / natp\[43\] \d+\.\d% 10M/, / node\(my_app\)\[42\] \d+\.\d% 100M/];
+    await until('the busy ones in load lines, named', function () { return named.every(function (x) { return x.test(outText); }); });
     await stop(c);
     assert(/^journal-keep: boot 0a1b2c3d, up \d+ s$/m.test(outText), outText);
     assert(/^load 1\.00 0\.50 0\.25; MemAvailable 100 MiB; D state 0; CPU over 0 s: none; sampled in \d+ ms$/m.test(outText), outText);
-    console.log('ok   the service logs a boot line at its start and a load line every LOAD_MS');
+    console.log('ok   the service logs a boot line at its start and a load line every LOAD_MS, the busiest with their app or service');
 
     /* written to /var/opt: a failure's lines KEEP_DELAY_MS after it, what
      * followed KEEP_AFTER_MS later, what is new at a stop; nothing for

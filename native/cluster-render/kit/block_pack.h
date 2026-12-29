@@ -27,6 +27,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <vector>
+#include <string>
 
 namespace crk {
 
@@ -35,6 +36,8 @@ namespace crk {
  * atlas shader's. Bytes come back exactly from the RGBA8 texels as
  * floor(s * 255 + 0.5) in highp floats, a selector byte at a time. */
 extern const char *const kBlockFragmentShader;
+extern const char *const kMapLookup;
+std::string map_block_shader();
 
 /* The buffer's size for a w x h picture (both multiples of 4). */
 inline uint32_t block_texels_w(uint32_t w) { return w / 2; }
@@ -44,8 +47,10 @@ inline size_t block_bytes(uint32_t w, uint32_t h) { return (size_t)w / 4 * (h / 
 /* Packs the w x h picture of a w x atlas_height(h) atlas into out
  * (block_bytes(w, h)), its block rows split between `threads` threads (the
  * caller's and threads - 1 started for the call; the caller's packs the
- * rows of any that cannot start). */
-void pack_blocks(const uint8_t *atlas, uint32_t w, uint32_t h, uint8_t *out, unsigned threads);
+ * rows of any that cannot start). cpu_ns, when given: the CPU time the
+ * other threads spent packing, summed (0 when the caller's packed alone). */
+void pack_blocks(const uint8_t *atlas, uint32_t w, uint32_t h, uint8_t *out, unsigned threads,
+                 uint64_t *cpu_ns = nullptr);
 /* The same on one thread without SSE2, which pack_blocks equals byte for
  * byte. */
 void pack_blocks_scalar(const uint8_t *atlas, uint32_t w, uint32_t h, uint8_t *out);

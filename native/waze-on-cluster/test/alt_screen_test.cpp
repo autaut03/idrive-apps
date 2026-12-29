@@ -14,15 +14,9 @@
 #include <string>
 
 #include "../src/alt_screen.h"
+#include "check.h"
 
 using namespace woc;
-
-static int failures;
-static void ok(const char *name, bool cond)
-{
-    std::printf("%-4s %s\n", cond ? "ok" : "FAIL", name);
-    if (!cond) failures++;
-}
 
 static const char kHeader6[] =
     "  sl  local_address                         remote_address                        st tx_queue rx_queue tr tm->when "
@@ -69,6 +63,22 @@ int main()
     ok("tables unreadable: the frames", l.live(AltScreen::Unknown, 400000, 403000) &&
                                         !l.live(AltScreen::Unknown, 400000, 407000));
     ok("no frame ever and no connection: not live", !StreamLiveness(6000).live(AltScreen::Absent, -1, 1000));
+
+    woc::NativeSession session;
+    ok("native: no HUD from a connection alone", !session.live(AltScreen::Connected, -1, 1000, 6000));
+    ok("native: first picture without a route", session.live(AltScreen::Connected, 1200, 1200, 6000));
+    ok("native: disconnect and reconnect cannot restore the last picture",
+       !session.live(AltScreen::Absent, 1200, 1300, 6000) && !session.live(AltScreen::Connected, 1200, 1400, 6000));
+    ok("native: a new frame restores the map", session.live(AltScreen::Connected, 1500, 1500, 6000));
+    ok("native: a delayed clock sample is not a wake",
+       !session.resumed(1500, 1800, 1500) && !session.resumed(1510, 2450, 2150) &&
+       session.live(AltScreen::Connected, 1500, 2150, 6000));
+    ok("native: wake invalidates the picture even with a surviving connection",
+       session.resumed(2200, 8600, 2201) && !session.live(AltScreen::Connected, 1500, 2202, 6000) &&
+       !session.resumed(2300, 8700, 2300));
+    ok("native: fresh data on another port, then a stalled stream",
+       session.live(AltScreen::Unknown, 2400, 2500, 6000) && session.live(AltScreen::Connected, 2400, 12600, 6000) &&
+       !session.live(AltScreen::Connected, 2400, 18000, 6000));
 
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

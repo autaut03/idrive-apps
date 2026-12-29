@@ -4,6 +4,104 @@
 
 Turn CarPlay multitouch on or off from the CarPlay section. It starts on for supported firmware and remembers the setting across starts.
 
+## 0.11.7
+
+- Keep the turn box, head-up display settings and log capture controls in sync across reconnections and driver changes.
+
+## 0.11.6
+
+On iDrive 8, the cluster map status follows the native CarPlay stream
+even when the display patch is off.
+
+## 0.11.5
+
+Keep the map destination in sync with quick selections. Refresh driver settings and restart status when you return to the page.
+
+## 0.11.4
+
+Maintenance update for the map controls. Your driver profiles and map settings stay as you set them.
+
+## 0.11.3
+
+On iDrive 8, the two checkboxes that do not work there are gone: **Hide
+BMW's turn box** and **Keep HUD map over BMW's pop-ups**. The move buttons
+are greyed when the HUD map has no room to move that way.
+
+## 0.11.2
+
+On iDrive 8, the page is in the head unit's display language.
+
+## 0.11.1
+
+On iDrive 8, the HUD map can be made bigger: **Size** goes from 45% to 100%.
+Update both parts of Maps on cluster to use it.
+
+## 0.11.0
+
+Resize the turn card over the iDrive 7 map from 75% to 150%. Without
+directions, moving the size shows an example.
+
+## 0.10.1
+
+On iDrive 8, choose Cluster or Cluster and HUD for CarPlay. Size and
+position apply to the experimental HUD map. BMW controls the cluster.
+
+## 0.10.0
+
+Highlight a setting to see an illustration and a short explanation beside it.
+**Show on**, **Turn card** and **Cluster map colours** open in place so you
+can preview each choice before applying it.
+
+## 0.9.1
+
+On supported CarPlay setups, choose **Turn card → From map app (CarPlay)**
+to give your iPhone more room and let the map app show its own directions.
+
+## 0.9.0
+
+While a map layout an app installed waits for your phone to connect again,
+the General section shows **Map layouts: Applies at next phone connection**.
+
+## 0.8.0
+
+**Turn card** is a drop-down of **Off**, **Below the arrow** and **At the
+top**.
+
+Android Auto's **Zoom** is a slider: to the left shows more map, to the
+right bigger text.
+
+CarPlay has **Cluster map colours**, a drop-down: **Dark** (the default)
+keeps the cluster map dark, as BMW has it, **Light** keeps it light, and
+**Auto** follows the car's day and night. Needs the waze-on-cluster released with it; with an older one the
+row is greyed.
+
+CarPlay has **Same Apple Maps view on both screens**, taken at the iPhone's
+next connection. If CarPlay keeps disconnecting with it, it turns itself off
+and the row under it says so.
+
+## 0.7.2
+
+While BMW's navigation guides a route of its own, the cluster and HUD maps
+are hidden and the status says **Hidden while BMW navigation guides**; they
+come back once the route ends. Needs the waze-on-cluster released with it.
+
+## 0.7.1
+
+While the turn card is on and the navigation guides with the map on the
+cluster, the cluster's central display area set to Off or Assisted Driving
+View leaves the card without manoeuvres; a line under **Show an example**
+then says what to set instead. Needs the waze-on-cluster released with
+it to show; with an older one there is no line.
+
+## 0.7.0
+
+**Turn card** (At the top, the default, Below the arrow or Off) draws the
+next manoeuvre, the arrival time and the time left over the cluster map,
+over Android Auto's only once you choose a place; **Show an example** shows
+one for 10 seconds. With CarPlay, Apple Maps, Google Maps, Waze and Yandex
+Maps put the car's arrow in the middle of the cluster map.
+Requires the waze-on-cluster released with it.
+
 ## 0.6.21
 
 Starts sooner and uses less memory once the Store's deploy tool builds it with a fast start: half the code to load, and its first steps run side by side.

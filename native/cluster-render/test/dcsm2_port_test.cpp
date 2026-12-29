@@ -2,16 +2,15 @@
  * Copyright (C) 2026 Robert Nisipeanu */
 /* Host test for the iDrive 7 port (dcsm2_port.h) under the slot manager:
  * fetch, then map once FETCHED, shown at MAPPED_FOREGROUND or BACKGROUND;
- * release unmaps only what a map went out for; replies are matched to the
- * oldest unanswered request of their kind across targets; refusals are
+ * release unmaps only what a map went out for; replies match by SOME/IP
+ * session even if an earlier reply is missing or late; refusals are
  * classified (busy, unknown slot, configuration, transient); a removed fetch of a shown
  * scene is lost, and evidence for the upload governor unless the stock HMI
  * holds the slot; Dcsm2 going away forgets everything and later events for
  * it are ignored. MAPPED_INVISIBLE is parked, with no timeout, and shown
  * when the KOMBI promotes it; a parked scene unmapped is lost; a take-over
  * is an unmap of the stock HMI's content with the HMI's handle, whose reply
- * matches no request of ours: fetch and map replies still go to the oldest
- * fetch and map. A release is confirmed by the REMOVED answering its
+ * belongs only to the take-over. A release is confirmed by the REMOVED answering its
  * unfetch when the content was fetched, otherwise by the unfetch's reply,
  * or by a reply refusing the unfetch; the next request of the scene waits
  * for it. FETCH FAILED right after the publication is asked again after
@@ -26,7 +25,9 @@
  * nothing; wanted, it is a map alone; the linger over, or parked with
  * nothing wanting it, an unmap alone, whose map statuses are no loss; a
  * loaded fetch the KOMBI removes is released and fetched again on the
- * ladder; with no preload layer, the usual unmap and unfetch.
+ * ladder; with no preload layer, the usual unmap and unfetch. Another
+ * content unmapped after its failed fetch in the shown map's slot: the map
+ * unmapped with no unfetch and mapped again with no fetch.
  *
  * The field-log diagnostics: an undecoded notification is logged with its
  * start in hex at most every 10 s per event id, with the number not logged
@@ -36,34 +37,18 @@
  * the availability and the subscription; slot rows are logged for every
  * slot, used by a target or not, when new or changed. */
 #include <cstdio>
+#include <deque>
+#include <map>
 #include <string>
 #include <vector>
 
 #include "../src/dcsm2_port.h"
 #include "../src/log.h"
 #include "dcsm/dcsm_client.h"
+#include "test_calls.h"
+#include "test_ok.h"
 
 using namespace crs;
-
-static int failures;
-static std::vector<std::string> calls;
-
-static void ok(const char *name, bool cond)
-{
-    std::printf("%-4s %s\n", cond ? "ok" : "FAIL", name);
-    if (!cond) failures++;
-}
-
-static bool calls_are(const std::string &want)
-{
-    std::string got;
-    for (auto &c : calls) got += (got.empty() ? "" : "; ") + c;
-    calls.clear();
-    if (got == want)
-        return true;
-    std::printf("     got  \"%s\"\n     want \"%s\"\n", got.c_str(), want.c_str());
-    return false;
-}
 
 static std::string hex(uint64_t v)
 {
@@ -73,15 +58,41 @@ static std::string hex(uint64_t v)
 }
 
 struct Wire : Dcsm2Wire {
-    void fetch(uint64_t s) override { calls.push_back("fetch " + hex(s)); }
-    void map(uint64_t s, uint32_t c, uint64_t slot) override
+    uint16_t fetch(uint64_t s) override { return sent(dcsm::kReqFetchContent, "fetch " + hex(s)); }
+    uint16_t map(uint64_t s, uint32_t c, uint64_t slot) override
     {
-        calls.push_back("map " + hex(s) + " class " + std::to_string(c) + " slot " + hex(slot));
+        return sent(dcsm::kReqMapContent, "map " + hex(s) + " class " + std::to_string(c) + " slot " + hex(slot));
     }
-    void unmap(uint64_t s) override { calls.push_back("unmap " + hex(s)); }
-    void unmap_as(uint64_t h, uint64_t s) override { calls.push_back("unmap " + hex(s) + " as " + hex(h)); }
-    void unfetch(uint64_t s) override { calls.push_back("unfetch " + hex(s)); }
+    uint16_t unmap(uint64_t s) override { return sent(dcsm::kReqUnmapContent, "unmap " + hex(s)); }
+    uint16_t unmap_as(uint64_t h, uint64_t s) override
+    {
+        return sent(dcsm::kReqUnmapContent, "unmap " + hex(s) + " as " + hex(h));
+    }
+    uint16_t unfetch(uint64_t s) override { return sent(dcsm::kReqUnfetchContent, "unfetch " + hex(s)); }
     void slots() override { calls.push_back("slots?"); }
+
+    /* Most cases deliver replies in send order. The correlation cases hold
+     * these returned IDs explicitly and deliver replies independently. */
+    void next_session(uint16_t session) { session_ = session - 1; }
+    uint16_t next_reply(uint16_t method)
+    {
+        auto &pending = sessions[method];
+        if (pending.empty())
+            return 0;
+        const uint16_t session = pending.front();
+        pending.pop_front();
+        return session;
+    }
+
+private:
+    uint16_t sent(uint16_t method, const std::string &call)
+    {
+        calls.push_back(call);
+        sessions[method].push_back(++session_);
+        return session_;
+    }
+    uint16_t session_ = 0;
+    std::map<uint16_t, std::deque<uint16_t>> sessions;
 };
 
 struct Scenes0 : Scenes {
@@ -115,14 +126,18 @@ struct Rig {
         now += SlotManager::kBootHoldMs;   /* past the boot hold (boot_hold) */
     }
     void tick() { m.tick(now += 10); }
+    void reply(uint16_t method, bool valid, uint32_t status, const std::string &text)
+    {
+        port.on_reply(method, wire.next_reply(method), valid, status, text, now);
+    }
     /* The map requested, fetched and mapped; its map status still to come. */
     void map_asked(bool contend)
     {
         m.want(0, true, contend);
         tick();
-        port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", now);
+        reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
         port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, now);
-        port.on_reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", now);
+        reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
         calls.clear();
     }
     /* Slot 0x100 as the car reports it: the stock map and ours. */
@@ -196,10 +211,10 @@ static void take_over()
     r.m.want(1, true, false);
     r.tick();
     calls.clear();
-    r.port.on_reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_HANDLE_UNKNOWN, "E_DCSM_HANDLE_UNKNOWN", r.now);
+    r.reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_HANDLE_UNKNOWN, "E_DCSM_HANDLE_UNKNOWN");
     ok("the take-over's reply, even a refusal, refuses nothing of ours",
        r.m.status(1).state == TargetState::Acquiring && r.m.status(0).state == TargetState::Parked);
-    r.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_CONTENTID_UNKNOWN, "E_DCSM_CONTENTID_UNKNOWN", r.now);
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_CONTENTID_UNKNOWN, "E_DCSM_CONTENTID_UNKNOWN");
     ok("the next fetch reply is still the panel's", r.m.status(1).state == TargetState::Waiting &&
                                                      r.m.status(1).reason.find("CONTENTID") != std::string::npos);
     r.table(3, 1);
@@ -218,9 +233,9 @@ static void take_over()
     h.m.want(0, false, false);
     h.tick();
     calls.clear();
-    h.port.on_reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", h.now);
-    h.port.on_reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", h.now);
-    h.port.on_reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", h.now);
+    h.reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
+    h.reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
+    h.reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     ok("unmap replies, more than were sent: nothing breaks", h.m.status(0).state == TargetState::Idle);
 }
 
@@ -230,21 +245,21 @@ static void basics()
     r.m.want(0, true, true);
     r.tick();
     ok("a request is a fetch", calls_are("fetch 0x10004f0"));
-    r.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, r.now);
     ok("FETCHED: the map into its slot with its class", calls_are("map 0x10004f0 class 0 slot 0x100"));
     r.port.on_map_status(kMap, 0, dcsm::E_MAP_STATUS_MAPPED_BACKGROUND, r.now);
     ok("MAPPED_BACKGROUND is shown", r.m.status(0).state == TargetState::Shown);
 
-    /* Two requests out at once: replies match the oldest of their kind. */
+    /* Two requests out at once, with replies for both. */
     r.m.want(1, true, false);
     r.tick();
     calls.clear();
-    r.port.on_reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
-    r.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_fetch_status(kPanel, dcsm::E_FETCH_STATUS_FETCHED, r.now);
     ok("the panel is mapped with its own class and slot", calls_are("map 0x1000400 class 3 slot 0x203"));
-    r.port.on_reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_PRIOTOOLOW, "E_DCSM_PRIOTOOLOW", r.now);
+    r.reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_PRIOTOOLOW, "E_DCSM_PRIOTOOLOW");
     ok("a busy map refusal: the panel waits for the slot, unfetched without an unmap",
        r.m.status(1).state == TargetState::Waiting && r.m.status(1).holder == Holder::Stock &&
            calls_are("unfetch 0x1000400") && r.evidence.empty());
@@ -263,7 +278,7 @@ static void basics()
      * is asked for again on the ladder, 5 s after it here. */
     r.now += 5000;
     r.tick();
-    r.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, r.now);
     r.port.on_map_status(kMap, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, r.now);
     SlotInfo s;
@@ -280,14 +295,16 @@ static void basics()
     Rig q;
     q.m.want(0, true, false);
     q.tick();
-    q.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_SLOTID_UNKNOWN, "E_DCSM_SLOTID_UNKNOWN", q.now);
+    q.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_SLOTID_UNKNOWN, "E_DCSM_SLOTID_UNKNOWN");
     ok("an unknown slot: the ladder, no evidence",
        q.m.status(0).retry_ms > 0 && q.m.status(0).reason.find("SLOTID") != std::string::npos && q.evidence.empty());
     Rig t;
     t.m.want(0, true, false);
     t.tick();
-    t.port.on_reply(dcsm::kReqFetchContent, false, 0, "", t.now);
-    ok("no valid reply is transient: the ladder, no evidence", t.m.status(0).retry_ms > 0 && t.evidence.empty());
+    t.reply(dcsm::kReqFetchContent, false, 0, "SOME/IP MT_ERROR E_TIMEOUT");
+    ok("a transport failure retries with its cause and no evidence",
+       t.m.status(0).retry_ms > 0 && t.m.status(0).reason == "refused: fetch SOME/IP MT_ERROR E_TIMEOUT" &&
+           t.evidence.empty());
 
     /* Panel and HUD share a scene id: the HUD asks for it right after the
      * panel let it go, and the REMOVED answering the panel's unfetch
@@ -298,7 +315,7 @@ static void basics()
     h.m.add(hud);
     h.m.want(1, true, false);
     h.tick();
-    h.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", h.now);
+    h.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     h.port.on_fetch_status(kPanel, dcsm::E_FETCH_STATUS_FETCHED, h.now);
     h.port.on_map_status(kPanel, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, h.now);
     h.m.want(1, false, false);
@@ -418,9 +435,9 @@ static void diagnostics()
     r.m.want(0, true, false);
     r.tick();
     r.table(1, 0);
-    r.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, r.now);
-    r.port.on_reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_undecoded(0x8008, 8, "y", r.now + 20000);
     logged();
     r.now += 9990;
@@ -468,12 +485,16 @@ static void confirmation()
     r.map_asked(false);
     r.port.on_map_status(kMap, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, r.now);
     r.m.want(0, false, false);
-    while (r.m.status(0).state != TargetState::Idle)
+    for (int i = 0; i < 300 && r.m.status(0).state != TargetState::Idle; i++)
         r.tick();
+    if (r.m.status(0).state != TargetState::Idle) {
+        ok("release reached idle within 3 s", false);
+        return;
+    }
     ok("released: unmapped and unfetched, not confirmed yet",
        calls_are("unmap 0x10004f0; unfetch 0x10004f0") && !r.port.confirmed(map));
-    r.port.on_reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
-    r.port.on_reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
+    r.reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_map_status(kMap, 1, 0, r.now);
     r.m.want(0, true, false);
     r.tick();
@@ -484,10 +505,10 @@ static void confirmation()
     ok("the REMOVED answering the unfetch confirms it: asked for at once, no loss",
        r.port.confirmed(map) && calls_are("fetch 0x10004f0") && r.m.status(0).state == TargetState::Acquiring);
 
-    r.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FAILED, r.now);
     ok("a fetch failed: unfetched", calls_are("unfetch 0x10004f0") && !r.port.confirmed(map));
-    r.port.on_reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     ok("nothing was fetched: the unfetch's reply confirms it", r.port.confirmed(map));
 
     Rig e;
@@ -496,8 +517,7 @@ static void confirmation()
     e.port.on_map_status(kMap, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, e.now);
     e.port.on_map_status(kMap, 1, dcsm::E_MAP_STATUS_UNMAPPED, e.now);
     ok("unmapped by the KOMBI: lost, unfetched", calls_are("unfetch 0x10004f0") && !e.port.confirmed(emap));
-    e.port.on_reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_CONTENTID_UNKNOWN, "E_DCSM_CONTENTID_UNKNOWN",
-                    e.now);
+    e.reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_CONTENTID_UNKNOWN, "E_DCSM_CONTENTID_UNKNOWN");
     ok("an unfetch the KOMBI refuses removes nothing: its reply confirms the release", e.port.confirmed(emap));
 }
 
@@ -506,11 +526,11 @@ static void fresh_fetch_failed()
     Rig r;
     r.m.want(0, true, false);
     r.tick();
-    r.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.now += 12;
     r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FAILED, r.now);   /* 12 ms after the publication (the car) */
     const int64_t at = r.now;
-    r.port.on_reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     calls.clear();
     while (r.now - at < 240)
         r.tick();
@@ -566,8 +586,8 @@ static void map_again()
         ok("3 s after the acceptance: released (unmapped and unfetched), waiting",
            r.m.status(0).state == TargetState::Waiting && r.m.status(0).reason == "accepted, not mapped" &&
                count("unmap 0x10004f0") == 1 && count("unfetch 0x10004f0") == 1 && count(map) == 5);
-        r.port.on_reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
-        r.port.on_reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+        r.reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
+        r.reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
         r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_REMOVED, r.now);
         calls.clear();
         for (int k = 0; k < 185; k++)   /* released 100 ms ago */
@@ -581,7 +601,7 @@ static void map_again()
         Rig r;
         r.m.want(0, true, false);
         r.tick();
-        r.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+        r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
         r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, r.now);
         calls.clear();
         for (int k = 0; k < 495; k++)
@@ -596,7 +616,7 @@ static void map_again()
         r.map_asked(false);
         for (int k = 0; k < 60; k++)
             r.tick();
-        r.port.on_reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_CONTENT_ALREADYMAPPED, "E_DCSM_CONTENT_ALREADYMAPPED", r.now);
+        r.reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_CONTENT_ALREADYMAPPED, "E_DCSM_CONTENT_ALREADYMAPPED");
         calls.clear();
         for (int k = 0; k < 200; k++)
             r.tick();
@@ -652,7 +672,7 @@ static void kept_through_lock()
            during.find("fetch") == std::string::npos && r.m.kept(0) && r.evidence.empty());
     unlock(r);
     ok("unlock: mapped again in the report's handler, no fetch", calls_are("map 0x10004f0 class 0 slot 0x100"));
-    r.port.on_reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_map_status(kMap, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, r.now);
     ok("unlock: shown", r.m.status(0).state == TargetState::Shown && r.m.flushing(0));
     for (int k = 0; k < 100; k++) r.tick();
@@ -680,7 +700,7 @@ static void kept_through_lock()
     calls.clear();
     unlock(d);
     ok("removed while kept: nothing mapped, released (unfetch only)", calls_are("unfetch 0x10004f0"));
-    d.port.on_reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", d.now);
+    d.reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     d.tick();
     ok("removed while kept: fetched again", calls_are("fetch 0x10004f0"));
 
@@ -691,9 +711,9 @@ static void kept_through_lock()
     lock(f, 1);
     unlock(f);
     calls.clear();
-    f.port.on_reply(dcsm::kReqMapContent, true, 0x0d, "E_DCSM_SOMETHING", f.now);
+    f.reply(dcsm::kReqMapContent, true, 0x0d, "E_DCSM_SOMETHING");
     ok("re-map refused: released, the fetch dropped", calls_are("unfetch 0x10004f0") && !f.m.kept(0));
-    f.port.on_reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", f.now);
+    f.reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     f.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_REMOVED, f.now);
     for (int k = 0; k < 120; k++) f.tick();
     ok("re-map refused: fetched again 1 s after the re-map", calls_are("fetch 0x10004f0"));
@@ -733,7 +753,7 @@ static void stalled_fetch()
     r.m.want(0, true, false);
     r.tick();
     ok("stall: a fetch, not accepted yet", calls_are("fetch 0x10004f0") && !r.port.fetch_accepted(map));
-    r.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     ok("stall: the fetch's E_DCSM_OK: accepted", r.port.fetch_accepted(map));
     r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHING, r.now);
     logged();
@@ -746,10 +766,10 @@ static void stalled_fetch()
     for (int k = 0; k < 250 && r.m.status(0).state != TargetState::Acquiring; k++)
         r.tick();
     calls.clear();
-    r.port.on_reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHING, r.now);   /* no reply to the fetch yet */
     ok("stall: FETCHING alone: accepted", r.port.fetch_accepted(map));
-    r.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, r.now);
     ok("stall: FETCHED: no longer, the map asked", !r.port.fetch_accepted(map) &&
                                                      calls_are("map 0x10004f0 class 0 slot 0x100"));
@@ -785,7 +805,7 @@ static void preload()
     r.tick();
     ok("preload: a load is a fetch alone", calls_are("fetch " + hex(kPanel)) &&
                                            r.m.status(1).state == TargetState::Loading);
-    r.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_fetch_status(kPanel, dcsm::E_FETCH_STATUS_FETCHING, r.now);
     r.port.on_fetch_status(kPanel, dcsm::E_FETCH_STATUS_FETCHED, r.now);
     ok("preload: FETCHED: no map, the target loaded", calls_are("") && r.m.status(1).state == TargetState::Loaded);
@@ -794,14 +814,14 @@ static void preload()
     r.m.want(1, true, false, true, true, true);
     r.tick();
     ok("preload: wanted: a map alone, no fetch", calls_are(map));
-    r.port.on_reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_map_status(kPanel, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, r.now);
     ok("preload: shown", r.m.status(1).state == TargetState::Shown);
     r.m.want(1, false, false, true, true, true);
     for (int k = 0; k < 210; k++) r.tick();
     ok("preload: its linger over: an unmap alone, no unfetch", calls_are("unmap " + hex(kPanel)) &&
                                                                 r.m.status(1).state == TargetState::Loaded);
-    r.port.on_reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_map_status(kPanel, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, dcsm::E_MAP_STATUS_UNMAPPED, r.now);
     for (int k = 0; k < 10; k++) r.tick();
     ok("preload: the unmap's map status is no loss", calls_are("") && r.m.status(1).state == TargetState::Loaded &&
@@ -809,7 +829,7 @@ static void preload()
     r.m.want(1, true, false, true, true, true);
     r.tick();
     ok("preload: wanted again: a map alone", calls_are(map));
-    r.port.on_reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     r.port.on_map_status(kPanel, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, r.now);
     r.m.want(1, false, false);
     for (int k = 0; k < 210; k++) r.tick();
@@ -819,13 +839,13 @@ static void preload()
     Rig d;   /* the KOMBI removes the loaded fetch */
     d.m.want(1, false, false, true, true, true);
     d.tick();
-    d.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", d.now);
+    d.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     d.port.on_fetch_status(kPanel, dcsm::E_FETCH_STATUS_FETCHED, d.now);
     calls.clear();
     d.port.on_fetch_status(kPanel, dcsm::E_FETCH_STATUS_REMOVED, d.now);
     ok("preload: a loaded fetch removed: released (an unfetch alone), waiting on the ladder",
        calls_are("unfetch " + hex(kPanel)) && d.m.status(1).state == TargetState::Waiting && d.evidence.empty());
-    d.port.on_reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", d.now);
+    d.reply(dcsm::kReqUnfetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     for (int k = 0; k < 195; k++) d.tick();
     ok("preload: nothing before the 2 s step", calls_are(""));
     for (int k = 0; k < 10; k++) d.tick();
@@ -834,9 +854,9 @@ static void preload()
     Rig u;   /* an unmap while the map is outstanding */
     u.m.want(1, true, false, true, true, true);
     u.tick();
-    u.port.on_reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", u.now);
+    u.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     u.port.on_fetch_status(kPanel, dcsm::E_FETCH_STATUS_FETCHED, u.now);
-    u.port.on_reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK", u.now);
+    u.reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
     u.port.on_map_status(kPanel, 0, dcsm::E_MAP_STATUS_MAPPED_INVISIBLE, u.now);
     calls.clear();
     u.m.want(1, false, false, true, true, true);
@@ -847,9 +867,172 @@ static void preload()
     ok("preload: a showing after the unmap is ignored", u.m.status(1).state == TargetState::Loaded && calls_are(""));
 }
 
+/* The car after a head-unit boot: ours shown, then the HMI's map fetch
+ * failed and its unmap hid slot 0x100 on the KOMBI (slots.h, Hidden slot):
+ * ours unmapped with no unfetch, and mapped again with no fetch once the
+ * table reports it unmapped. */
+static void hidden_slot()
+{
+    const uint64_t kHmiMap = 0x01000300;
+    Rig r;
+    r.map_asked(true);
+    r.table(0, 1);
+    r.port.on_map_status(kMap, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, r.now);
+    calls.clear();
+    r.port.on_fetch_status(kHmiMap, dcsm::E_FETCH_STATUS_FETCHING, r.now);
+    r.port.on_fetch_status(kHmiMap, dcsm::E_FETCH_STATUS_FAILED, r.now);
+    r.now += 1130;
+    r.table(3, 1);
+    r.now += 2530;
+    r.port.on_map_status(kHmiMap, 0, dcsm::E_MAP_STATUS_UNMAPPED, r.now);
+    ok("the HMI's map unmapped after its failed fetch: ours unmapped, not unfetched",
+       calls_are("unmap 0x10004f0") && r.m.status(0).state == TargetState::Loaded);
+    r.reply(dcsm::kReqUnmapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
+    r.port.on_map_status(kMap, 1, dcsm::E_MAP_STATUS_UNMAPPED, r.now);
+    r.table(0, 0);
+    for (int k = 0; k < 120; k++)
+        r.tick();
+    ok("reported unmapped: mapped again with no fetch", calls_are("map 0x10004f0 class 0 slot 0x100"));
+    r.reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
+    r.table(0, 1);
+    r.port.on_map_status(kMap, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, r.now);
+    ok("and shown", r.m.status(0).state == TargetState::Shown);
+}
+
+static void wrapped_sessions()
+{
+    Rig r;
+    r.port.take_over(TargetSpec{}, 0x01000300);
+    const uint16_t lost = r.wire.next_reply(dcsm::kReqUnmapContent);
+    r.m.want(1, true, false);
+    r.tick();
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
+    r.wire.next_session(lost);
+    r.port.on_fetch_status(kPanel, dcsm::E_FETCH_STATUS_FETCHED, r.now);
+    r.reply(dcsm::kReqMapContent, true, dcsm::E_DCSM_PRIOTOOLOW, "E_DCSM_PRIOTOOLOW");
+    ok("a lost take-over reply cannot mask a map refusal after session wrap",
+       r.m.status(1).state == TargetState::Waiting && r.m.status(1).holder == Holder::Stock &&
+           r.m.status(1).reason == "refused: map E_DCSM_PRIOTOOLOW");
+
+    Wire w;
+    Dcsm2Port p(&w);
+    TargetSpec a, b;
+    a.scene_id = kMap;
+    b.scene_id = kPanel;
+    p.on_availability(true, 0);
+    p.request(a);
+    const uint16_t session = w.next_reply(dcsm::kReqFetchContent);
+    w.next_session(session);
+    p.request(b);
+    p.on_reply(dcsm::kReqFetchContent, session, true, dcsm::E_DCSM_OK, "E_DCSM_OK", 1);
+    ok("two outstanding fetches with the same session are ambiguous", !p.fetch_accepted(a) && !p.fetch_accepted(b));
+    p.release(a);
+    p.release(b);
+    w.next_session(session);
+    p.request(a);
+    p.on_reply(dcsm::kReqFetchContent, session, true, dcsm::E_DCSM_OK, "E_DCSM_OK", 2);
+    ok("an ambiguous session can be used again after another wrap", p.fetch_accepted(a));
+    calls.clear();
+}
+
+static void missing_map_reply()
+{
+    Rig r;
+    r.m.want(0, true, true);
+    r.tick();
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
+    r.port.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, r.now);
+    const uint16_t map_session = r.wire.next_reply(dcsm::kReqMapContent);
+    r.m.want(1, true, false);
+    r.tick();
+    r.reply(dcsm::kReqFetchContent, true, dcsm::E_DCSM_OK, "E_DCSM_OK");
+    r.port.on_fetch_status(kPanel, dcsm::E_FETCH_STATUS_FETCHED, r.now);
+    const uint16_t panel_session = r.wire.next_reply(dcsm::kReqMapContent);
+    ok("map and panel both wait on separate requests",
+       map_session && panel_session && map_session != panel_session &&
+           r.m.status(0).state == TargetState::Acquiring && r.m.status(1).state == TargetState::Acquiring);
+
+    r.port.on_reply(dcsm::kReqFetchContent, panel_session, false, 0, "", r.now);
+    r.port.on_reply(dcsm::kReqMapContent, panel_session, true, dcsm::E_DCSM_PRIOTOOLOW, "E_DCSM_PRIOTOOLOW", r.now);
+    ok("missing earlier map reply: refusal affects only the panel",
+       r.m.status(0).state == TargetState::Acquiring && r.m.status(1).state == TargetState::Waiting &&
+           r.m.status(1).holder == Holder::Stock);
+    logged();
+    r.port.on_reply(dcsm::kReqMapContent, panel_session, true, dcsm::E_DCSM_PRIOTOOLOW, "E_DCSM_PRIOTOOLOW", r.now);
+    auto lines = logged();
+    ok("unmatched replies retain the reason", lines.size() == 1 && has(lines[0], "E_DCSM_PRIOTOOLOW"));
+    r.port.on_reply(dcsm::kReqMapContent, map_session, true, dcsm::E_DCSM_OK, "E_DCSM_OK", r.now);
+    r.port.on_map_status(kMap, 0, dcsm::E_MAP_STATUS_MAPPED_FOREGROUND, r.now);
+    ok("duplicate panel reply is ignored and the map can still become visible",
+       r.m.status(0).state == TargetState::Shown && r.m.status(1).state == TargetState::Waiting);
+    calls.clear();
+}
+
+static void late_replies_after_reuse()
+{
+    Wire w;
+    Dcsm2Port p(&w);
+    TargetSpec target;
+    target.scene_id = kMap;
+    target.slot = 0x100;
+    p.on_availability(true, 0);
+    p.request(target);
+    const uint16_t old_fetch = w.next_reply(dcsm::kReqFetchContent);
+    p.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, 10);
+    const uint16_t old_map = w.next_reply(dcsm::kReqMapContent);
+    p.release(target);
+    const uint16_t old_unfetch = w.next_reply(dcsm::kReqUnfetchContent);
+
+    p.request(target);
+    const uint16_t new_fetch = w.next_reply(dcsm::kReqFetchContent);
+    p.on_reply(dcsm::kReqFetchContent, old_fetch, false, 0, "", 20);
+    p.on_reply(dcsm::kReqFetchContent, new_fetch, true, dcsm::E_DCSM_OK, "E_DCSM_OK", 21);
+    p.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, 22);
+    const uint16_t new_map = w.next_reply(dcsm::kReqMapContent);
+    p.on_reply(dcsm::kReqMapContent, old_map, false, 0, "", 23);
+    ok("late fetch and map replies cannot refuse a new request for the same scene",
+       new_fetch && new_map && new_fetch != old_fetch && new_map != old_map && p.accepted_ms(target) < 0);
+    p.on_reply(dcsm::kReqMapContent, new_map, true, dcsm::E_DCSM_OK, "E_DCSM_OK", 24);
+    ok("the current map reply is still accepted", p.accepted_ms(target) == 24);
+
+    p.release(target);
+    const uint16_t new_unfetch = w.next_reply(dcsm::kReqUnfetchContent);
+    p.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_REMOVED, 25);
+    p.on_reply(dcsm::kReqUnfetchContent, old_unfetch, true, dcsm::E_DCSM_OK, "E_DCSM_OK", 26);
+    ok("late unfetch does not confirm the next release", !p.confirmed(target));
+    p.on_reply(dcsm::kReqUnfetchContent, new_unfetch, true, dcsm::E_DCSM_OK, "E_DCSM_OK", 27);
+    ok("the matching unfetch confirms the release", p.confirmed(target));
+    calls.clear();
+}
+
+static void late_reply_after_unmap()
+{
+    Wire w;
+    Dcsm2Port p(&w);
+    TargetSpec target;
+    target.scene_id = kMap;
+    target.slot = 0x100;
+    p.on_availability(true, 0);
+    p.request(target);
+    p.on_fetch_status(kMap, dcsm::E_FETCH_STATUS_FETCHED, 10);
+    const uint16_t before_unmap = w.next_reply(dcsm::kReqMapContent);
+    ok("unmap keeps the scene fetched", p.unmap(target));
+    ok("the scene can be mapped again without a fetch", p.remap(target, 20));
+    const uint16_t after_unmap = w.next_reply(dcsm::kReqMapContent);
+    p.on_reply(dcsm::kReqMapContent, before_unmap, true, dcsm::E_DCSM_OK, "E_DCSM_OK", 21);
+    ok("late map success does not accept the new mapping", p.accepted_ms(target) < 0);
+    p.on_reply(dcsm::kReqMapContent, after_unmap, true, dcsm::E_DCSM_OK, "E_DCSM_OK", 22);
+    ok("the re-map waits for its own success", p.accepted_ms(target) == 22);
+    calls.clear();
+}
+
 int main()
 {
     basics();
+    wrapped_sessions();
+    missing_map_reply();
+    late_replies_after_reuse();
+    late_reply_after_unmap();
     parked();
     take_over();
     diagnostics();
@@ -859,6 +1042,7 @@ int main()
     kept_through_lock();
     stalled_fetch();
     preload();
+    hidden_slot();
     std::printf(failures ? "%d FAILED\n" : "all ok\n", failures);
     return failures ? 1 : 0;
 }

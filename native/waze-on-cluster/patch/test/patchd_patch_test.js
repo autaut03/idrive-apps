@@ -45,11 +45,7 @@ var SRC = process.env.CARPLAY_BIN || '';
 var SLOT = 0x2ba4f0, SINK = 0x2a20b0, SINK_LEN = 59;
 var UDP_SINK = 'udp://127.0.0.1:20557?mime_type=video/H264';
 
-var fails = 0;
-function ok(name, cond, detail) {
-    process.stdout.write((cond ? 'ok   ' : 'FAIL ') + name + (detail !== undefined && !cond ? '  — ' + detail : '') + '\n');
-    if (!cond) fails++;
-}
+var ok = require('./checks.js')();
 
 if (!fs.existsSync(SRC)) { process.stdout.write('SKIP: set CARPLAY_BIN to a copy of the unit\'s /usr/bin/carplay (carplay 22.28.3)\n'); process.exit(0); }
 var SRCBUF = fs.readFileSync(SRC);
@@ -59,6 +55,7 @@ var dir = tmp.dir();
 var TGT = path.join(dir, 'carplay');
 var DROPIN = path.join(dir, 'carplay.service.d', '50-waze-on-cluster.conf');
 var SYSTEMD = path.join(dir, 'systemd.json');   /* the fake unit: main pid, state, behaviour */
+var UNIT_SH = path.join(dir, 'systemd.sh');     /* the same for the shell: MODE, PID, DROPIN */
 var CALLS = path.join(dir, 'systemctl.calls');
 var MOUNTS = path.join(dir, 'mounts');
 var MOUNT_CALLS = path.join(dir, 'mount.calls');
@@ -98,8 +95,35 @@ var HELPER = path.join(__dirname, 'carplay_proc.js');
  * its user is cia_13002. A start runs carplay from the file on disk, armed
  * when this boot's env file is there. restart/stop are recorded and
  * otherwise do nothing; the test asserts they never occur. */
-fs.writeFileSync(path.join(BIN, 'systemctl'), '#!' + process.execPath + '\n' + [
-    "var cp = require('child_process'), path = require('path');",
+var active = path.join(BIN, 'active');
+var control = path.join(BIN, 'control.js');
+/* Every status reads the main PID, and is-active can be polled 41 times
+ * for one restart: the shell answers both. Only start loads Node and the
+ * binary overlay. */
+fs.writeFileSync(path.join(BIN, 'systemctl'), [
+    '#!/bin/sh',
+    'case "$1" in',
+    'is-active)',
+    '  echo "$*" >> "' + CALLS + '"',
+    '  if [ -f "' + active + '" ]; then echo active; exit 0; fi',
+    '  echo failed; exit 3;;',
+    'show)',
+    '  echo "$*" >> "' + CALLS + '"',
+    '  . "' + UNIT_SH + '"',
+    '  case " $* " in',
+    '  *" DropInPaths "*) [ "$DROPIN" = 1 ] && echo "DropInPaths=/run/other.conf ' + DROPIN + '" || echo DropInPaths=/run/other.conf;;',
+    '  *" Environment "*|*" User "*)',
+    '    case " $* " in *" Environment "*) echo Environment=LD_PRELOAD=/usr/lib/libschedconfig.so.1;; esac',
+    '    case " $* " in *" User "*) echo User=cia_13002;; esac;;',
+    '  *)',
+    '    if [ "$MODE" = nopid ]; then rm -rf "' + PROC + '"/[0-9]*; PID=0; fi',
+    '    printf "MainPID=%s\\nInvocationID=inv-%s\\nExecMainStartTimestampMonotonic=5\\n" "$PID" "$PID";;',
+    '  esac',
+    '  exit 0;;',
+    'esac',
+    'exec "' + process.execPath + '" "' + control + '" "$@"',
+].join('\n') + '\n');
+fs.writeFileSync(control, [
     "var P = " + JSON.stringify(PROC) + ", T = " + JSON.stringify(TGT) + ", RUN = " + JSON.stringify(RUN) + ";",
     "var proc = require(" + JSON.stringify(HELPER) + ");",
     "var fs = require('fs');",
@@ -110,18 +134,14 @@ fs.writeFileSync(path.join(BIN, 'systemctl'), '#!' + process.execPath + '\n' + [
     "var line = a.join(' ');",
     "if (a[0] === 'start') line += ' killed-pid-alive=' + alive(st.pid);",
     "fs.appendFileSync(" + JSON.stringify(CALLS) + ", line + '\\n');",
-    "if (a[0] === 'show' && a.indexOf('DropInPaths') >= 0) process.stdout.write('DropInPaths=/run/other.conf' + (st.dropin === false ? '' : ' ' + " + JSON.stringify(DROPIN) + ") + '\\n');",
-    "else if (a[0] === 'show' && (a.indexOf('Environment') >= 0 || a.indexOf('User') >= 0)) {",
-    "    if (a.indexOf('Environment') >= 0) process.stdout.write('Environment=LD_PRELOAD=/usr/lib/libschedconfig.so.1\\n');",
-    "    if (a.indexOf('User') >= 0) process.stdout.write('User=cia_13002\\n');",
-    "}",
-    "else if (a[0] === 'show') { if (st.mode === 'nopid') proc.stop(P); var p = st.mode === 'nopid' ? 0 : st.pid; var run = 'inv-' + p; process.stdout.write('MainPID=' + p + '\\nInvocationID=' + run + '\\nExecMainStartTimestampMonotonic=5\\n'); }",
-    "else if (a[0] === 'start') {",
+    "if (a[0] === 'start') {",
     "    if (st.mode === 'startfail') { proc.stop(P); process.stderr.write('Job for carplay.service failed.\\n'); process.exit(1); }",
     "    st.state = st.mode === 'inactive' ? 'failed' : 'active';",
     "    fs.writeFileSync(ST, JSON.stringify(st));",
+    "    if (st.state === 'active') fs.writeFileSync(" + JSON.stringify(active) + ", '');",
+    "    else fs.rmSync(" + JSON.stringify(active) + ", { force: true });",
     "    proc.start(P, st.pid, T, RUN);",
-    "} else if (a[0] === 'is-active') { process.stdout.write(st.state + '\\n'); process.exit(st.state === 'active' ? 0 : 3); }",
+    "}",
 ].join('\n') + '\n');
 fs.chmodSync(path.join(BIN, 'systemctl'), 0o755);
 fs.writeFileSync(path.join(BIN, 'journalctl'), '#!/bin/sh\nexit 0\n');
@@ -132,21 +152,8 @@ fs.writeFileSync(REBOOTS, '');
 var REBOOT = path.join(BIN, 'woc-reboot');
 fs.writeFileSync(REBOOT, '#!/bin/sh\necho reboot >> "' + REBOOTS + '"\n');
 fs.chmodSync(REBOOT, 0o755);
-/* Each call recorded; remount,ro fails while carplay runs a file no name
- * links any more, as the kernel refuses it. */
 var MOUNT = path.join(dir, 'mount');
-fs.writeFileSync(MOUNT, '#!' + process.execPath + '\n' + [
-    "var fs = require('fs'), path = require('path');",
-    "var a = process.argv.slice(2).join(' '), P = " + JSON.stringify(PROC) + ", M = " + JSON.stringify(MOUNTS) + ";",
-    "fs.appendFileSync(" + JSON.stringify(MOUNT_CALLS) + ", a + '\\n');",
-    "if (/remount,rw/.test(a)) fs.writeFileSync(M, '/dev/root / ext4 rw 0 0\\n');",
-    "else if (/remount,ro/.test(a)) {",
-    "    var open = fs.readdirSync(P).some(function (p) { try { return fs.statSync(path.join(P, p, 'exe')).nlink <= 1; } catch (e) { return false; } });",
-    "    if (open) { process.stderr.write('mount: / is busy\\n'); process.exit(32); }",
-    "    fs.writeFileSync(M, '/dev/root / ext4 ro 0 0\\n');",
-    "}",
-].join('\n') + '\n');
-fs.chmodSync(MOUNT, 0o755);
+require('./fake_mount.js')(MOUNT, MOUNTS, MOUNT_CALLS, PROC);
 
 /* A dummy carplay main process; resolves .died to the signal that ended it. */
 function dummyCarplay() {
@@ -164,7 +171,11 @@ function nextStart() {
     return carplayStarts();
 }
 function diedWithin(c) { return Promise.race([c.died, sleep(5000).then(function () { return 'still running'; })]); }
-function setUnit(mode, pid, dropin) { fs.writeFileSync(SYSTEMD, JSON.stringify({ mode: mode, pid: pid, state: 'active', dropin: dropin !== false })); }
+function setUnit(mode, pid, dropin) {
+    fs.writeFileSync(active, '');
+    fs.writeFileSync(SYSTEMD, JSON.stringify({ mode: mode, pid: pid, state: 'active', dropin: dropin !== false }));
+    fs.writeFileSync(UNIT_SH, 'MODE=' + mode + ' PID=' + pid + ' DROPIN=' + (dropin !== false ? 1 : 0) + '\n');
+}
 var callsSeen = 0;
 function newCalls() {
     var all = fs.readFileSync(CALLS, 'utf8').split('\n').filter(Boolean);
@@ -186,10 +197,9 @@ function libResult() { try { return JSON.parse(fs.readFileSync(path.join(RUN, 'c
 /* Nothing of the patch in memory: no record, no plan, nothing armed. */
 function noInmem() {
     [path.join(STATE, 'inmem-carplay.json'), path.join(STATE, 'inmem-carplay.plan')].forEach(function (f) { try { fs.unlinkSync(f); } catch (e) {} });
-    cp.execFileSync('rm', ['-rf', RUN]);
+    fs.rmSync(RUN, { recursive: true, force: true });
 }
-/* `apply`: an earlier release's patch of the file (this version has none). */
-function patcher(args) { return cp.execFileSync(process.execPath, [earlier.scriptFor(args, PATCHER)].concat(args), { encoding: 'utf8' }); }
+var patcher = earlier.patcher.bind(null, PATCHER, false);
 
 function edit12Only() {
     var b = Buffer.from(SRCBUF);
@@ -206,7 +216,8 @@ function edit123Only() {
 
 /* A crash restart cut across Remove patch: with CRASH_START, carplay starts
  * again while the patcher reads its status once this boot's next start is
- * disarmed. */
+ * disarmed. With scan reuse patchd can answer reads in a worker
+ * (fast_cli.js), except while CRASH_START exists. */
 var CRASH_START = path.join(dir, 'crash-start');
 var CRASH_HOOK = path.join(dir, 'crash-hook.js');
 fs.writeFileSync(CRASH_HOOK, [
@@ -221,33 +232,34 @@ fs.writeFileSync(CRASH_HOOK, [
 
 var SOCK = path.join(dir, 'sock', 'patch.sock');
 setUnit('ok', 0);
-var patchdEnv = Object.assign({}, process.env, {
-    PATH: BIN + path.delimiter + process.env.PATH,
-    WOC_PATCH_SOCK: SOCK,
-    WOC_CARPLAY: TGT,
-    WOC_MOUNT: MOUNT,
-    WOC_PROC_MOUNTS: MOUNTS,
-    WOC_RESTART_POLL_MS: '20',
-    WOC_RECMGR_CONF: RECMGR,
-    WOC_CARPLAY_DROPIN: DROPIN,
-    WOC_RECMGR_AT_BOOT: path.join(dir, 'no-recmgr-at-boot.json'),
-    WOC_PROC_STAT: PROC_STAT,
-    WOC_BOOT_ID: path.join(dir, 'no-boot-id'),
-    WOC_CAPTURE_SOCK: path.join(dir, 'no-capture.sock'),
-    WOC_DLT_RECEIVE: path.join(dir, 'no-dlt-receive'),
-    WOC_DLT_RETRY_MS: '600000',
-    WOC_REBOOT_CMD: REBOOT,
-    WOC_STATE_DIR: STATE,
-    WOC_PRELOAD_DIR: RUN,
-    WOC_PRELOAD_LIB: LIB,
-    WOC_TOUCH_HELPER: '/bin/true',
-    WOC_PASSWD: PASSWD,
-    WOC_REMOUNT_LOCK: path.join(dir, 'sock', 'remount.lock'),
-    WOC_PROC: PROC,
-    NODE_OPTIONS: '--require=' + CRASH_HOOK,
-});
 var patchd = cp.spawn(process.execPath, [PATCHD], {
-    env: patchdEnv,
+    env: Object.assign({}, process.env, {
+        PATH: BIN + path.delimiter + process.env.PATH,
+        WOC_PATCH_SOCK: SOCK,
+        WOC_CARPLAY: TGT,
+        WOC_MOUNT: MOUNT,
+        WOC_PROC_MOUNTS: MOUNTS,
+        WOC_RESTART_POLL_MS: '20',
+        WOC_RECMGR_CONF: RECMGR,
+        WOC_CARPLAY_DROPIN: DROPIN,
+        WOC_RECMGR_AT_BOOT: path.join(dir, 'no-recmgr-at-boot.json'),
+        WOC_PROC_STAT: PROC_STAT,
+        WOC_BOOT_ID: path.join(dir, 'no-boot-id'),
+        WOC_CAPTURE_SOCK: path.join(dir, 'no-capture.sock'),
+        WOC_DLT_RECEIVE: path.join(dir, 'no-dlt-receive'),
+        WOC_DLT_RETRY_MS: '600000',
+        WOC_REBOOT_CMD: REBOOT,
+        WOC_STATE_DIR: STATE,
+        WOC_PRELOAD_DIR: RUN,
+        WOC_PRELOAD_LIB: LIB,
+        WOC_TOUCH_HELPER: '/bin/true',
+        WOC_PASSWD: PASSWD,
+        WOC_REMOUNT_LOCK: path.join(dir, 'sock', 'remount.lock'),
+        WOC_PROC: PROC,
+        NODE_OPTIONS: (process.env.NODE_OPTIONS || '') + (process.env.WOC_SCANS ? ' --require=' + JSON.stringify(path.join(__dirname, 'fast_cli.js')) : '') +
+            ' --require=' + CRASH_HOOK,
+        WOC_FAST_CLI_PAUSE: CRASH_START,
+    }),
     stdio: ['ignore', 'pipe', 'inherit'],
 });
 var patchdLog = '';
@@ -255,9 +267,8 @@ patchd.stdout.on('data', function (d) { patchdLog += d; });
 
 function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
 
-/* Connect, wait for the status patchd sends on connect, optionally send cmd,
- * and resolve to the first status message done(msg) accepts. */
-function session(cmd, done) {
+function session(cmd, done, accepts) {
+    if (!accepts) accepts = function (m) { return m.ev === 'status' || m.ev === 'refused'; };
     return new Promise(function (resolve, reject) {
         var c = net.connect(SOCK), buf = '', sent = !cmd;
         var timer = setTimeout(function () { c.destroy(); reject(new Error('timed out waiting on ' + JSON.stringify(cmd))); }, 30000);
@@ -269,9 +280,11 @@ function session(cmd, done) {
             while ((i = buf.indexOf('\n')) >= 0) {
                 var m = JSON.parse(buf.slice(0, i));
                 buf = buf.slice(i + 1);
-                if (m.ev !== 'status' && m.ev !== 'refused' && !(cmd && cmd.cmd === 'multitouch' && m.ev === 'multitouch-reply')) continue;
-                if (!sent) { sent = true; c.write(JSON.stringify(cmd) + '\n'); continue; }
-                if (done(m)) { clearTimeout(timer); c.destroy(); resolve(m); return; }
+                if (!sent) {
+                    if (m.ev === 'status') { sent = true; c.write(JSON.stringify(cmd) + '\n'); }
+                    continue;
+                }
+                if (accepts(m) && (!done || done(m))) { clearTimeout(timer); c.destroy(); resolve(m); return; }
             }
         });
     });
@@ -282,22 +295,7 @@ function op(cmd) { return session(cmd, function (m) { return m.state === 'error'
 function settled(cmd) { return session(cmd, function (m) { return m.state !== 'busy'; }); }
 /* Send a command and resolve to the first reboot-reply it gets. */
 function rebootCmd(cmd) {
-    return new Promise(function (resolve, reject) {
-        var c = net.connect(SOCK), buf = '', sent = false;
-        var timer = setTimeout(function () { c.destroy(); reject(new Error('timed out on ' + JSON.stringify(cmd))); }, 30000);
-        c.setEncoding('utf8');
-        c.on('error', reject);
-        c.on('data', function (d) {
-            buf += d;
-            var i;
-            while ((i = buf.indexOf('\n')) >= 0) {
-                var m = JSON.parse(buf.slice(0, i));
-                buf = buf.slice(i + 1);
-                if (!sent && m.ev === 'status') { sent = true; c.write(JSON.stringify(cmd) + '\n'); continue; }
-                if (m.ev === 'reboot-reply') { clearTimeout(timer); c.destroy(); resolve(m); return; }
-            }
-        });
-    });
+    return session(cmd, null, function (m) { return m.ev === 'reboot-reply'; });
 }
 function rebootCount() { return fs.readFileSync(REBOOTS, 'utf8').split('\n').filter(Boolean).length; }
 
@@ -313,7 +311,7 @@ async function testMultitouchSetting() {
 
     setUnit('ok', 0, false);
     newCalls();
-    var offReply = await session({ cmd: 'multitouch', on: 0 }, function (msg) { return msg.ev === 'multitouch-reply'; });
+    var offReply = await session({ cmd: 'multitouch', on: 0 }, null, function (msg) { return msg.ev === 'multitouch-reply'; });
     var off = await status();
 
     ok('multitouch Off is written without changing the Maps arm',
@@ -328,7 +326,7 @@ async function testMultitouchSetting() {
 
     ok('recovery suspension is visible', !suspended.multitouch.enabled && suspended.multitouch.state === 'suspended');
 
-    var onReply = await session({ cmd: 'multitouch', on: 1 }, function (msg) { return msg.ev === 'multitouch-reply'; });
+    var onReply = await session({ cmd: 'multitouch', on: 1 }, null, function (msg) { return msg.ev === 'multitouch-reply'; });
     var on = await status();
 
     ok('reenabling multitouch clears the failed invocation and waits for CarPlay',
@@ -357,7 +355,7 @@ async function main() {
     patcher(['apply', '--target', TGT, '--panel', 'high', '--sink', UDP_SINK, '--coding', car.CODING, '--yes']);
     r = await status();
     ok('status: an earlier release\'s full patch on disk is patched, res 1088x480', r.state === 'patched' && r.mode === 'udp' && r.res === '1088x480' && !r.reason, JSON.stringify(r));
-    ok('status: an earlier release\'s full patch on disk carries the default safe area', r.safe === '504x368+286+72', JSON.stringify(r));
+    ok('status: an earlier release\'s full patch on disk carries the safe area it wrote, not this version\'s default on this build: reported as it is', r.safe === '504x368+286+72', JSON.stringify(r));
     /* The full-frame safe area (the geometry before the safe-area default):
      * still patched at 1088x480, with its safe area reported for the app. */
     var patchedBuf = onDisk();
@@ -407,7 +405,7 @@ async function main() {
     r = await status();
     ok('status: carplay\'s memory holds the plan: patched, res 1088x480', r.state === 'patched' && r.mode === 'udp' && r.res === '1088x480' && !r.reason && !r.pending &&
         !r.carplay, JSON.stringify(r));
-    ok('status: the plan\'s default safe area', r.safe === '504x368+286+72', JSON.stringify(r));
+    ok('status: the plan\'s default safe area (8x368 at 534,72) reported as none', r.safe === null && r.res === '1088x480', JSON.stringify(r));
     await testMultitouchSetting();
 
     /* No main PID: an apply that needs a restart is an error, and carplay is
@@ -606,7 +604,13 @@ async function main() {
     ok('never systemctl restart or stop', !/^(restart|stop|try-restart|reload-or-restart)\b/m.test(all), all);
 }
 
-main().catch(function (e) { ok('no exception', false, e.stack); }).then(function () {
-    process.stdout.write(fails ? fails + ' FAILED\n' : 'all passed\n');
-    process.exit(fails ? 1 : 0);
+main().catch(function (e) { ok('no exception', false, e.stack); }).then(async function () {
+    if (patchd.exitCode === null && patchd.signalCode === null) {
+        await new Promise(function (resolve) {
+            patchd.once('exit', resolve);
+            patchd.kill('SIGKILL');
+        });
+    }
+    process.stdout.write(ok.fails ? ok.fails + ' FAILED\n' : 'all passed\n');
+    process.exit(ok.fails ? 1 : 0);
 });

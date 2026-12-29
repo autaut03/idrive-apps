@@ -50,6 +50,11 @@ void Dcsm2Link::push_log(char level, const char *fmt, ...)
     push(std::move(e));
 }
 
+int64_t Dcsm2Link::take_slowest_heartbeat_ms()
+{
+    return client_ ? client_->takeSlowestHeartbeatReplyMs() : -1;
+}
+
 bool Dcsm2Link::start(const Options &o, std::string *err)
 {
     if (wake_[0] < 0) {
@@ -89,12 +94,14 @@ bool Dcsm2Link::start(const Options &o, std::string *err)
         }
         push(e);
     };
-    client_->onReply = [this](vsomeip::method_t method, bool ok, uint32_t status) {
+    client_->onReply = [this](vsomeip::method_t method, uint16_t session, bool ok, uint32_t status,
+                              const std::string &text) {
         Event e(Event::Reply);
         e.method = method;
+        e.session = session;
         e.ok = ok;
         e.status = status;
-        e.text = dcsm::status_name(status);
+        e.text = text;
         push(e);
     };
     client_->onFetchStatus = [this](const dcsm::ContentId2 &c, uint32_t status) {
@@ -203,7 +210,7 @@ void Dcsm2Link::drain(Dcsm2Port *port, int64_t now_ms)
     for (const Event &e : events) {
         switch (e.kind) {
         case Event::Availability: port->on_availability(e.up, now_ms); break;
-        case Event::Reply: port->on_reply(e.method, e.ok, e.status, e.text, now_ms); break;
+        case Event::Reply: port->on_reply(e.method, e.session, e.ok, e.status, e.text, now_ms); break;
         case Event::Fetch: port->on_fetch_status(e.scene, e.status, now_ms); break;
         case Event::Map: port->on_map_status(e.scene, e.initial, e.status, now_ms); break;
         case Event::Slots: port->on_slots(e.slots, now_ms); break;
@@ -215,11 +222,11 @@ void Dcsm2Link::drain(Dcsm2Port *port, int64_t now_ms)
     }
 }
 
-void Dcsm2Link::fetch(uint64_t scene) { client_->fetch({scene, 0}); }
-void Dcsm2Link::map(uint64_t scene, uint32_t cls, uint64_t slot) { client_->map({scene, 0}, cls, slot); }
-void Dcsm2Link::unmap(uint64_t scene) { client_->unmap({scene, 0}); }
-void Dcsm2Link::unmap_as(uint64_t client_handle, uint64_t scene) { client_->unmapAs(client_handle, {scene, 0}); }
-void Dcsm2Link::unfetch(uint64_t scene) { client_->unfetch({scene, 0}); }
+uint16_t Dcsm2Link::fetch(uint64_t scene) { return client_->fetch({scene, 0}); }
+uint16_t Dcsm2Link::map(uint64_t scene, uint32_t cls, uint64_t slot) { return client_->map({scene, 0}, cls, slot); }
+uint16_t Dcsm2Link::unmap(uint64_t scene) { return client_->unmap({scene, 0}); }
+uint16_t Dcsm2Link::unmap_as(uint64_t client_handle, uint64_t scene) { return client_->unmapAs(client_handle, {scene, 0}); }
+uint16_t Dcsm2Link::unfetch(uint64_t scene) { return client_->unfetch({scene, 0}); }
 void Dcsm2Link::slots() { client_->requestSlotStatus(); }
 
 }  // namespace crs

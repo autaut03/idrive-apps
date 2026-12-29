@@ -45,6 +45,7 @@
 
 #include "graph.h"
 #include "slots.h"
+#include "widget_memory.h"
 
 namespace crs {
 
@@ -56,6 +57,7 @@ public:
     virtual bool offer(const TargetSpec &t, std::string *why) = 0;
     virtual bool stop_offer(uint64_t content, std::string *why) = 0;
     virtual bool ready(uint64_t content, std::string *why) = 0;
+    virtual bool focus(uint64_t content, bool enabled, std::string *why) = 0;
 };
 
 /* The cluster's area for a content (contentSizeChange): its canvas, the
@@ -68,13 +70,18 @@ struct ContentArea {
     bool has_render = false, has_rect = false, has_safe = false, has_layout = false;
 };
 
+enum class WidgetFocusStatus : unsigned { Unknown = 0, Focused = 1, NotFocused = 2 };
+
 class Dcsm27Port : public Port {
 public:
-    explicit Dcsm27Port(Dcsm27Wire *wire) : wire_(wire) {}
+    explicit Dcsm27Port(Dcsm27Wire *wire, const std::string &selection_path = "")
+        : wire_(wire), memory_(selection_path), remembering_(!selection_path.empty())
+    {}
     void set_manager(SlotManager *m) { manager_ = m; }
 
     bool available() const override { return up_; }
     void request(const TargetSpec &t) override;
+    void set_remember(uint64_t content, bool remember) override;
     void release(const TargetSpec &t) override;
     bool confirmed(const TargetSpec &t) const override;
     void take_over(const TargetSpec &t, uint64_t content) override;
@@ -84,14 +91,21 @@ public:
     void on_availability(bool up, int64_t now_ms);
     /* What the cluster says, in the order the provider dispatched it. */
     void on_size(uint64_t content, const ContentArea &a, int64_t now_ms);
+    void on_layout(uint64_t content, uint32_t layout, int64_t now_ms);
     void on_ready_requested(uint64_t content, int64_t now_ms);
     void on_show(uint64_t content, int64_t now_ms);
     void on_hide(uint64_t content, int64_t now_ms);
     void on_release(uint64_t content, int64_t now_ms);
     void on_stop_accepted(uint64_t content, int64_t now_ms);
+    void on_focus_status(uint64_t content, WidgetFocusStatus status, int64_t now_ms);
+    /* Ends all memory work, a pending forget committed, before draining the
+     * stopping offers. */
+    void stop_remembering(int64_t now_ms);
     /* Delivers the answers to this pass's requests (after the slot
      * manager's tick, before the next one). */
     void dispatch(int64_t now_ms);
+    /* Time to the next widget timer, or -1 if none is armed. */
+    int64_t wake_in_ms(int64_t now_ms) const;
     /* An offer is stopping: the cluster has not accepted the stop yet. */
     bool stopping() const;
     /* A content of the scene is offered or its offer is stopping. */
@@ -99,10 +113,11 @@ public:
     /* No content offered or stopping and no answer or stop to deliver:
      * the provider has no event of ours to dispatch. */
     bool idle() const { return contents_.empty() && answers_.empty() && stopped_.empty(); }
-    /* A content is waiting to be shown or stopped, or has an undelivered answer. */
+    /* A content is waiting to be shown or stopped, has an undelivered
+     * answer, or its focus request is still to be disabled. */
     bool transitioning() const
     {
-        if (!answers_.empty() || !stopped_.empty())
+        if (!answers_.empty() || !stopped_.empty() || focus_release_pending_)
             return true;
         for (const auto &kv : contents_)
             if (kv.second.phase != Phase::Shown)
@@ -121,6 +136,12 @@ private:
         TargetSpec spec;
         Phase phase = Phase::Offered;
         ContentArea area;   /* as last logged */
+        bool remember = false;
+        bool shown_in_layout = false;
+        bool hidden = false;
+        bool not_focused = false;       /* NotFocused while shown: a release from Shown forgets it */
+        bool restore_pending = false;   /* restored once parked */
+        int64_t restore_at = 0, forget_at = 0;
     };
     struct Answer {
         uint64_t scene = 0;
@@ -132,8 +153,38 @@ private:
     bool offer(Content &c);
     /* The content's target while its offer stands; null otherwise. */
     Content *offered(uint64_t content);
+    /* The saved widget of the current layout while it is offered. */
+    Content *pick();
+    void drop(std::map<uint64_t, Content>::iterator it);
+    void reset_layout_if_idle();
+    void park(Content &c, int64_t now_ms);
+    void begin_layout(uint32_t layout, int64_t now_ms);
+    void arm_restore(Content &c, int64_t now_ms);
+    void record_selection(uint64_t content);
+    void queue_focus_release();
+    bool static_focus_active() const;
+    bool can_restore(const Content &c);
+    void settle_forget(Content &c);
+    void cancel_content_timers(Content &c);
+    void cancel_pending_timers();
+    void cancel_widget_actions();
+    bool release_focus();
+    void reset_focus();
+    void end_focus();
+    void dispatch_widget_memory(int64_t now_ms);
 
     Dcsm27Wire *wire_;
+    WidgetMemory memory_;
+    bool remembering_;
+    bool has_layout_ = false;
+    uint32_t layout_ = 0;
+    uint64_t selected_before_layout_ = 0;
+    bool cleared_before_layout_ = false;
+    uint64_t focus_content_ = 0;
+    bool focus_release_pending_ = false;
+    int64_t focus_retry_at_ = 0;
+    /* A static-focus pop-up interrupted the pick: restore it once the last one ends. */
+    bool popup_interrupted_ = false;
     SlotManager *manager_ = nullptr;
     bool up_ = false;
     std::map<uint64_t, Content> contents_;   /* by content id */

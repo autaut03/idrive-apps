@@ -1,17 +1,18 @@
 {
   "id": "waze-on-cluster",
   "kind": "tool",
-  "version": "0.14.31",
+  "version": "0.21.6",
   "license": "GPL-3.0-or-later",
   "title": "Maps on cluster",
   "description": "Runs the cluster map in the background. It is installed with the Maps on cluster app, which you use to control it.",
   "requires": {
     "mgu-deploy": "0.8.35",
-    "cluster-render": "0.5.3"
+    "cluster-render": "0.9.2"
   },
   "uninstallable": true,
   "mguHmi": [
-    "ID7"
+    "ID7",
+    "ID8"
   ],
   "activate": [
     "node",
@@ -64,8 +65,33 @@
       "mode": "0644"
     },
     {
+      "path": "elf.js",
+      "from": "patch/elf.js",
+      "mode": "0644"
+    },
+    {
       "path": "carplay_locate.js",
       "from": "patch/carplay_locate.js",
+      "mode": "0644"
+    },
+    {
+      "path": "cinemo_view_locate.js",
+      "from": "patch/cinemo_view_locate.js",
+      "mode": "0644"
+    },
+    {
+      "path": "cinemo_layouts_locate.js",
+      "from": "patch/cinemo_layouts_locate.js",
+      "mode": "0644"
+    },
+    {
+      "path": "cinemo_aa_layouts_locate.js",
+      "from": "patch/cinemo_aa_layouts_locate.js",
+      "mode": "0644"
+    },
+    {
+      "path": "safe_area.js",
+      "from": "patch/safe_area.js",
       "mode": "0644"
     },
     {
@@ -124,6 +150,11 @@
       "mode": "0644"
     },
     {
+      "path": "patch_report.js",
+      "from": "patch/patch_report.js",
+      "mode": "0644"
+    },
+    {
       "path": "file_mode.js",
       "from": "patch/file_mode.js",
       "mode": "0644"
@@ -159,6 +190,11 @@
       "mode": "0755"
     },
     {
+      "path": "dlt_policy.js",
+      "from": "patch/dlt_policy.js",
+      "mode": "0644"
+    },
+    {
       "path": "dlt_capture.js",
       "from": "patch/dlt_capture.js",
       "mode": "0644"
@@ -166,6 +202,11 @@
     {
       "path": "journal_keep.js",
       "from": "patch/journal_keep.js",
+      "mode": "0644"
+    },
+    {
+      "path": "processes.js",
+      "from": "patch/processes.js",
       "mode": "0644"
     },
     {
@@ -189,8 +230,33 @@
       "mode": "0644"
     },
     {
+      "path": "projection.js",
+      "from": "patch/projection.js",
+      "mode": "0644"
+    },
+    {
       "path": "group_dir.js",
       "from": "patch/group_dir.js",
+      "mode": "0644"
+    },
+    {
+      "path": "layouts.js",
+      "from": "patch/layouts.js",
+      "mode": "0644"
+    },
+    {
+      "path": "layout_claims.js",
+      "from": "patch/layout_claims.js",
+      "mode": "0644"
+    },
+    {
+      "path": "cluster_map_layouts.js",
+      "from": "js/cluster_map_layouts.js",
+      "mode": "0644"
+    },
+    {
+      "path": "cluster_map_pictures.js",
+      "from": "js/cluster_map_pictures.js",
       "mode": "0644"
     },
     {
@@ -201,6 +267,66 @@
     {
       "path": "LICENSE",
       "from": "LICENSE",
+      "mode": "0644"
+    },
+    {
+      "path": "LICENSE-Apache-2.0.txt",
+      "from": "LICENSES/Apache-2.0.txt",
+      "mode": "0644"
+    },
+    {
+      "path": "LICENSE-OFL-1.1.txt",
+      "from": "LICENSES/OFL-1.1.txt",
+      "mode": "0644"
+    },
+    {
+      "path": "LICENSE-MPL-2.0.txt",
+      "from": "LICENSES/MPL-2.0.txt",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-ko.font",
+      "from": "fonts/card-ko.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-ja.font",
+      "from": "fonts/card-ja.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-zh-hans.font",
+      "from": "fonts/card-zh-hans.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-zh-hant.font",
+      "from": "fonts/card-zh-hant.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-he.font",
+      "from": "fonts/card-he.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-ar.font",
+      "from": "fonts/card-ar.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-th.font",
+      "from": "fonts/card-th.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-ka.font",
+      "from": "fonts/card-ka.font",
+      "mode": "0644"
+    },
+    {
+      "path": "fonts/card-hy.font",
+      "from": "fonts/card-hy.font",
       "mode": "0644"
     }
   ],

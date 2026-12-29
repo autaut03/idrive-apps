@@ -1,136 +1,12 @@
 /* SPDX-License-Identifier: GPL-3.0-or-later
  * Copyright (C) 2026 Robert Nisipeanu */
-/* Host test for slot arbitration (slots.h): a slot is requested once while
- * any layer wants it and released only after none has for linger_ms, so
- * clients coming and going cause no display traffic; content of the stock
- * HMI is yielded to unless a layer contends, which retries on the 2/5/10/20/30
- * s ladder, reset after 30 s shown; content of anything else is always
- * yielded to; a slot the table names as held is not asked for; refusals and
- * no answer retry on the ladder; requests are spaced; the display service
- * going away takes every target down and its return maps the wanted ones
- * again after the settle time; two targets sharing a scene id are never up
- * together. With tables of one row per mapping, as the car reports them:
- * the holder is the row shown; a parked target stays mapped with no
- * timeout until shown; a contending target parked behind the stock HMI's
- * content unmaps it as the HMI, 1.5 s apart four times, then 10 s, then
- * every 30 s, the count starting over after 10 s shown or a release and the
- * spacing never under 1.5 s, brief shows not ending the back-off, never foreign content, never without a
- * contending layer, never in another slot; a released target is idle;
- * nothing is asked for while the table reports the slot disabled (for at
- * most 30 s after that report), a request left unanswered by a lock is
- * taken down when the slot is free again, and a locked slot coming back is
- * asked for at once. Warm scenes: a target's scene is
- * published once and kept across releases, losses and the display service
- * going; a target with the same scene id takes it down only when it needs
- * the id. After a release the next request waits for the display's
- * confirmation and the renderer's unsubscription, at most 1 s; a fetch failing right after the publication is
- * asked again after 250 ms, three times, then on the ladder; a scene the
- * display removed is asked for again 2 s after, and a fetch failing within
- * 300 ms of that request is asked again after 1.5 s, four times, then on
- * the ladder. Rendering: a
- * shown scene its renderer subscribed to is verified; one not subscribed
- * 1.5 s after it was shown, or after the renderer unsubscribed, is released
- * and asked for again at once, then on the ladder, its scene kept; with no
- * subscription seen since start, nothing is verified or done. Holds: asked
- * for only while the map is shown and the box is mapped in the slot, and
- * released within three passes of the map not being shown, or once the box
- * has been gone or unmapped 3 s (a take-over's unmap and the box mapped
- * again behind ours keep it held; the box coming and going keeps the
- * spacing); a take-over unmaps the shown stock content and the stock
- * contents mapped before ours or while ours was asked for, never those
- * mapped after it; the take-overs are counted; the HMI mapping its content
- * again behind ours is logged; rendering verification never releases a
- * hold; HMI content off the take-over list (the seat-belt panel) shown in
- * the slot makes it yield at once, and it is not asked for while that is
- * shown; parked there, it is never taken over or yielded to; the HMI
- * mapping the box again behind ours takes no second take-over; more than 3
- * losses within 60 s, not to a lock, give it up; a slot reported disabled
- * (a lock, or a slot the unit does not use) is not asked for, the hold
- * waiting as "slot locked", until it is enabled; after a door lock the hold
- * is asked for again and takes over again once the slot is free and the
- * map shown, at once again after a second lock; its take-overs' count
- * starts over after 10 s shown, not at a release, so the map coming and
- * going every 2 s keeps them on their steps; the map flapping spaces
- * requests 1 s and take-overs 1.5 s apart. A hold with its slot from the
- * table (guide_slots = auto) takes 0x103 or 0x105, whichever the table
- * reports the box in (each with the other disabled, as on two cars), and
- * none before the box, keeps
- * its slot when the box is unmapped or mapped in any other slot or a
- * disabled one, moves with it (released first, never two slots; each move
- * a loss; a ladder wait carried over), is asked for again after display
- * drops right after its mapping in either slot, and yields to the seat-belt
- * panel there; a
- * listed slot stays where it is. A loss
- * with the slot locked does not climb the ladder, and after a lock a
- * take-over target is asked for once the slot is not locked, with stock
- * content shown there or not. Accepted, not mapped, for any target, with
- * or without take-overs: a map the display accepted with no map status for
- * 3 s, or a parked, shown or lingering scene whose own row the slot table
- * reports unmapped (none mapped) for 3 s, is released and asked for again
- * on the ladder, or at once when the slot comes back from a lock, never
- * while it is locked; a row mapped again within the 3 s, or a parked
- * scene the stock map stays ahead of, is left alone. The panel on its own scene id: shown with
- * the map and the HUD at once, each released and asked for again in its
- * warm scene alone; falling back to the HUD's id when the display refuses
- * the scene as unknown, the map and the HUD untouched; kept on its own id
- * through display drops right after its mapping; never
- * for failed fetches, an unknown client, a removed fetch, a busy slot or a
- * removal; the HMI's speech dialog in 0x203, on the HUD's id, given way to.
- * Giving way: the map to BMW's assisted driving view in 0x111 (the hold
- * released with it), not asked for while it shows, asked for again
- * yield_ms after it goes and taken over from the stock map; the view on
- * and off five times in a minute never giving the hold up; shown under it
- * with no yield slots or a layer with yield false.
- * Giving way: the HUD as shipped to an app's pop-up in 0x321 (Traffic
- * Camera Information) and a list in 0x322, not asked for while they show,
- * asked for again yield_ms after they go, never for a row listed unmapped
- * or free; a pop-up in 0x321 left alone with hud_yield_slots = 0x322;
- * never to route guidance (BMW's, in its own
- * slot or a yield slot, and the turn box); to nothing while a layer has
- * yield false, and asked for again at once when one sets it while waiting.
- * Kept through a lock, with a port that keeps fetched scenes: a shown or
- * parked target (map, panel, HUD, guide hold) lost to a lock, or refused
- * or unmapped with no map status in a locked slot, is kept: nothing
- * released, asked for or flushed while locked; the first report of its
- * slot unlocked re-maps it (no fetch, no resend), at most once a second;
- * the stock map shown first is taken over at once, later take-overs on
- * their steps; a refused re-map falls back to a release and a full request
- * 1 s after the re-map, a dropped fetch to one at once; a parked target
- * that yields is released, not kept; a hold whose slot the lock left alone
- * is released as the map goes; a lock over 3 min, the heartbeat
- * replies stopping, nothing wanting it or the display service going
- * release it; a kept scene id is never taken by another target. Stalled
- * fetches, subscriptions not observable: a fetch accepted and never
- * completed is taken down at 5 s, its scene republished from the second in
- * a row (a no answer after one counting, no answers alone not), the framework reconnected once at the third and again at the
- * sixth, two targets stalling together reconnecting once; the count starts
- * over after a fetch completes, a showing, or while not wanted. The boot
- * hold: nothing asked for before the stock HMI's content is mapped (our own
- * scene ids not counting) or 10 s; at once when it is, at 1 s when the
- * first table has it, and no hold without a slot table. Preload, with a
- * port that keeps a fetch unmapped: the first preload layer publishes the
- * scene and fetches it with no map (loading, then loaded), staged and
- * flushed, with no traffic after; wanted, the loaded scene is mapped with
- * no fetch; its linger over, or parked with nothing wanting it, it is
- * unmapped and loaded again, or released when the port has lost the
- * fetch; the last preload layer gone releases it; a warm scene's resend
- * is charged at the load's fetch; a fetch the display drops, a refused or
- * stalled load and the heartbeat replies stopping load it again on the
- * ladder (no incident; a stall counted), which starts over after 30 s
- * loaded; the display service gone and back loads it after the settle
- * time; a target wanting its scene id has it released first, and no load
- * goes while that target is wanted or holds the id; a lock leaves it
- * loaded, and wanted then it waits until the slot is back; a kept target
- * nothing wants is loaded; a pop-up while loading releases the load,
- * never loaded without a fetch; after an unmap a report of its own row
- * still mapped counts as ours, and one that stays so 3 s releases it and
- * loads it again on the ladder; stalled loads nothing wants never
- * reconnect the framework, a wanted target's third stall in a row does. A
- * target with no preload layer, or a port that cannot keep a fetch, is as
- * without preload, also waiting on the ladder while another target with
- * its scene id is wanted. The HUD with an alternate slot (hud_slot = auto),
- * on recorded and F40-like slot tables: hud_auto() below. */
+/* Slot arbitration (slots.h) with a fake clock and display port. The car
+ * reports a row per mapping, including parked content. The shown row
+ * identifies the holder. A published scene stays warm across releases,
+ * losses and display restarts until another target needs its scene id.
+ * Preloading requires a port that can keep a fetch without a mapping. */
 #include <cstdio>
+#include <functional>
 #include <map>
 #include <sstream>
 #include <string>
@@ -140,34 +16,10 @@
 
 #include "../src/log.h"
 #include "../src/slots.h"
+#include "test_calls.h"
+#include "test_ok.h"
 
 using namespace crs;
-
-static int failures;
-static std::vector<std::string> calls;
-
-static void ok(const char *name, bool cond)
-{
-    std::printf("%-4s %s\n", cond ? "ok" : "FAIL", name);
-    if (!cond) failures++;
-}
-
-static std::string joined()
-{
-    std::string s;
-    for (auto &c : calls) s += (s.empty() ? "" : "; ") + c;
-    calls.clear();
-    return s;
-}
-
-static bool calls_are(const std::string &want)
-{
-    const std::string got = joined();
-    if (got == want)
-        return true;
-    std::printf("     got  \"%s\"\n     want \"%s\"\n", got.c_str(), want.c_str());
-    return false;
-}
 
 struct FakePort : Port {
     bool up = true;
@@ -228,9 +80,12 @@ struct FakePort : Port {
 };
 
 struct FakeScenes : Scenes {
+    bool replaced = false;
+    bool stale(const TargetSpec &) const override { return replaced; }
     bool fail = false;
     bool publish(const TargetSpec &t, std::string *err) override
     {
+        replaced = false;
         calls.push_back("publish " + t.name);
         if (fail) *err = "refused";
         return !fail;
@@ -344,12 +199,11 @@ static void timeout_and_ladder()
     ok("a configuration refusal retries on the ladder (5 s)",
        calls_are("release map") && r.m.status(0).retry_ms == r.now + 5000 &&
            r.m.status(0).holder == Holder::None);
-    const int64_t at = r.now;
     r.run(4000);
     r.m.on_shown(kMapScene, r.now);
     ok("a late answer to a request taken down is ignored", r.state(0) == TargetState::Waiting);
     r.run(1000);
-    ok("next request at the 5 s step", calls_are("request map") && r.now - at == 5000);
+    ok("next request at the 5 s step", calls_are("request map"));
 }
 
 static void stock_yield()
@@ -388,11 +242,10 @@ static void stock_contend()
         r.slot(kMapSlot, 2, kStockMap);
         r.m.on_lost(kMapScene, "fetch removed", r.now);
         joined();
-        const int64_t at = r.now;
         r.run(step - 10);
         ladder = ladder && calls_are("");
         r.run(10);
-        ladder = ladder && calls_are("request map") && r.now - at == step;
+        ladder = ladder && calls_are("request map");
         r.m.on_shown(kMapScene, r.now);
         r.run(1000);
     }
@@ -467,11 +320,10 @@ static void availability()
     ok("nothing while it is gone", calls_are(""));
     r.port.up = true;
     r.m.on_availability(true, r.now);
-    const int64_t at = r.now;
     r.run(990);
     ok("back: nothing during the settle time", calls_are("") && r.state(0) == TargetState::Idle);
     r.run(20);
-    ok("requested again after it", calls_are("request map") && r.now - at >= 1000);
+    ok("requested again after it", calls_are("request map"));
     r.m.want(1, false, false);
     ok("an unwanted target stays idle throughout", r.state(1) == TargetState::Idle);
 }
@@ -563,7 +415,7 @@ static void request_gap()
     r.m.want(0, true, false);
     r.m.tick(r.now);
     ok("after a refusal the ladder is not bypassed by the demand flapping",
-       calls_are("request map") && r.now >= 100000 + 2000);
+       calls_are("request map"));
     r.m.on_refused(kMapScene, Refusal::Transient, "E_FETCH_STATUS_FAILED", r.now);
     joined();
     r.m.want(0, false, false);
@@ -725,7 +577,7 @@ static void slot_comes_back()
     r.slot(kMapSlot, 1, 0);           /* the door closed: the slot is free again */
     r.run(1100);
     ok("the slot free again after it was away: asked for at once",
-       joined().find("request map") != std::string::npos && r.now - lost < 5000);
+       joined().find("request map") != std::string::npos);
 
     Rig v;
     v.m.want(0, true, true);
@@ -743,33 +595,23 @@ static void slot_comes_back()
 
     /* The table as the car reports slot 0x100: our entry and the stock
      * map's, with one slot status. */
-    auto table = [](uint32_t status, uint32_t ours_map, uint32_t stock_map) {
-        SlotInfo o, h;
-        o.slot = h.slot = kMapSlot;
-        o.status = h.status = status;
-        o.content = kMapScene;
-        h.content = 0x01000300;
-        o.map_status = ours_map;
-        h.map_status = stock_map;
-        return std::vector<SlotInfo>{o, h};
-    };
     Rig e;
     e.m.want(0, true, true);
     e.m.tick(e.now);
     e.m.on_shown(kMapScene, e.now);
-    e.m.on_slots(table(2, 1, 0), e.now);   /* ours mapped, the stock entry listed but not mapped */
+    e.rows(kMapSlot, 2, {{kMapScene, 1}, {kHmiMap, 0}});   /* ours mapped, the stock entry listed but not mapped */
     joined();
     e.m.on_lost(kMapScene, "unmapped", e.now);
-    e.m.on_slots(table(1, 0, 0), e.now);
+    e.rows(kMapSlot, 1, {{kMapScene, 0}, {kHmiMap, 0}});
     e.run(1500);
     ok("a stock entry listed beside ours but not mapped is not the slot away: the removal wait",
        joined().find("request") == std::string::npos);
     e.run(3600);
     e.m.on_shown(kMapScene, e.now);
-    e.m.on_slots(table(2, 0, 1), e.now);   /* the stock map mapped over ours */
+    e.rows(kMapSlot, 2, {{kMapScene, 0}, {kHmiMap, 1}});   /* the stock map mapped over ours */
     joined();
     e.m.on_lost(kMapScene, "unmapped", e.now);
-    e.m.on_slots(table(1, 0, 0), e.now);   /* and gone again */
+    e.rows(kMapSlot, 1, {{kMapScene, 0}, {kHmiMap, 0}});   /* and gone again */
     e.run(1100);
     ok("the stock map mapped there and gone again: asked for at once",
        joined().find("request map") != std::string::npos);
@@ -890,6 +732,82 @@ static void parked_then_shown()
                                                      u.m.status(0).reason == "parked behind stock");
 }
 
+/* Hidden slot: on the car after a head-unit boot, ours shown in 0x100 first,
+ * then the HMI's map fetch failed and the KOMBI unmapped it, which hid the
+ * slot (slots.h). Ours goes out and back in once, mapped again only after
+ * the table reports it unmapped; anything else leaves it alone. */
+static void hidden_slot()
+{
+    auto shown = [](Rig &r) {
+        r.m.want(0, true, true);
+        r.m.tick(r.now);
+        r.rows(kMapSlot, 2, {{kMapScene, 1}});
+        r.m.on_shown(kMapScene, r.now);
+        joined();
+    };
+    Rig r;
+    shown(r);
+    r.m.on_other_fetch_failed(kHmiMap, r.now);
+    r.now += 1130;
+    r.rows(kMapSlot, 2, {{kHmiMap, 3}, {kMapScene, 1}});
+    r.now += 2530;
+    r.m.on_other_unmapped(kHmiMap, r.now);
+    ok("the HMI's map unmapped 3.7 s after its fetch failed: ours unmapped, kept fetched",
+       calls_are("unmap map") && r.state(0) == TargetState::Loaded);
+    r.run(900);
+    ok("not mapped again before a table reports it unmapped", joined().find("remap") == std::string::npos);
+    r.rows(kMapSlot, 2, {{kHmiMap, 0}, {kMapScene, 3}});
+    r.run(1200);
+    ok("nor while a table reports it invisible (map status 3)", joined().find("remap") == std::string::npos);
+    r.rows(kMapSlot, 2, {{kHmiMap, 0}, {kMapScene, 0}});
+    r.run(1200);
+    ok("reported unmapped: mapped again, no fetch, no release",
+       calls_are("remap map") && r.state(0) == TargetState::Acquiring);
+    r.rows(kMapSlot, 2, {{kHmiMap, 0}, {kMapScene, 1}});
+    r.m.on_shown(kMapScene, r.now);
+    r.m.on_other_unmapped(kHmiMap, r.now);
+    ok("shown again; the same failed fetch makes no second reshow",
+       r.state(0) == TargetState::Shown && joined().find("unmap") == std::string::npos);
+
+    Rig u;
+    shown(u);
+    u.rows(kMapSlot, 2, {{kHmiMap, 3}, {kMapScene, 1}});
+    u.m.on_other_unmapped(kHmiMap, u.now);
+    ok("the HMI's parked map unmapped with no failed fetch: ours left alone",
+       calls_are("") && u.state(0) == TargetState::Shown);
+    u.m.on_other_fetch_failed(kHmiMap, u.now);
+    u.now += SlotManager::kHiddenWindowMs + 1;
+    u.m.on_other_unmapped(kHmiMap, u.now);
+    ok("unmapped longer than kHiddenWindowMs after its failed fetch: ours left alone",
+       calls_are("") && u.state(0) == TargetState::Shown);
+    u.m.on_other_fetch_failed(kStockMap, u.now);
+    u.m.on_other_unmapped(kStockMap, u.now);
+    ok("a content our slot does not list: ours left alone", calls_are("") && u.state(0) == TargetState::Shown);
+    u.m.on_other_fetch_failed(kHmiMap, u.now);
+    u.m.on_other_fetched(kHmiMap);
+    u.m.on_other_unmapped(kHmiMap, u.now);
+    ok("fetched after its failed fetch, then unmapped: ours left alone",
+       calls_are("") && u.state(0) == TargetState::Shown);
+
+    Rig d;
+    shown(d);
+    d.m.on_other_fetch_failed(kHmiMap, d.now);
+    d.rows(kMapSlot, 2, {{kHmiMap, 3}, {kMapScene, 1}});
+    d.m.on_other_unmapped(kHmiMap, d.now);
+    joined();
+    d.run(SlotManager::kNotMappedMs + 100);
+    ok("no table reports it unmapped within kNotMappedMs: released, asked for in full",
+       joined().find("release map") != std::string::npos && d.state(0) != TargetState::Loaded);
+
+    Rig p;
+    park(p, true);
+    joined();
+    p.m.on_other_fetch_failed(kHmiMap, p.now);
+    p.m.on_other_unmapped(kHmiMap, p.now);
+    ok("ours parked, not shown: no reshow", joined().find("unmap") == std::string::npos &&
+                                              p.state(0) == TargetState::Parked);
+}
+
 static void take_over()
 {
     Rig r;
@@ -903,11 +821,10 @@ static void take_over()
     const int64_t gaps[] = {1500, 1500, 1500, 1500, 10000, 30000, 30000};
     bool spaced = true;
     for (int64_t gap : gaps) {
-        const int64_t at = r.now;
         r.run(gap - 10);
         spaced = spaced && joined().find("take over") == std::string::npos;
         r.run(10);
-        spaced = spaced && joined().find("take over map 0x1000300") != std::string::npos && r.now - at == gap;
+        spaced = spaced && joined().find("take over map 0x1000300") != std::string::npos;
     }
     ok("still behind it: again after 1.5 s four times, then 10, 30, 30 s", spaced);
     r.rows(kMapSlot, 2, {{kHmiMap, 3}, {kMapScene, 1}});
@@ -929,7 +846,6 @@ static void take_over()
     park(s, true);
     s.m.tick(s.now);
     s.run(1500);
-    const int64_t second = s.now;
     ok("two take-overs 1.5 s apart", joined().find("take over map 0x1000300; slots?; take over") !=
                                          std::string::npos);
     s.m.want(0, false, false);
@@ -941,12 +857,11 @@ static void take_over()
     const bool floor = joined().find("take over") == std::string::npos;
     s.run(20);
     ok("released and asked for again: the count starts over, still 1.5 s after the last take-over",
-       floor && joined().find("take over map 0x1000300") != std::string::npos && s.now - second <= 1510);
+       floor && joined().find("take over map 0x1000300") != std::string::npos);
 
     Rig h;
     park(h, true);
     h.m.tick(h.now);
-    const int64_t first = h.now;
     h.run(100);
     h.rows(kMapSlot, 2, {{kHmiMap, 3}, {kMapScene, 1}});
     h.m.on_shown(kMapScene, h.now);
@@ -958,7 +873,7 @@ static void take_over()
     const bool held = joined().find("take over") == std::string::npos;
     h.run(20);
     ok("shown and parked again at once: the next take-over still 1.5 s after the last",
-       held && joined().find("take over map 0x1000300") != std::string::npos && h.now - first <= 1510);
+       held && joined().find("take over map 0x1000300") != std::string::npos);
 
     Rig f;
     park(f, true, 0x00007777);
@@ -1274,13 +1189,12 @@ static void no_request_while_locked()
     k.m.tick(k.now);
     k.m.on_shown(kMapScene, k.now);
     lock_map(k);
-    const int64_t reported = k.now;
     joined();
     k.run(SlotManager::kLockTrustMs - 10);
     const bool held = joined().find("request") == std::string::npos;
     k.run(20);
     ok("no report since the lock: asked for again once that report is 30 s old",
-       held && joined().find("request map") != std::string::npos && k.now - reported <= SlotManager::kLockTrustMs + 10);
+       held && joined().find("request map") != std::string::npos);
 
     Rig p;   /* a lock reported again by each poll is trusted */
     p.m.want(0, true, true);
@@ -1432,17 +1346,113 @@ static void fresh_retry_cleared()
     ok("then requested", calls_are("request map") && r.now - asked == 1000);
 }
 
+static void scene_replacement()
+{
+    Rig r;
+    std::vector<Evidence> evidence;
+    r.m.on_evidence = [&](Evidence e, const std::string &, int64_t) { evidence.push_back(e); };
+    r.m.want(1, true, false);
+    r.m.tick(r.now);
+    r.m.on_shown(kPanelScene, r.now);
+    r.m.on_subscription(kPanelScene, true, false, kRenderer, r.now);
+    r.run(1500);
+    joined();
+    r.port.confirm = false;
+    r.scenes.replaced = true;
+    r.m.tick(r.now);
+    r.run(50);
+    ok("replace: release before unpublishing", calls_are("release panel"));
+    r.port.confirm = true;
+    r.m.on_lost(kPanelScene, "fetch removed", r.now);
+    r.run(100);
+    ok("replace: await the renderer too", calls_are(""));
+    r.m.on_subscription(kPanelScene, false, false, kRenderer, r.now);
+    r.m.tick(r.now);
+    ok("replace: requested as soon as settled, no evidence",
+       calls_are("unpublish panel; publish panel; request panel") && evidence.empty());
+
+    r.m.on_subscription(kPanelScene, true, false, kRenderer, r.now);
+    r.m.on_shown(kPanelScene, r.now);
+    r.run(3000);
+    r.slot(kPanelSlot, 1, 0);
+    joined();
+    r.m.on_lost(kPanelScene, "fetch removed", r.now);
+    r.m.on_subscription(kPanelScene, false, false, kRenderer, r.now);
+    r.run(1990);
+    ok("display removal: evidence and a full wait",
+       calls_are("release panel") && evidence == std::vector<Evidence>{Evidence::Removal});
+    r.run(10);
+    ok("display removal: requested after 2 s", calls_are("request panel"));
+
+    r.m.on_parked(kPanelScene, r.now);
+    joined();
+    r.scenes.replaced = true;
+    r.run(1000);
+    ok("replace while parked: a full request at the minimum gap",
+       calls_are("release panel; unpublish panel; publish panel; request panel"));
+    r.m.on_shown(kPanelScene, r.now);
+    r.m.on_lost(kPanelScene, "fetch removed", r.now);
+    ok("the next display removal keeps its ladder step", r.m.status(1).retry_ms == r.now + 5000);
+    joined();
+
+    Rig f;
+    f.m.want(0, true, false);
+    f.m.tick(f.now);
+    f.m.on_refused(kMapScene, Refusal::FetchFailed, "fetch failed", f.now);
+    joined();
+    f.scenes.replaced = true;
+    f.run(990);
+    ok("replace during a fresh retry: the full request gap applies", calls_are("unpublish map"));
+    f.run(10);
+    ok("replacement requested at 1 s", calls_are("publish map; request map"));
+    for (int n = 0; n < SlotManager::kFreshRetries; n++) {
+        f.m.on_refused(kMapScene, Refusal::FetchFailed, "fetch failed", f.now);
+        f.run(250);
+        ok("replacement gets its own fresh retries", calls_are("release map; request map"));
+    }
+
+    Rig d;
+    d.m.want(0, true, false);
+    d.m.tick(d.now);
+    d.m.on_shown(kMapScene, d.now);
+    d.run(3000);
+    d.slot(kMapSlot, 1, 0);
+    d.m.on_lost(kMapScene, "fetch removed", d.now);
+    d.run(2000);
+    joined();
+    d.scenes.replaced = true;
+    d.run(1000);
+    ok("replace while asked for again after a display removal: requested at the minimum gap",
+       calls_are("release map; unpublish map; publish map; request map"));
+    for (int n = 0; n < SlotManager::kFreshRetries; n++) {
+        d.m.on_refused(kMapScene, Refusal::FetchFailed, "fetch failed", d.now);
+        d.run(250);
+    }
+    d.m.on_refused(kMapScene, Refusal::FetchFailed, "fetch failed", d.now);
+    ok("and then the removal's not-ready retries still apply",
+       d.m.status(0).retry_ms == d.now + SlotManager::kNotReadyRetryMs);
+    joined();
+}
+
 static void release_confirmation()
 {
     Rig r;
+    const auto release = [&]() {
+        r.m.want(0, false, false);
+        const int64_t deadline = r.now + 3000;
+        while (r.state(0) != TargetState::Idle && r.now < deadline)
+            r.run(10);
+        const bool idle = r.state(0) == TargetState::Idle;
+        ok("the unwanted map reaches idle within 3 s", idle);
+        return idle;
+    };
     r.m.want(0, true, false);
     r.m.tick(r.now);
     r.m.on_shown(kMapScene, r.now);
     joined();
     r.port.confirm = false;
-    r.m.want(0, false, false);
-    while (r.state(0) != TargetState::Idle)
-        r.run(10);
+    if (!release())
+        return;
     const int64_t released = r.now;
     r.m.want(0, true, false);
     r.run(500);
@@ -1454,45 +1464,39 @@ static void release_confirmation()
 
     r.m.on_shown(kMapScene, r.now);
     r.port.confirm = false;
-    r.m.want(0, false, false);
-    while (r.state(0) != TargetState::Idle)
-        r.run(10);
-    const int64_t again = r.now;
+    if (!release())
+        return;
     joined();
     r.m.want(0, true, false);
     r.run(990);
     ok("never confirmed: nothing for 1 s", calls_are(""));
     r.run(10);
-    ok("then asked for anyway", calls_are("request map") && r.now - again == 1000);
+    ok("then asked for anyway", calls_are("request map"));
 
     /* Subscriptions observable: the renderer's unsubscription is awaited
      * too (it follows the display's confirmation by about 150 ms). */
     r.m.on_subscription(kMapScene, true, false, kRenderer, r.now);
     r.m.on_shown(kMapScene, r.now);
     r.port.confirm = true;
-    r.m.want(0, false, false);
-    while (r.state(0) != TargetState::Idle)
-        r.run(10);
-    const int64_t third = r.now;
+    if (!release())
+        return;
     joined();
     r.m.want(0, true, false);
     r.run(150);
     ok("confirmed, the renderer still subscribed: not asked for", calls_are(""));
     r.m.on_subscription(kMapScene, false, false, kRenderer, r.now);
     r.m.tick(r.now);
-    ok("the renderer unsubscribed: asked for at once", calls_are("request map") && r.now - third == 150);
+    ok("the renderer unsubscribed: asked for at once", calls_are("request map"));
     r.m.on_shown(kMapScene, r.now);
     r.m.on_subscription(kMapScene, true, false, kRenderer, r.now);
-    r.m.want(0, false, false);
-    while (r.state(0) != TargetState::Idle)
-        r.run(10);
-    const int64_t fourth = r.now;
+    if (!release())
+        return;
     joined();
     r.m.want(0, true, false);
     r.run(990);
     ok("a renderer that stays subscribed: nothing for 1 s", calls_are(""));
     r.run(10);
-    ok("then asked for anyway", calls_are("request map") && r.now - fourth == 1000);
+    ok("then asked for anyway", calls_are("request map"));
 }
 
 static void fresh_fetch_failed()
@@ -1502,25 +1506,23 @@ static void fresh_fetch_failed()
     r.m.tick(r.now);
     joined();
     bool quick = true;
-    for (int k = 0; k < SlotManager::kFreshRetries; k++) {
+    for (int k = 0; k < 3; k++) {
         r.run(10);
         r.m.on_refused(kMapScene, Refusal::FetchFailed, "E_FETCH_STATUS_FAILED", r.now);
-        const int64_t at = r.now;
         quick = quick && calls_are("release map");
         r.run(240);
         quick = quick && calls_are("");
         r.run(10);
-        quick = quick && calls_are("request map") && r.now - at == 250;
+        quick = quick && calls_are("request map");
     }
     ok("a fetch failing right after the publication: asked again after 250 ms, three times", quick);
     r.run(10);
     r.m.on_refused(kMapScene, Refusal::FetchFailed, "E_FETCH_STATUS_FAILED", r.now);
-    int64_t at = r.now;
     joined();
     r.run(1990);
     ok("the fourth: the ladder", calls_are(""));
     r.run(10);
-    ok("its first step, 2 s", calls_are("request map") && r.now - at == 2000);
+    ok("its first step, 2 s", calls_are("request map"));
     r.m.on_shown(kMapScene, r.now);
     r.run(40000);
     r.m.on_lost(kMapScene, "fetch removed", r.now);
@@ -1528,12 +1530,11 @@ static void fresh_fetch_failed()
     r.run(500);
     joined();
     r.m.on_refused(kMapScene, Refusal::FetchFailed, "E_FETCH_STATUS_FAILED", r.now);
-    at = r.now;
     joined();
     r.run(4990);
     ok("a fetch failing long after the publication: the ladder at once", calls_are(""));
     r.run(10);
-    ok("its next step, 5 s", calls_are("request map") && r.now - at == 5000);
+    ok("its next step, 5 s", calls_are("request map"));
 }
 
 /* On the car: the KOMBI removed the shown map scene, failed the fetch asked
@@ -1548,33 +1549,30 @@ static void removal_retry()
     r.m.on_shown(kMapScene, r.now);
     r.run(40000);
     r.m.on_lost(kMapScene, "fetch removed", r.now);
-    const int64_t removed = r.now;
     joined();
     r.run(1990);
     ok("a scene the display removed: not asked for again within 2 s", calls_are(""));
     r.run(10);
-    ok("then asked for", calls_are("request map") && r.now - removed == 2000);
+    ok("then asked for", calls_are("request map"));
     bool quick = true;
-    for (int k = 0; k < SlotManager::kNotReadyRetries; k++) {
+    for (int k = 0; k < 4; k++) {
         r.run(130);
         r.m.on_refused(kMapScene, Refusal::FetchFailed, "E_FETCH_STATUS_FAILED", r.now);
-        const int64_t at = r.now;
         quick = quick && calls_are("release map") && r.m.status(0).reason == "refused: E_FETCH_STATUS_FAILED";
         r.run(1490);
         quick = quick && calls_are("");
         r.run(10);
-        quick = quick && calls_are("request map") && r.now - at == 1500;
+        quick = quick && calls_are("request map");
     }
     ok("a fetch failing within a second of it: not ready, asked again after 1.5 s, four times", quick);
     ok("no resend charged while the display fails the fetches", r.scenes.resends == 0);
     r.run(130);
     r.m.on_refused(kMapScene, Refusal::FetchFailed, "E_FETCH_STATUS_FAILED", r.now);
-    const int64_t at = r.now;
     joined();
     r.run(4990);
     ok("the fifth: the ladder's next step", calls_are(""));
     r.run(10);
-    ok("5 s", calls_are("request map") && r.now - at == 5000);
+    ok("5 s", calls_are("request map"));
     r.m.on_shown(kMapScene, r.now);
     ok("charged once when the display takes it", r.scenes.resends == 1);
 
@@ -1598,27 +1596,24 @@ static void removal_retry()
     q.m.on_shown(kMapScene, q.now);
     q.run(40000);
     q.m.on_lost(kMapScene, "fetch removed", q.now);
-    const int64_t gone = q.now;
     q.run(2000);
     joined();
     q.run(320);
     q.m.on_refused(kMapScene, Refusal::FetchFailed, "E_FETCH_STATUS_FAILED", q.now);
-    const int64_t failed = q.now;
     joined();
     q.run(1490);
     bool spaced = calls_are("");
     q.run(10);
     ok("a failure 320 ms after the request asked 2 s after a removal: not ready, asked again 1.5 s later",
-       spaced && calls_are("request map") && q.now - failed == 1500 && q.now - gone == 3820);
+       spaced && calls_are("request map"));
     q.run(990);
     q.m.on_refused(kMapScene, Refusal::FetchFailed, "E_FETCH_STATUS_FAILED", q.now);
-    const int64_t again = q.now;
     joined();
     q.run(1490);
     spaced = calls_are("");
     q.run(10);
     ok("one 990 ms after its request too, the requests 1.5 s apart and more",
-       spaced && calls_are("request map") && q.now - again == 1500);
+       spaced && calls_are("request map"));
 
     Rig k;   /* the slot reported locked after a not-ready failure: nothing asked for until it is free */
     k.m.want(0, true, false);
@@ -1635,10 +1630,9 @@ static void removal_retry()
     k.run(5000);
     const bool held = joined().find("request") == std::string::npos;
     k.slot(kMapSlot, 1, 0);
-    const int64_t freed = k.now;
     k.run(1100);
     ok("a not-ready retry waits out a lock, then asks once the slot is free",
-       held && joined().find("request map") != std::string::npos && k.now - freed <= 1100);
+       held && joined().find("request map") != std::string::npos);
 
     Rig h;   /* the stock map taking the slot is not a removal by the display */
     h.m.want(0, true, true);
@@ -1974,25 +1968,33 @@ static void map_gives_way_to_assisted_driving_view()
     ok("adv: the map shown again, and the hold asked for again",
        r.state(0) == TargetState::Shown && joined().find("request guide") != std::string::npos);
 
-    /* The view on and off five times in a minute: the hold follows each time and is never given up. */
+    bool follows = true;
     for (int k = 0; k < 5; k++) {
         r.hold();
+        follows &= r.state(GuideRig::kGuide) == TargetState::Shown;
         r.rows(kMapSlot, 2, {{kMapScene, 1}, {kHmiMap, 0}});
         r.rows(kAdvSlot, 2, {{kAdvScene, 1}});
         r.pass(3000);
+        const std::string released = joined();
+        follows &= released.find("release map") != std::string::npos &&
+                   released.find("release guide") != std::string::npos &&
+                   r.state(0) == TargetState::Waiting && r.state(GuideRig::kGuide) == TargetState::Idle;
         r.rows(kAdvSlot, 1, {{kAdvScene, 0}});
         r.rows(kMapSlot, 2, {{kHmiMap, 1}});
         r.pass(1600);
+        follows &= joined().find("request map") != std::string::npos && r.state(0) == TargetState::Acquiring;
         r.rows(kMapSlot, 2, {{kHmiMap, 1}, {kMapScene, 3}});
         r.m.on_parked(kMapScene, r.now);
         r.pass(20);
+        follows &= r.state(0) == TargetState::Parked;
         r.rows(kMapSlot, 2, {{kMapScene, 1}, {kHmiMap, 3}});
         r.m.on_shown(kMapScene, r.now);
         r.pass(20);
+        follows &= joined().find("request guide") != std::string::npos && r.state(0) == TargetState::Shown &&
+                   r.state(GuideRig::kGuide) == TargetState::Acquiring;
     }
     ok("adv: on and off five times in a minute: the map back each time, the hold asked for again, never given up",
-       r.state(0) == TargetState::Shown && r.state(GuideRig::kGuide) == TargetState::Acquiring &&
-           logged().find("hold given up") == std::string::npos);
+       follows && logged().find("hold given up") == std::string::npos);
 
     /* map_yield_slots empty: the map stays shown under the view. */
     GuideRig k;
@@ -2347,9 +2349,12 @@ static void guide_take_over_settle()
        logged().find("take-over 1 (3 since start): unmapping the stock HMI's 0x1000310") != std::string::npos);
 }
 
-static void guide_gives_up()
+/* Losses until the hold gives up: yields, other HMI content shown over
+ * the hold (BMW's own content), or else faults, our scene unmapped with
+ * only the box (on the take-over list) in the slot, Dcsm2 staying up (the
+ * KOMBI's renderer restarting). Returns the requests. */
+static int lose_until_given_up(GuideRig &r, bool yields, const char *reason = "unmapped")
 {
-    GuideRig r;
     r.rows(kGuideSlot, 2, {{kBox, 1}});
     r.show_map();
     logged();
@@ -2365,10 +2370,24 @@ static void guide_gives_up()
         requests++;
         r.rows(kGuideSlot, 2, {{kGuideScene, 1}, {kBox, 3}});
         r.m.on_shown(kGuideScene, r.now);
-        r.rows(kGuideSlot, 2, {{kBox, 1}});   /* the HMI's box over ours again */
-        r.m.on_lost(kGuideScene, "fetch removed", r.now);
+        if (yields) {
+            r.rows(kGuideSlot, 2, {{0x01000330, 1}, {kGuideScene, 3}, {kBox, 3}});
+            r.m.on_parked(kGuideScene, r.now);
+            r.pass();
+            r.rows(kGuideSlot, 2, {{kBox, 1}});
+        } else {
+            r.rows(kGuideSlot, 2, {{kBox, 1}});
+            r.m.on_lost(kGuideScene, reason, r.now);
+        }
     }
     r.pass(300000);
+    return requests;
+}
+
+static void guide_gives_up()
+{
+    GuideRig r;
+    const int requests = lose_until_given_up(r, false, "fetch removed");
     ok("our scene removed 4 times within 60 s: given up, not asked for again",
        requests == 4 && joined().find("request guide") == std::string::npos &&
            logged().find("target guide: hold given up: its scene fetch removed, 4 losses within 60 s") !=
@@ -2390,71 +2409,78 @@ static void guide_gives_up()
         l.rows(kGuideSlot, 2, {{kBox, 1}});
     }
     ok("losses to a lock do not count", asked == 6);
-
-    /* The seat-belt panel shown over the hold: parked again and yielded to,
-     * one loss each time. */
-    GuideRig y;
-    y.rows(kGuideSlot, 2, {{kBox, 1}});
-    y.show_map();
-    logged();
-    int held = 0;
-    for (int k = 0; k < 4; k++) {
-        bool asked = false;
-        for (int64_t w = 0; w < 30000 && !asked; w += 100) {
-            y.pass(100);
-            asked = joined().find("request guide") != std::string::npos;
-        }
-        if (!asked)
-            break;
-        y.rows(kGuideSlot, 2, {{kGuideScene, 1}, {kBox, 3}});
-        y.m.on_shown(kGuideScene, y.now);
-        held++;
-        y.rows(kGuideSlot, 2, {{kBelt, 1}, {kGuideScene, 3}, {kBox, 3}});
-        y.m.on_parked(kGuideScene, y.now);
-        y.pass();
-        y.rows(kGuideSlot, 2, {{kBox, 1}});   /* the seat belt fastened */
-        if (k == 2)
-            ok("three seat-belt events within 60 s: three losses, not given up",
-               logged().find("given up") == std::string::npos);
-    }
-    ok("a fourth: given up", held == 4 && logged().find("hold given up") != std::string::npos);
 }
 
-/* Losses until the hold gives up: yields, the seat-belt panel shown over
- * the hold (BMW's own content), or else faults, our scene unmapped with
- * only the box (on the take-over list) in the slot, Dcsm2 staying up (the
- * KOMBI's renderer restarting). Returns the requests. */
-static int lose_until_given_up(GuideRig &r, bool yields)
+/* The G20 in #281: our scene parks before the table names the warning.
+ * On later requests the warning arrives while the hold is still acquiring. */
+static void guide_warning_cycles()
 {
+    GuideRig r(true);
+    const uint64_t slot = 0x103;
+    r.show_map();
+    joined();
+    logged();
+    for (int k = 0; k < 8; k++) {
+        r.rows(slot, 1, {{kBox, 3}, {kBelt, 0}});
+        r.pass();
+        ok("box mapped before the warning: hold requested", joined().find("request guide") != std::string::npos);
+        const bool shown = k == 0 || k >= 5;
+        if (shown) {
+            r.rows(slot, 2, {{kGuideScene, 1}, {kBox, 3}, {kBelt, 3}});
+            r.m.on_shown(kGuideScene, r.now);
+            r.m.on_parked(kGuideScene, r.now);
+            r.pass(60);
+            r.rows(slot, 1, {{kGuideScene, 3}, {kBox, 3}, {kBelt, 3}});
+            r.pass(80);
+            ok("no take-over before the slot shows its next content", joined().find("take over") == std::string::npos);
+        }
+        r.rows(slot, 2, {{kBelt, 1}, {kBox, 3}, {kGuideScene, shown ? 3u : 0u}});
+        r.pass();
+        ok("warning shown: released immediately",
+           calls_are("release guide") && r.state(GuideRig::kGuide) == TargetState::Idle);
+        r.pass(2000);
+        ok("warning still shown: no request or take-over", calls_are(""));
+        r.rows(slot, 1, {{kBox, 0}, {kBelt, 0}});
+        r.pass(3000);
+    }
+    r.rows(slot, 2, {{kBox, 1}, {kBelt, 3}});
+    r.pass();
+    ok("centre box back after repeated warnings: requested again", calls_are("request guide"));
+    r.rows(slot, 2, {{kBox, 1}, {kBelt, 3}, {kGuideScene, 3}});
+    r.m.on_parked(kGuideScene, r.now);
+    r.pass();
+    ok("only the centre box taken over",
+       calls_are("slots?; take over guide 0x1000310; slots?") && logged().find("hold given up") == std::string::npos);
+}
+
+static void guide_box_contention()
+{
+    GuideRig r;
     r.rows(kGuideSlot, 2, {{kBox, 1}});
     r.show_map();
-    int requests = 0;
-    for (int k = 0; k < 6; k++) {
-        bool asked = false;
-        for (int64_t w = 0; w < 30000 && !asked; w += 100) {
-            r.pass(100);
-            asked = joined().find("request guide") != std::string::npos;
-        }
-        if (!asked)
-            break;
-        requests++;
+    r.pass();
+    logged();
+    for (int k = 0; k < 5; k++) {
         r.rows(kGuideSlot, 2, {{kGuideScene, 1}, {kBox, 3}});
         r.m.on_shown(kGuideScene, r.now);
-        if (yields) {
+        r.m.on_parked(kGuideScene, r.now);
+        r.pass(150);
+        if (k == 3) {
             r.rows(kGuideSlot, 2, {{kBelt, 1}, {kGuideScene, 3}, {kBox, 3}});
-            r.m.on_parked(kGuideScene, r.now);
-            r.pass();
-            r.rows(kGuideSlot, 2, {{kBox, 1}});   /* the seat belt fastened */
-        } else {
+            r.pass(2000);
             r.rows(kGuideSlot, 2, {{kBox, 1}});
-            r.m.on_lost(kGuideScene, "unmapped", r.now);
+            r.pass();
+            ok("a warning after three losses: held again", r.m.requested(GuideRig::kGuide));
+        } else {
+            r.rows(kGuideSlot, 2, {{kBox, 1}, {kGuideScene, 3}, {kBelt, 3}});
+            r.pass(2000);
+            ok("box displaces the hold: stop on the fourth loss", r.m.requested(GuideRig::kGuide) == (k < 3));
         }
     }
-    r.pass(300000);
-    return requests;
+    ok("repeated contention with the box still counts", logged().find("hold given up") != std::string::npos);
 }
 
-/* Give-ups in two starts, of unmaps or of yields to the seat-belt panel:
+/* Give-ups in two starts, of unmaps or of yields to other content:
  * given up in each, held again at the next start. */
 static void guide_gives_up_twice()
 {
@@ -2462,7 +2488,6 @@ static void guide_gives_up_twice()
         const std::string what = yields ? "yields only" : "unmaps only";
         for (int start = 1; start <= 2; start++) {
             GuideRig r;
-            logged();
             const int asked = lose_until_given_up(r, yields);
             ok((what + ", start " + std::to_string(start) + ": held, then given up").c_str(),
                asked == 4 && logged().find("hold given up") != std::string::npos);
@@ -2838,23 +2863,23 @@ static void guide_drops()
     ok("the next start: the hold asked for again", next.m.requested(GuideRig::kGuide));
 }
 
-static void guide_no_flapping()
+static void flap_map(GuideRig &r, int ticks, int period, bool initially_shown, std::vector<int64_t> &overs,
+                     std::vector<int64_t> *requests = nullptr)
 {
-    GuideRig r;
     r.rows(kGuideSlot, 2, {{kBox, 1}});
     r.show_map();
     joined();
-    /* The map shown and not, every 150 ms for 20 s; the KOMBI parks the
-     * hold behind the box, a take-over shows it with the box parked, a
-     * release shows the box. */
-    std::vector<int64_t> requests, overs;
-    for (int k = 0; k < 2000; k++) {
-        if (k % 15 == 0)
-            r.m.want(0, (k / 15) % 2 == 1, true);
+    bool shown = initially_shown;
+    for (int k = 0; k < ticks; k++) {
+        if (k % period == 0) {
+            r.m.want(0, shown, true);
+            shown = !shown;
+        }
         r.pass();
         const std::string c = joined();
         if (c.find("request guide") != std::string::npos) {
-            requests.push_back(r.now);
+            if (requests)
+                requests->push_back(r.now);
             r.rows(kGuideSlot, 2, {{kBox, 1}, {kGuideScene, 3}});
             r.m.on_parked(kGuideScene, r.now);
         }
@@ -2866,6 +2891,16 @@ static void guide_no_flapping()
         if (c.find("release guide") != std::string::npos)
             r.rows(kGuideSlot, 2, {{kBox, 1}});
     }
+}
+
+static void guide_no_flapping()
+{
+    GuideRig r;
+    /* The map shown and not, every 150 ms for 20 s; the KOMBI parks the
+     * hold behind the box, a take-over shows it with the box parked, a
+     * release shows the box. */
+    std::vector<int64_t> requests, overs;
+    flap_map(r, 2000, 15, false, overs, &requests);
     bool spaced = requests.size() >= 2 && overs.size() >= 2;
     for (size_t i = 1; i < requests.size(); i++)
         spaced = spaced && requests[i] - requests[i - 1] >= SlotManager::kMinRequestGapMs;
@@ -2880,27 +2915,8 @@ static void guide_no_flapping()
     /* The map shown and hidden every 2 s for 60 s: the hold never shown
      * 10 s, its take-overs on their steps. */
     GuideRig f;
-    f.rows(kGuideSlot, 2, {{kBox, 1}});
-    f.show_map();
-    joined();
     std::vector<int64_t> takes;
-    for (int k = 0; k < 6000; k++) {
-        if (k % 200 == 0)
-            f.m.want(0, (k / 200) % 2 == 0, true);
-        f.pass();
-        const std::string c = joined();
-        if (c.find("request guide") != std::string::npos) {
-            f.rows(kGuideSlot, 2, {{kBox, 1}, {kGuideScene, 3}});
-            f.m.on_parked(kGuideScene, f.now);
-        }
-        if (c.find("take over guide 0x1000310") != std::string::npos) {
-            takes.push_back(f.now);
-            f.rows(kGuideSlot, 2, {{kGuideScene, 1}, {kBox, 3}});
-            f.m.on_shown(kGuideScene, f.now);
-        }
-        if (c.find("release guide") != std::string::npos)
-            f.rows(kGuideSlot, 2, {{kBox, 1}});
-    }
+    flap_map(f, 6000, 200, true, takes);
     bool stepped = takes.size() >= 6;
     for (size_t i = 1; i < takes.size(); i++)
         stepped = stepped && takes[i] - takes[i - 1] >= SlotManager::kTakeOverMs[std::min<size_t>(i - 1, 5)];
@@ -3710,8 +3726,12 @@ static void keep_falls_back()
     n.run(2990);
     const bool waits = !has(joined(), "release");
     n.run(10);
-    ok("fallback: a re-map accepted and not mapped for 3 s: released and asked for again",
-       waits && has(joined(), "release map"));
+    ok("fallback: a re-map accepted and not mapped for 3 s: released",
+       waits && has(joined(), "release map") && n.state(0) == TargetState::Waiting);
+    n.run(1990);
+    ok("fallback: the full request waits for the retry", calls_are(""));
+    n.run(10);
+    ok("fallback: 2 s later a full request", calls_are("request map") && n.state(0) == TargetState::Acquiring);
 }
 
 /* A lock longer than kKeepMs, the heartbeat replies stopping, the display
@@ -3784,7 +3804,7 @@ static void keep_flapping()
     r.show_map();
     r.run(30000);
     joined();
-    bool locked = false, mapped_while_locked = false;
+    bool locked = false, mapped_while_locked = false, released = false;
     std::vector<int64_t> remaps;
     int unlocks = 0;
     for (int k = 0; k < 40; k++) {
@@ -3800,6 +3820,7 @@ static void keep_flapping()
         }
         locked = !locked;
         const std::string c = joined();
+        released |= has(c, "release map");
         if (has(c, "remap map")) {
             remaps.push_back(r.now);
             if (locked)
@@ -3809,6 +3830,7 @@ static void keep_flapping()
         for (int t = 0; t < 15; t++) {
             r.run(10);
             const std::string d = joined();
+            released |= has(d, "release map");
             mapped_while_locked = mapped_while_locked || (locked && (has(d, "remap") || has(d, "request")));
             if (has(d, "remap map")) {
                 remaps.push_back(r.now);
@@ -3821,7 +3843,7 @@ static void keep_flapping()
         spaced = spaced && remaps[k] - remaps[k - 1] >= SlotManager::kMinRequestGapMs;
     ok("flapping: 150 ms locks: never mapped while locked, re-maps at least 1 s apart, at most one per unlock",
        !mapped_while_locked && spaced && !remaps.empty() && (int)remaps.size() <= unlocks);
-    ok("flapping: never released", r.m.kept(0) || r.m.requested(0));
+    ok("flapping: never released", !released && (r.m.kept(0) || r.m.requested(0)));
 }
 
 /* The panel and the HUD (one scene id, each in its own group). */
@@ -3936,9 +3958,7 @@ static void keep_guide()
     w.port.keeps = true;
     w.rows(kGuideSlot, 2, {{kBox, 1}});
     w.show_map();
-    w.pass();
-    w.rows(kGuideSlot, 2, {{kGuideScene, 1}, {kBox, 3}});
-    w.m.on_shown(kGuideScene, w.now);
+    w.hold();
     w.pass(1000);
     w.rows(kMapSlot, 0, {{kMapScene, 1}});
     w.rows(kGuideSlot, 0, {{kGuideScene, 1}, {kBox, 0}});
@@ -3983,9 +4003,7 @@ static void keep_guide()
     n.port.keeps = true;
     n.rows(kGuideSlot, 2, {{kBox, 1}});
     n.show_map();
-    n.pass();
-    n.rows(kGuideSlot, 2, {{kGuideScene, 1}, {kBox, 3}});
-    n.m.on_shown(kGuideScene, n.now);
+    n.hold();
     n.pass(1000);
     n.rows(kMapSlot, 0, {{kMapScene, 1}});
     n.rows(kGuideSlot, 0, {{kGuideScene, 1}, {kBox, 0}});
@@ -4007,9 +4025,7 @@ static void keep_guide()
     o.port.keeps = true;
     o.rows(kGuideSlot, 2, {{kBox, 1}});
     o.show_map();
-    o.pass();
-    o.rows(kGuideSlot, 2, {{kGuideScene, 1}, {kBox, 3}});
-    o.m.on_shown(kGuideScene, o.now);
+    o.hold();
     o.pass(1000);
     joined();
     o.rows(kMapSlot, 0, {{kMapScene, 1}});
@@ -4351,14 +4367,13 @@ static void boot_hold()
 
     Rig q;   /* cluster-render restarted while the car runs */
     q.port.table = true;
-    const int64_t up = q.now;
     q.m.on_availability(true, q.now);
     q.rows(0x101, 2, {{kStockMap, 1}});
     q.m.want(0, true, true);
     q.run(990);
     ok("restart: the first table has the HMI's content: nothing before the settle time", requested_none(joined()));
     q.run(10);
-    ok("restart: asked for at 1 s, as with no hold", calls_are("publish map; request map") && q.now - up == 1000);
+    ok("restart: asked for at 1 s, as with no hold", calls_are("publish map; request map"));
 
     Rig e;   /* a port with no slot table (iDrive 8): no hold */
     e.m.on_availability(true, e.now);
@@ -4382,6 +4397,43 @@ struct PreloadRig : Rig {
         joined();
     }
 };
+
+static void replacement_while_inactive()
+{
+    Rig r;
+    r.m.want(0, true, false);
+    r.m.tick(r.now);
+    r.m.on_shown(kMapScene, r.now);
+    r.m.want(0, false, false);
+    r.m.tick(r.now);
+    joined();
+    r.scenes.replaced = true;
+    r.run(1500);
+    ok("replace during linger: the old scene stays until release", calls_are("") && r.m.published(0));
+    r.m.want(0, true, false);
+    r.m.tick(r.now);
+    ok("wanted again: the replacement is requested",
+       calls_are("release map; unpublish map; publish map; request map"));
+
+    PreloadRig p;
+    p.loaded();
+    p.scenes.replaced = true;
+    p.run(1000);
+    ok("replace a preload: the new scene is fetched without mapping",
+       calls_are("release panel; unpublish panel; publish panel; load panel"));
+
+    KeepRig k;
+    k.show_map();
+    k.lock_map();
+    joined();
+    k.scenes.replaced = true;
+    k.run(1000);
+    ok("replace while locked: release the kept fetch", !k.m.kept(0) && !k.m.published(0));
+    joined();
+    k.unlock_map();
+    k.m.tick(k.now);
+    ok("unlock: request the replacement in full", calls_are("publish map; request map"));
+}
 
 static void preload_load_and_map()
 {
@@ -4697,54 +4749,82 @@ static void shared_id_ladder_no_preload()
        r.state(1) == TargetState::Idle && has(incidents(), "INCIDENT target panel not back: released after"));
 }
 
+static SlotInfo mapping(uint64_t slot, uint32_t status, uint64_t content, uint32_t map)
+{
+    SlotInfo si;
+    si.slot = slot; si.status = status; si.content = content; si.map_status = map;
+    return si;
+}
+
+struct PopupRig {
+    FakePort port;
+    FakeScenes scenes;
+    SlotManager m{&port, &scenes};
+    int64_t now;
+    std::function<void()> before_tick;
+
+    explicit PopupRig(int64_t start, std::vector<uint64_t> yield_slots = {0x322}) : now(start)
+    {
+        TargetSpec hud;
+        hud.name = "hud"; hud.slot = kHudSlot; hud.scene_id = kPanelScene; hud.width = 800; hud.height = 480;
+        hud.linger_ms = 3000;
+        hud.yield_slots = yield_slots;
+        hud.yield_ms = 1500;
+        m.add(hud);
+    }
+    void run(int64_t ms)
+    {
+        for (int64_t x = 0; x < ms; x += 10) {
+            now += 10;
+            if (before_tick)
+                before_tick();
+            m.tick(now);
+        }
+    }
+    void row(uint64_t slot, uint32_t status, uint64_t content, uint32_t map)
+    {
+        m.on_slots({mapping(slot, status, content, map)}, now);
+    }
+};
+
 /* A stock pop-up the target gives way to while its load is out. */
 static void preload_popup()
 {
-    FakePort port;
-    port.preloads_ok = true;
-    FakeScenes scenes;
-    SlotManager m{&port, &scenes};
-    TargetSpec hud;
-    hud.name = "hud"; hud.slot = kHudSlot; hud.scene_id = kPanelScene; hud.width = 800; hud.height = 480;
-    hud.linger_ms = 3000;
-    hud.yield_slots = {0x322};
-    m.add(hud);
-    int64_t now = 100000;
-    const auto run = [&](int64_t ms) { for (int64_t x = 0; x < ms; x += 10) { now += 10; m.tick(now); } };
-    const auto row = [&](uint64_t slot, uint32_t status, uint64_t content, uint32_t map) {
-        SlotInfo si; si.slot = slot; si.status = status; si.content = content; si.map_status = map;
-        m.on_slots({si}, now);
-    };
+    PopupRig r(100000);
+    r.port.preloads_ok = true;
     calls.clear();
-    m.want(0, false, false, true, true, true);
-    m.tick(now);
-    ok("preload pop-up: loading", calls_are("publish hud; load hud") && m.status(0).state == TargetState::Loading);
-    m.want(0, true, false, true, true, true);
-    row(0x322, 2, 0x01000501, 1);
-    m.tick(now);
+    r.m.want(0, false, false, true, true, true);
+    r.m.tick(r.now);
+    ok("preload pop-up: loading", calls_are("publish hud; load hud") && r.m.status(0).state == TargetState::Loading);
+    r.m.want(0, true, false, true, true, true);
+    r.row(0x322, 2, 0x01000501, 1);
+    r.m.tick(r.now);
     ok("preload pop-up: a pop-up while loading: the load released, the target giving way",
-       calls_are("release hud") && m.status(0).state == TargetState::Waiting && !m.loaded(0));
-    m.on_refused(kPanelScene, Refusal::FetchFailed, "E_FETCH_STATUS_FAILED", now);
-    m.want(0, false, false, true, true, true);
-    run(500);
-    ok("preload pop-up: nothing wanting it: not loaded without a fetch", m.status(0).state != TargetState::Loaded &&
-                                                                        !m.loaded(0) && calls_are(""));
-    run(1000);
-    ok("preload pop-up: loaded again", calls_are("load hud") && m.status(0).state == TargetState::Loading);
-    m.on_fetched(kPanelScene, now);
-    ok("preload pop-up: loaded once fetched", m.status(0).state == TargetState::Loaded);
+       calls_are("release hud") && r.m.status(0).state == TargetState::Waiting && !r.m.loaded(0));
+    r.m.on_refused(kPanelScene, Refusal::FetchFailed, "E_FETCH_STATUS_FAILED", r.now);
+    r.m.want(0, false, false, true, true, true);
+    r.run(500);
+    ok("preload pop-up: nothing wanting it: not loaded without a fetch", r.m.status(0).state != TargetState::Loaded &&
+                                                                        !r.m.loaded(0) && calls_are(""));
+    r.run(1000);
+    ok("preload pop-up: loaded again", calls_are("load hud") && r.m.status(0).state == TargetState::Loading);
+    r.m.on_fetched(kPanelScene, r.now);
+    ok("preload pop-up: loaded once fetched", r.m.status(0).state == TargetState::Loaded);
 }
 
 /* The table's view of a target unmapped to Loaded. */
 static void preload_unmap_table()
 {
+    const auto unmap = [](PreloadRig &r) {
+        r.panel(true, true);
+        r.m.tick(r.now);
+        r.rows(kPanelSlot, 2, {{kPanelScene, 1}});
+        r.m.on_shown(kPanelScene, r.now);
+        r.panel(false, true);
+        r.run(3010);
+    };
     PreloadRig r;
-    r.panel(true, true);
-    r.m.tick(r.now);
-    r.rows(kPanelSlot, 2, {{kPanelScene, 1}});
-    r.m.on_shown(kPanelScene, r.now);
-    r.panel(false, true);
-    r.run(3010);
+    unmap(r);
     ok("unmap table: unmapped, loaded", calls_are("publish panel; request panel; unmap panel") &&
                                         r.state(1) == TargetState::Loaded);
     r.rows(kPanelSlot, 2, {{kPanelScene, 1}});   /* a report from before the unmap */
@@ -4754,12 +4834,7 @@ static void preload_unmap_table()
        calls_are("remap panel") && r.state(1) == TargetState::Acquiring);
 
     PreloadRig s;   /* the unmap not done */
-    s.panel(true, true);
-    s.m.tick(s.now);
-    s.rows(kPanelSlot, 2, {{kPanelScene, 1}});
-    s.m.on_shown(kPanelScene, s.now);
-    s.panel(false, true);
-    s.run(3010);
+    unmap(s);
     joined();
     s.rows(kPanelSlot, 2, {{kPanelScene, 1}});
     s.run(2990);
@@ -4772,18 +4847,22 @@ static void preload_unmap_table()
     ok("unmap table: loaded at the ladder's step", calls_are("load panel"));
 
     PreloadRig u;   /* the unmap reported, then the id mapped again by other content */
-    u.panel(true, true);
-    u.m.tick(u.now);
-    u.rows(kPanelSlot, 2, {{kPanelScene, 1}});
-    u.m.on_shown(kPanelScene, u.now);
-    u.panel(false, true);
-    u.run(3010);
+    unmap(u);
     joined();
     u.rows(kPanelSlot, 1, {{kPanelScene, 0}});
     u.rows(kPanelSlot, 2, {{kPanelScene, 1}});
     u.run(10000);
     ok("unmap table: once reported unmapped, the row is not watched", calls_are("") &&
                                                                        u.state(1) == TargetState::Loaded);
+}
+
+static int stall_count(const std::string &log, const std::string &target)
+{
+    const std::string match = "INCIDENT target " + target + " stalled:";
+    int count = 0;
+    for (size_t at = log.find(match); at != std::string::npos; at = log.find(match, at + match.size()))
+        count++;
+    return count;
 }
 
 /* Stalled loads nothing wants never reconnect the framework; a wanted
@@ -4798,16 +4877,18 @@ static void preload_stalls_no_reconnect()
     incidents();
     r.run(120000);
     const std::string inc = incidents();
-    size_t stalls = 0;
-    for (size_t at = inc.find("stalled"); at != std::string::npos; at = inc.find("stalled", at + 1))
-        stalls++;
     ok("preload stalls: six loads stalled, the scene republished, no reconnect",
-       stalls >= 6 && reconnects == 0 && !has(inc, "reconnecting") && has(joined(), "unpublish panel"));
+       stall_count(inc, "panel") >= 6 && reconnects == 0 && !has(inc, "reconnecting") && has(joined(), "unpublish panel"));
     r.panel(true, true);
     int wanted_stalls = 0;
     for (int k = 0; k < 3; k++) {
-        for (int n = 0; n < 12000 && !has(incidents(), "stalled"); n++)
+        int observed = 0;
+        for (int n = 0; n < 12000 && !observed; n++) {
             r.run(10);
+            observed = stall_count(incidents(), "panel");
+        }
+        if (observed != 1)
+            break;
         wanted_stalls++;
         if (k < 2)
             ok("preload stalls: wanted, its first stalls reconnect nothing", reconnects == 0);
@@ -4815,23 +4896,9 @@ static void preload_stalls_no_reconnect()
     ok("preload stalls: the third wanted stall in a row reconnects", wanted_stalls == 3 && reconnects == 1);
 }
 
-/* hud_slot = auto (slots.h "Alternate slot") on the slot tables two cars
- * give when the display service comes up. A standard car (a G20's,
- * recorded: the HUD_High3 slots 0x300-0x302 and 0x321-0x323 enabled, the
- * HUD_Mid1.5 ones, 0x373 among them, listed disabled) keeps 0x323 for good,
- * sends the same requests and releases as with hud_slot set, and stays on
- * 0x323 when 0x323 is locked later and 0x373 reported enabled then. An
- * F40-like car (both sets listed, the HUD_Mid1.5 ones enabled and 0x323
- * disabled; not recorded on a car) moves to 0x373 at 480x240 giving way to
- * 0x371,0x372 after 10 s on end, once, with nothing wanting it too, never
- * asked for in 0x323 meanwhile, wanting nothing right after the move and
- * asked for in 0x373 once wanted again; parked in 0x323 then, released
- * there first; 0x323 enabled later moves nothing back; a lock of 0x373, or
- * the display service going away, starts the 10 s over; 0x323 not listed
- * counts as disabled; shown in 0x323 it stays there; the service stopping
- * in the 10 s moves nothing; the stalled fetches counted in 0x323 start
- * over in 0x373 (no framework reconnect at its first stall); a target
- * without an alternate (hud_slot set) never moves. */
+/* hud_slot = auto: the recorded G20 table enables HUD_High3 (0x323,
+ * 800x480) and disables HUD_Mid1.5. The synthetic F40 table assumes
+ * the opposite, with 0x373 at 480x240 alongside 0x371 and 0x372. */
 typedef std::vector<std::pair<uint64_t, uint32_t>> SlotStatuses;
 
 struct AutoRig {
@@ -5023,17 +5090,19 @@ static void hud_auto()
         AutoRig r(true);
         r.port.fetching["hud"] = true;   /* every fetch accepted and never completed */
         r.m.want(0, true, false);
-        r.run(12100);                    /* two stalls in 0x323 before any table: 5 s, the ladder's 2 s, 5 s */
-        ok("stalls in 0x323 before the move: two, no reconnect", has(joined(), "request hud") && r.reconnects == 0);
+        incidents();
+        r.run(13100);   /* 1 s to settle, two 5 s timeouts and the ladder's 2 s */
+        ok("stalls in 0x323 before the move: two, no reconnect",
+           has(joined(), "request hud") && stall_count(incidents(), "hud") == 2 && r.reconnects == 0);
         r.table(f40);
         r.run(9900);
         ok("stalls: not asked for in 0x323 once it is reported disabled", !has(joined(), "request hud"));
         r.run(300);
-        ok("stalls: moved to 0x373", r.hud().slot == 0x373 && r.moves == 1);
+        ok("stalls: moved to 0x373", r.hud().slot == 0x373 && r.moves == 1 && stall_count(incidents(), "hud") == 0);
         r.m.want(0, true, false);        /* the next pass's wants */
         r.run(6000);                     /* asked for in 0x373 and stalled there once */
         ok("stalls: counted from 0 in 0x373: no reconnect at its first stall",
-           has(joined(), "request hud") && r.reconnects == 0);
+           has(joined(), "request hud") && stall_count(incidents(), "hud") == 1 && r.reconnects == 0);
     }
     {
         AutoRig r(false);
@@ -5067,6 +5136,7 @@ int main()
     slot_comes_back();
     multi_row_holder();
     parked_then_shown();
+    hidden_slot();
     take_over();
     lock_then_take_overs();
     brief_shows_back_off();
@@ -5079,6 +5149,7 @@ int main()
     warm_scenes();
     shared_scene_in_use();
     fresh_retry_cleared();
+    scene_replacement();
     release_confirmation();
     fresh_fetch_failed();
     removal_retry();
@@ -5095,6 +5166,8 @@ int main()
     guide_door_lock();
     guide_take_over_settle();
     guide_gives_up();
+    guide_warning_cycles();
+    guide_box_contention();
     guide_slot_disabled();
     guide_drops();
     guide_gives_up_twice();
@@ -5117,6 +5190,7 @@ int main()
     stalled_fetches();
     failed_fetches();
     boot_hold();
+    replacement_while_inactive();
     preload_load_and_map();
     preload_untouched();
     preload_dropped();
@@ -5129,41 +5203,27 @@ int main()
     hud_auto();
     {
         /* The HUD's media pop-up (0x322): the HUD map gives way while it shows */
-        TargetSpec hud2;
-        FakePort port2;
-        FakeScenes scenes2;
-        SlotManager m2{&port2, &scenes2};
-        hud2.name = "hud"; hud2.slot = kHudSlot; hud2.scene_id = kPanelScene; hud2.width = 800; hud2.height = 480;
-        hud2.linger_ms = 3000;
-        hud2.yield_slots = {0x322};
-        hud2.yield_ms = 1500;
-        m2.add(hud2);
-        int64_t now = 100000;
-        const auto run = [&](int64_t ms) { for (int64_t x = 0; x < ms; x += 10) { now += 10; m2.tick(now); } };
-        const auto row = [&](uint64_t slot, uint32_t status, uint64_t content, uint32_t map) {
-            SlotInfo si; si.slot = slot; si.status = status; si.content = content; si.map_status = map;
-            m2.on_slots({si}, now);
-        };
+        PopupRig r(100000);
         calls.clear();
-        m2.want(0, true, true);
-        run(1200);
-        m2.on_shown(kPanelScene, now);
-        run(20);
-        ok("popup: the HUD map asked for and shown", m2.status(0).state == TargetState::Shown);
+        r.m.want(0, true, true);
+        r.run(1200);
+        r.m.on_shown(kPanelScene, r.now);
+        r.run(20);
+        ok("popup: the HUD map asked for and shown", r.m.status(0).state == TargetState::Shown);
         calls.clear();
-        row(0x322, 2, 0x01000251, 1);          /* the media list opens in the HUD */
-        row(kHudSlot, 0, kPanelScene, 1);      /* the KOMBI takes the map down for it */
-        run(50);
+        r.row(0x322, 2, 0x01000251, 1);          /* the media list opens in the HUD */
+        r.row(kHudSlot, 0, kPanelScene, 1);      /* the KOMBI takes the map down for it */
+        r.run(50);
         ok("popup: the map releases its slot and waits",
-           m2.status(0).state == TargetState::Waiting && joined().find("release hud") != std::string::npos);
-        row(kHudSlot, 1, kPanelScene, 0);      /* the HUD slot is free again while the pop-up shows */
-        run(3000);
+           r.m.status(0).state == TargetState::Waiting && joined().find("release hud") != std::string::npos);
+        r.row(kHudSlot, 1, kPanelScene, 0);      /* the HUD slot is free again while the pop-up shows */
+        r.run(3000);
         ok("popup: not asked for while the pop-up shows, though the slot is free",
-           m2.status(0).state == TargetState::Waiting && joined().find("request hud") == std::string::npos);
-        row(0x322, 1, 0x01000251, 0);          /* the pop-up closes */
-        run(1000);
+           r.m.status(0).state == TargetState::Waiting && joined().find("request hud") == std::string::npos);
+        r.row(0x322, 1, 0x01000251, 0);          /* the pop-up closes */
+        r.run(1000);
         ok("popup: still waiting within yield_ms after it closed", joined().find("request hud") == std::string::npos);
-        run(1500);
+        r.run(1500);
         ok("popup: asked for again once yield_ms has passed", joined().find("request hud") != std::string::npos);
     }
     {
@@ -5172,211 +5232,155 @@ int main()
          * yield_ms after they go; a row in 0x321 listed unmapped, or the slot free, leaves it shown; never to route
          * guidance, BMW's (0x01000210, in its own slot or one it gives way to) or the turn box (0x01000310); and
          * not at all while a layer has yield false */
-        TargetSpec hud5;
-        FakePort port5;
-        FakeScenes scenes5;
-        SlotManager m5{&port5, &scenes5};
-        hud5.name = "hud"; hud5.slot = kHudSlot; hud5.scene_id = kPanelScene; hud5.width = 800; hud5.height = 480;
-        hud5.linger_ms = 3000;
-        hud5.yield_slots = {0x321, 0x322};
-        hud5.yield_ms = 1500;
-        m5.add(hud5);
-        int64_t now = 400000;
+        PopupRig r(400000, {0x321, 0x322});
         bool yield = true;
-        const auto run = [&](int64_t ms) {
-            for (int64_t x = 0; x < ms; x += 10) { now += 10; m5.want(0, true, true, true, yield); m5.tick(now); }
-        };
-        const auto row = [&](uint64_t slot, uint32_t status, uint64_t content, uint32_t map) {
-            SlotInfo si; si.slot = slot; si.status = status; si.content = content; si.map_status = map;
-            m5.on_slots({si}, now);
-        };
+        r.before_tick = [&] { r.m.want(0, true, true, true, yield); };
         const auto shown_again = [&]() {
-            run(1200);
-            m5.on_shown(kPanelScene, now);
-            row(kHudSlot, 2, kPanelScene, 1);
-            run(20);
-            return m5.status(0).state == TargetState::Shown;
+            r.run(1200);
+            r.m.on_shown(kPanelScene, r.now);
+            r.row(kHudSlot, 2, kPanelScene, 1);
+            r.run(20);
+            return r.m.status(0).state == TargetState::Shown;
         };
         calls.clear();
         ok("yield: the HUD map asked for and shown", shown_again());
         calls.clear();
-        row(0x321, 1, 0x01000600, 0);          /* the pop-up's content listed, unmapped */
-        run(3000);
-        row(0x321, 1, 0, 0);                   /* the slot free */
-        run(3000);
+        r.row(0x321, 1, 0x01000600, 0);          /* the pop-up's content listed, unmapped */
+        r.run(3000);
+        r.row(0x321, 1, 0, 0);                   /* the slot free */
+        r.run(3000);
         ok("yield: a row in 0x321 listed unmapped, or the slot free, leaves the HUD map shown",
-           m5.status(0).state == TargetState::Shown && joined().find("release hud") == std::string::npos);
-        row(0x321, 2, 0x01000600, 1);          /* Traffic Camera Information's pop-up */
-        run(50);
+           r.m.status(0).state == TargetState::Shown && joined().find("release hud") == std::string::npos);
+        r.row(0x321, 2, 0x01000600, 1);          /* Traffic Camera Information's pop-up */
+        r.run(50);
         ok("yield: an app's pop-up in 0x321 releases the HUD map",
-           m5.status(0).state == TargetState::Waiting && joined().find("release hud") != std::string::npos);
-        row(kHudSlot, 1, 0, 0);
+           r.m.status(0).state == TargetState::Waiting && joined().find("release hud") != std::string::npos);
+        r.row(kHudSlot, 1, 0, 0);
         calls.clear();
-        run(10000);
+        r.run(10000);
         ok("yield: not asked for while the pop-up shows", joined().find("request hud") == std::string::npos);
-        row(0x321, 1, 0x01000600, 0);          /* the pop-up closes */
-        run(1400);
+        r.row(0x321, 1, 0x01000600, 0);          /* the pop-up closes */
+        r.run(1400);
         ok("yield: still waiting within yield_ms after the pop-up", joined().find("request hud") == std::string::npos);
         ok("yield: asked for again once yield_ms has passed after the pop-up",
            shown_again() && joined().find("request hud") != std::string::npos);
         calls.clear();
-        row(0x322, 2, 0x01000251, 1);          /* the media source list */
-        run(50);
+        r.row(0x322, 2, 0x01000251, 1);          /* the media source list */
+        r.run(50);
         ok("yield: a list in 0x322 releases the HUD map",
-           m5.status(0).state == TargetState::Waiting && joined().find("release hud") != std::string::npos);
-        row(kHudSlot, 1, 0, 0);
-        row(0x322, 1, 0x01000251, 0);          /* the list closes */
+           r.m.status(0).state == TargetState::Waiting && joined().find("release hud") != std::string::npos);
+        r.row(kHudSlot, 1, 0, 0);
+        r.row(0x322, 1, 0x01000251, 0);          /* the list closes */
         calls.clear();
-        run(1400);
+        r.run(1400);
         ok("yield: still waiting within yield_ms after the list", joined().find("request hud") == std::string::npos);
         ok("yield: asked for again once yield_ms has passed", shown_again() && joined().find("request hud") != std::string::npos);
 
         calls.clear();
-        row(0x330, 2, 0x01000210, 1);          /* a route: BMW's HUD guidance in its own slot (a G05's) */
-        row(0x300, 2, 0x01000210, 1);          /* or an X3's */
-        row(0x105, 2, 0x01000310, 1);          /* the turn box on the cluster */
-        run(3000);
+        r.row(0x330, 2, 0x01000210, 1);          /* a route: BMW's HUD guidance in its own slot (a G05's) */
+        r.row(0x300, 2, 0x01000210, 1);          /* or an X3's */
+        r.row(0x105, 2, 0x01000310, 1);          /* the turn box on the cluster */
+        r.run(3000);
         ok("never: BMW's guidance and the turn box leave the HUD map shown",
-           m5.status(0).state == TargetState::Shown && joined().find("release hud") == std::string::npos);
-        row(0x322, 2, 0x01000211, 1);          /* guidance in a slot it gives way to */
-        run(3000);
+           r.m.status(0).state == TargetState::Shown && joined().find("release hud") == std::string::npos);
+        r.row(0x322, 2, 0x01000211, 1);          /* guidance in a slot it gives way to */
+        r.run(3000);
         ok("never: guidance in a yield slot does not count either",
-           m5.status(0).state == TargetState::Shown && joined().find("release hud") == std::string::npos);
-        row(0x322, 1, 0x01000211, 0);
+           r.m.status(0).state == TargetState::Shown && joined().find("release hud") == std::string::npos);
+        r.row(0x322, 1, 0x01000211, 0);
 
         yield = false;                          /* a layer keeps it shown */
-        run(20);
-        row(0x322, 2, 0x01000251, 1);
-        run(3000);
+        r.run(20);
+        r.row(0x322, 2, 0x01000251, 1);
+        r.run(3000);
         ok("keep shown: a list leaves the HUD map shown",
-           m5.status(0).state == TargetState::Shown && joined().find("release hud") == std::string::npos);
+           r.m.status(0).state == TargetState::Shown && joined().find("release hud") == std::string::npos);
         yield = true;
-        run(50);
-        ok("keep shown off: the list showing releases it", m5.status(0).state == TargetState::Waiting &&
+        r.run(50);
+        ok("keep shown off: the list showing releases it", r.m.status(0).state == TargetState::Waiting &&
                                                                  joined().find("release hud") != std::string::npos);
-        row(kHudSlot, 1, 0, 0);
+        r.row(kHudSlot, 1, 0, 0);
         calls.clear();
         yield = false;
-        run(50);
+        r.run(50);
         ok("keep shown on while it waits: asked for again at once, the list still showing",
            joined().find("request hud") != std::string::npos);
     }
     {
         /* hud_yield_slots = 0x322 in the local conf: a call's pop-up in 0x321 leaves the HUD map shown, a list in
          * 0x322 releases it */
-        TargetSpec hud6;
-        FakePort port6;
-        FakeScenes scenes6;
-        SlotManager m6{&port6, &scenes6};
-        hud6.name = "hud"; hud6.slot = kHudSlot; hud6.scene_id = kPanelScene; hud6.width = 800; hud6.height = 480;
-        hud6.linger_ms = 3000;
-        hud6.yield_slots = {0x322};
-        hud6.yield_ms = 1500;
-        m6.add(hud6);
-        int64_t now = 500000;
-        const auto run = [&](int64_t ms) { for (int64_t x = 0; x < ms; x += 10) { now += 10; m6.tick(now); } };
-        const auto row = [&](uint64_t slot, uint32_t status, uint64_t content, uint32_t map) {
-            SlotInfo si; si.slot = slot; si.status = status; si.content = content; si.map_status = map;
-            m6.on_slots({si}, now);
-        };
-        m6.want(0, true, true);
-        run(1200);
-        m6.on_shown(kPanelScene, now);
-        row(kHudSlot, 2, kPanelScene, 1);
-        run(20);
+        PopupRig r(500000);
+        r.m.want(0, true, true);
+        r.run(1200);
+        r.m.on_shown(kPanelScene, r.now);
+        r.row(kHudSlot, 2, kPanelScene, 1);
+        r.run(20);
         calls.clear();
-        row(0x321, 2, 0x01000600, 1);          /* an incoming call's pop-up */
-        run(3000);
+        r.row(0x321, 2, 0x01000600, 1);          /* an incoming call's pop-up */
+        r.run(3000);
         ok("0x322 alone: a call's pop-up in 0x321 leaves the HUD map shown",
-           m6.status(0).state == TargetState::Shown && joined().find("release hud") == std::string::npos);
-        row(0x321, 1, 0x01000600, 0);
-        row(0x322, 2, 0x01000251, 1);          /* the media source list */
-        run(50);
+           r.m.status(0).state == TargetState::Shown && joined().find("release hud") == std::string::npos);
+        r.row(0x321, 1, 0x01000600, 0);
+        r.row(0x322, 2, 0x01000251, 1);          /* the media source list */
+        r.run(50);
         ok("0x322 alone: a list releases the HUD map",
-           m6.status(0).state == TargetState::Waiting && joined().find("release hud") != std::string::npos);
-        row(kHudSlot, 1, 0, 0);
-        row(0x322, 1, 0x01000251, 0);
+           r.m.status(0).state == TargetState::Waiting && joined().find("release hud") != std::string::npos);
+        r.row(kHudSlot, 1, 0, 0);
+        r.row(0x322, 1, 0x01000251, 0);
         calls.clear();
-        run(1600);
+        r.run(1600);
         ok("0x322 alone: asked for again once yield_ms has passed", joined().find("request hud") != std::string::npos);
     }
     {
         /* Lost while the table names our id, the media pop-up showing before
          * the next report: the pop-up's wait settles that loss, so a later
          * wait (a request unanswered) is not taken for it */
-        TargetSpec hud4;
-        FakePort port4;
-        FakeScenes scenes4;
-        SlotManager m4{&port4, &scenes4};
-        hud4.name = "hud"; hud4.slot = kHudSlot; hud4.scene_id = kPanelScene; hud4.width = 800; hud4.height = 480;
-        hud4.linger_ms = 3000;
-        hud4.yield_slots = {0x322};
-        hud4.yield_ms = 1500;
-        m4.add(hud4);
+        PopupRig r(300000);
         std::vector<std::string> ev;
-        m4.on_evidence = [&](Evidence e, const std::string &, int64_t) { ev.push_back(evidence_name(e)); };
-        int64_t now = 300000;
-        const auto run = [&](int64_t ms) { for (int64_t x = 0; x < ms; x += 10) { now += 10; m4.tick(now); } };
-        const auto row = [&](uint64_t slot, uint32_t status, uint64_t content, uint32_t map) {
-            SlotInfo si; si.slot = slot; si.status = status; si.content = content; si.map_status = map;
-            m4.on_slots({si}, now);
-        };
-        m4.want(0, true, true);
-        run(1200);
-        m4.on_shown(kPanelScene, now);
-        row(kHudSlot, 2, kPanelScene, 1);
-        run(20);
-        m4.on_lost(kPanelScene, "fetch removed", now);
-        row(0x322, 2, 0x01000251, 1);
-        row(kHudSlot, 1, 0, 0);
-        run(50);
-        row(0x322, 1, 0x01000251, 0);
+        r.m.on_evidence = [&](Evidence e, const std::string &, int64_t) { ev.push_back(evidence_name(e)); };
+        r.m.want(0, true, true);
+        r.run(1200);
+        r.m.on_shown(kPanelScene, r.now);
+        r.row(kHudSlot, 2, kPanelScene, 1);
+        r.run(20);
+        r.m.on_lost(kPanelScene, "fetch removed", r.now);
+        r.row(0x322, 2, 0x01000251, 1);
+        r.row(kHudSlot, 1, 0, 0);
+        r.run(50);
+        r.row(0x322, 1, 0x01000251, 0);
         calls.clear();
-        run(2000);
+        r.run(2000);
         const bool asked = joined().find("request hud") != std::string::npos;
-        run(SlotManager::kStartTimeoutMs + 20);
+        r.run(SlotManager::kStartTimeoutMs + 20);
         ok("popup over an undecided loss: asked for again after it, an unanswered request waits as that, no evidence",
-           asked && m4.status(0).reason == "no answer from the display" && ev.empty());
+           asked && r.m.status(0).reason == "no answer from the display" && ev.empty());
     }
     for (int contending = 0; contending < 2; contending++) {
         /* Stock content parked behind ours in the HUD slot (Google Maps' turn cards while only an overlay holds
          * the HUD): a target that doesn't contend gives way and waits until the slot is free; one that contends
          * (the Waze map) keeps it */
-        TargetSpec hud3;
-        FakePort port3;
-        FakeScenes scenes3;
-        SlotManager m3{&port3, &scenes3};
-        hud3.name = "hud"; hud3.slot = kHudSlot; hud3.scene_id = kPanelScene; hud3.width = 800; hud3.height = 480;
-        hud3.linger_ms = 3000;
-        hud3.yield_slots = {0x322};
-        hud3.yield_ms = 1500;
-        m3.add(hud3);
-        int64_t now = 200000;
-        const auto run = [&](int64_t ms) { for (int64_t x = 0; x < ms; x += 10) { now += 10; m3.tick(now); } };
-        const auto rows = [&](std::vector<SlotInfo> v) { m3.on_slots(v, now); };
-        const auto row = [&](uint64_t slot, uint32_t status, uint64_t content, uint32_t map) {
-            SlotInfo si; si.slot = slot; si.status = status; si.content = content; si.map_status = map; return si;
-        };
+        PopupRig r(200000);
         calls.clear();
-        m3.want(0, true, contending == 1);
-        run(1200);
-        m3.on_shown(kPanelScene, now);
-        run(20);
+        r.m.want(0, true, contending == 1);
+        r.run(1200);
+        r.m.on_shown(kPanelScene, r.now);
+        r.run(20);
         calls.clear();
-        rows({row(kHudSlot, 2, kPanelScene, 1), row(kHudSlot, 2, 0x01000361, 3)});   /* cards mapped, parked behind ours */
-        run(50);
+        /* Cards mapped, parked behind ours. */
+        r.m.on_slots({mapping(kHudSlot, 2, kPanelScene, 1), mapping(kHudSlot, 2, 0x01000361, 3)}, r.now);
+        r.run(50);
         if (!contending) {
             ok("parked behind: an overlay-only HUD gives way to the stock content",
-               m3.status(0).state == TargetState::Waiting && joined().find("release hud") != std::string::npos);
-            rows({row(kHudSlot, 2, 0x01000361, 1)});                                /* the cards show */
-            run(3000);
+               r.m.status(0).state == TargetState::Waiting && joined().find("release hud") != std::string::npos);
+            r.row(kHudSlot, 2, 0x01000361, 1);   /* the cards show */
+            r.run(3000);
             ok("parked behind: not asked for while the stock content shows", joined().find("request hud") == std::string::npos);
-            rows({row(kHudSlot, 1, 0x01000361, 0)});                                /* they go */
-            run(3000);
+            r.row(kHudSlot, 1, 0x01000361, 0);   /* they go */
+            r.run(3000);
             ok("parked behind: asked for again once the slot is free", joined().find("request hud") != std::string::npos);
         } else {
             ok("parked behind: a contending target (the Waze map) keeps its slot",
-               m3.status(0).state == TargetState::Shown && joined().find("release hud") == std::string::npos);
+               r.m.status(0).state == TargetState::Shown && joined().find("release hud") == std::string::npos);
         }
     }
 

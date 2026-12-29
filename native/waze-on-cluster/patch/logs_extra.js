@@ -30,6 +30,11 @@
  *                          updater: not their tokens, credentials, sources,
  *                          config or backups.
  *
+ *   node logs_extra.js processes <dir>
+ *       processes.txt: the unit's load and memory, and every process with its
+ *       CPU over PROCESSES_MS, memory, app or service and command line, the
+ *       busiest first (processes.js)
+ *
  *   node logs_extra.js snapshot [dir]
  *       as root (waze-on-cluster-logs-fw.service before the logs service
  *       starts, or collect-logs.sh run by root): BMW's records under
@@ -58,6 +63,19 @@
  *                          CONTEXTS crashes, where it crashed: signal,
  *                          kernel stack, executable mappings, crash ids and
  *                          summary (aapdCrashesText)
+ *
+ *   node logs_extra.js kombi-net <dir>
+ *       kombi-net.txt, when Save logs makes the archive: the head unit's link
+ *       to the cluster (KOMBI), whose display service the map needs
+ *       (kombiNet): strongSwan's IPsec associations (ipsec statusall) and
+ *       its journal, the kernel's IPsec counters, the head unit's TCP and UDP
+ *       sockets to it, vsomeipd's journal lines about services coming and
+ *       going, and last a ping of it. Each command only reads, with fixed
+ *       arguments, no shell, and is killed after NET_MS; SPIs, long hex runs
+ *       and hex dumps are left out. Run as root it collects them itself;
+ *       otherwise patchd (root) does, asked on its logs socket within
+ *       KOMBI_MS; what went wrong when it did not answer. The cluster's fault
+ *       codes are not read: that takes diagnostic requests to the cluster.
  *
  *   node logs_extra.js patchd <dir>
  *       patchd-logs.json: patchd's carplay, marker and AVB lines, its DLT
@@ -109,14 +127,29 @@ var SQLITE_MS = 2000;
 var SIN = '/var/opt/public/sin';
 var PATCHD_SOCK = process.env.WOC_PATCH_LOGS_SOCK || '/dev/shm/waze-on-cluster/patch-logs.sock';
 var PATCHD_MS = 3000;
+var KOMBI_MS = Number(process.env.WOC_KOMBI_MS) || 45000;
 var PATCHD_MAX = 8 * 1024 * 1024;
 var INCIDENTS = 2000;
 var SCRUB_MS = Number(process.env.WOC_SCRUB_MS) || 60000;
 var SCRUB_FILE_MAX = 8 * 1024 * 1024;
 var CODING = '/dev/shm/rawcodingdata';
+var PROCESSES_MS = Number(process.env.WOC_PROCESSES_MS) || 3000;
 var KOMBI = require('./coding.js').KOMBI_DIR;
 var CONTEXTS = 3;
 var CONTEXT_MAX = 4 * 1024 * 1024;
+/* The cluster on the car's internal network, and the tools of the head
+ * unit's firmware (BusyBox ping and netstat; strongSwan's stroke, which
+ * its ipsec script runs for statusall). */
+var KOMBI_ADDR = process.env.WOC_KOMBI_ADDR || '160.48.199.96';
+var NET_TOOLS = {
+    ping: process.env.WOC_PING || '/bin/ping',
+    stroke: process.env.WOC_STROKE || '/usr/libexec/ipsec/stroke',
+    netstat: process.env.WOC_NETSTAT || '/bin/netstat',
+    journalctl: process.env.WOC_JOURNALCTL || '/bin/journalctl'
+};
+var NET_MS = Number(process.env.WOC_NET_MS) || 5000;
+var NET_LINES = 60;
+var NET_JOURNAL_MAX = 2 * 1024 * 1024;
 var DUMPS = [SIN + '/crashhandler/coredumps', SIN + '/crashhandler/gpu_hangs', SIN + '/gcd', SIN + '/dlt-cdh', '/var/opt/kerneldump'];
 
 function r(p) { return ROOT + p; }
@@ -231,6 +264,13 @@ function report(dir) {
     ].concat(names.map(function (n) { return ['restart-record-' + n, fileText(path.join(records, n))]; })));
 }
 
+/* ---- processes ------------------------------------------------------------- */
+
+function processesFile(dir) {
+    require('./processes.js').table({ proc: r('/proc'), state: r('/var/opt/mgu-deploy/state.json'), ms: PROCESSES_MS },
+        function (text) { put(dir, 'processes.txt', text); });
+}
+
 /* ---- snapshot -------------------------------------------------------------- */
 
 function codingText() {
@@ -314,6 +354,105 @@ function contextParts(src) {
     return out.join('\n') + (src.more ? '(cut at ' + CONTEXT_MAX + ' bytes)\n' : '');
 }
 
+/* IPsec SPIs (8 or 16 hex digits with _i, _o or _r, or after "SPI"), hex
+ * runs of 16 or more digits and lines holding a hex dump: left out. */
+function hideKeys(text) {
+    return text.split('\n').filter(function (l) { return !/(^|\s)[0-9a-f]+:(\s+[0-9a-f]{2}){4,}/i.test(l); }).join('\n')
+        .replace(/\b[0-9a-f]{8}(?:[0-9a-f]{8})?_[ior]\b\*?/gi, '<spi>')
+        .replace(/\b(SPIs?\b[\s:=]*)(?:0x)?[0-9a-f]{8}(?:[0-9a-f]{8})?\b/gi, '$1<spi>')
+        .replace(/(0x)?[0-9a-f]{16,}/gi, '<hex>');
+}
+
+/* A /proc file, which says it is empty: read until its end, at most CAP. */
+function procText(file) {
+    var fd;
+    try { fd = fs.openSync(file, 'r'); } catch (e) { return '(' + e.code + ')\n'; }
+    try {
+        var b = Buffer.alloc(CAP), n = 0, k;
+        while (n < CAP && (k = fs.readSync(fd, b, n, CAP - n, null)) > 0) n += k;
+        return n ? b.slice(0, n).toString('utf8') : '(empty)\n';
+    } catch (e) {
+        return '(' + (e.code || e.message) + ')\n';
+    } finally { fs.closeSync(fd); }
+}
+
+/* The last n lines of a tool's output that match re, then how it ended. */
+function lastLines(r, re, n) {
+    var lines = r.out.split('\n').filter(function (l) { return re.test(l); });
+    return (lines.length > n ? '(the last ' + n + ' of ' + lines.length + ')\n' : '') +
+        (lines.length ? lines.slice(-n).join('\n') + '\n' : '(none)\n') + r.note;
+}
+
+/* A tool's output (stdout and stderr), killed after ms, at most max bytes
+ * (more: none), to cb({out, note}); note: how it ended when not with exit
+ * 0. Returns the child, so the caller can kill it. */
+function runTool(tool, args, ms, max, cb) {
+    return cp.execFile(tool, args, { cwd: '/', encoding: 'utf8', timeout: ms, killSignal: 'SIGKILL', maxBuffer: max || 4 * CAP },
+        function (err, stdout, stderr) {
+            var out = String(stdout || '') + String(stderr || '');
+            if (!err) return cb({ out: out, note: '' });
+            if (/maxBuffer/.test(err.message)) return cb({ out: '', note: '(' + tool + ': more than ' + (max || 4 * CAP) + ' bytes)\n' });
+            if (typeof err.code === 'number') return cb({ out: out, note: '(exit ' + err.code + ')\n' });
+            if (err.code) return cb({ out: '', note: '(' + tool + ': ' + err.code + ')\n' });
+            if (err.killed) return cb({ out: '', note: '(killed after ' + ms + ' ms)\n' });
+            cb({ out: out, note: '(' + (err.signal || err.message) + ')\n' });
+        });
+}
+
+function toolText(r) {
+    return (r.out || (r.note ? '' : '(no output)\n')) + r.note;
+}
+
+/* kombi-net.txt's text to cb(text): the commands one after another, the
+ * ping last (its packets may make strongSwan set up an association).
+ * Returns abort(), which kills the command under way and ends it with
+ * cb(null). */
+function kombiNet(cb) {
+    var t = NET_TOOLS, at = KOMBI_ADDR, out = [], child = null, over = false;
+    var re = new RegExp('(^|\\s)' + escapeRe(at) + ':');
+    var journal = ['-b', '-q', '-o', 'short-precise', '--no-pager', '-n'];
+    var steps = [
+        ['-- IPsec associations (ipsec statusall; SPIs left out)',
+            function (k) { return runTool(t.stroke, ['statusall'], NET_MS, 0, function (r) { k(hideKeys(toolText(r))); }); }],
+        ['-- strongSwan\'s journal, this boot (the last ' + NET_LINES + ' lines; SPIs left out)',
+            function (k) {
+                return runTool(t.journalctl, journal.concat([String(NET_LINES), '-u', 'strongswan', '-u', 'ipseccontroller']), NET_MS, 0,
+                    function (r) { k(hideKeys(lastLines(r, /\S/, NET_LINES))); });
+            }],
+        ['-- the kernel\'s IPsec counters (/proc/net/xfrm_stat)',
+            function (k) { k(procText(r('/proc/net/xfrm_stat'))); return null; }],
+        ['-- the head unit\'s TCP and UDP sockets to ' + at + ' (netstat -tun)',
+            function (k) { return runTool(t.netstat, ['-tun'], NET_MS, 0, function (r) { k(lastLines(r, re, NET_LINES)); }); }],
+        ['-- vsomeipd\'s journal, this boot: services coming and going (the last ' + NET_LINES + ')',
+            function (k) {
+                return runTool(t.journalctl, journal.concat(['3000', '-u', 'vsomeipd']), NET_MS, NET_JOURNAL_MAX,
+                    function (r) { k(lastLines(r, /availab|offer|subscri/i, NET_LINES)); });
+            }],
+        ['-- ping ' + at + ' (2, at most 2 s)',
+            function (k) { return runTool(t.ping, ['-c', '2', '-w', '2', at], NET_MS, 0, function (r) { k(toolText(r)); }); }],
+    ];
+    function next(i) {
+        if (over) return;
+        if (i === steps.length) { over = true; return cb(out.join('\n')); }
+        out.push(steps[i][0]);
+        var done = false;
+        var started = steps[i][1](function (text) {
+            done = true;
+            child = null;
+            out.push(text);
+            next(i + 1);
+        });
+        if (!done) child = started;   /* a step done at once has started the next one's child */
+    }
+    next(0);
+    return function abort() {
+        if (over) return;
+        over = true;
+        if (child) try { child.kill('SIGKILL'); } catch (e) { /* gone */ }
+        cb(null);
+    };
+}
+
 function snapshot(dir) {
     writeParts(dir, [
         ['restartInfo-recmgr.xml', fileText(r(SIN + '/recmgr/restartInfo.xml'))],
@@ -341,35 +480,54 @@ function snapshotInPlace() {
 
 /* ---- patchd ---------------------------------------------------------------- */
 
-/* patchd's answer to {"cmd":"logs"} on sock within ms, into file:
- * cb(null) once written. */
-function patchdLogs(sock, file, ms, cb) {
+function patchdAnswer(sock, cmd, ms, cb) {
     var buf = '', done = false, c = net.connect(sock);
     function finish(why, obj) {
         if (done) return;
         done = true;
         clearTimeout(timer);
         c.destroy();
-        var text = obj ? JSON.stringify(obj, null, 1) + '\n' : JSON.stringify({ error: why }) + '\n';
-        try { fs.writeFileSync(file, text, { mode: 0o640 }); } catch (e) { return cb(e); }
-        cb(null);
+        cb(why, obj);
     }
     var timer = setTimeout(function () { finish('patchd did not answer in ' + ms + ' ms'); }, ms);
     c.setEncoding('utf8');
-    c.on('connect', function () { c.write(JSON.stringify({ cmd: 'logs' }) + '\n'); });
+    c.on('connect', function () { c.write(JSON.stringify({ cmd: cmd }) + '\n'); });
     c.on('data', function (d) {
         buf += d;
-        if (buf.length > PATCHD_MAX) return finish('answer past ' + PATCHD_MAX + ' bytes');
+        if (buf.length > PATCHD_MAX) return finish((cmd === 'kombi-net' ? "patchd's " : '') + 'answer past ' + PATCHD_MAX + ' bytes');
         var i;
         while ((i = buf.indexOf('\n')) >= 0) {
             var msg = null;
             try { msg = JSON.parse(buf.slice(0, i)); } catch (e) { /* not a message */ }
             buf = buf.slice(i + 1);
-            if (msg && msg.ev === 'logs') return finish(null, msg);
+            if (msg && msg.ev === cmd && (cmd !== 'kombi-net' || typeof msg.text === 'string')) return finish(null, msg);
         }
     });
     c.on('error', function (e) { finish('patchd: ' + (e.code || e.message)); });
     c.on('close', function () { finish('patchd closed without an answer'); });
+}
+
+/* patchd's answer to {"cmd":"logs"} on sock within ms, into file:
+ * cb(null) once written. */
+function patchdLogs(sock, file, ms, cb) {
+    patchdAnswer(sock, 'logs', ms, function (why, obj) {
+        var text = obj ? JSON.stringify(obj, null, 1) + '\n' : JSON.stringify({ error: why }) + '\n';
+        try { fs.writeFileSync(file, text, { mode: 0o640 }); } catch (e) { return cb(e); }
+        cb(null);
+    });
+}
+
+/* kombi-net.txt into dir (kombiNet, above), then cb(): collected here as
+ * root, otherwise asked of patchd on sock within ms. */
+function kombiNetFile(dir, sock, ms, cb) {
+    function write(text) {
+        try { put(dir, 'kombi-net.txt', text); } catch (e) { /* the archive goes on without it */ }
+        cb();
+    }
+    if (process.getuid && process.getuid() === 0) return kombiNet(write);
+    patchdAnswer(sock, 'kombi-net', ms, function (why, obj) {
+        write(obj ? obj.text : '(' + why + ')\n');
+    });
 }
 
 /* ---- incidents --------------------------------------------------------------- */
@@ -532,12 +690,21 @@ Scrubber.prototype.json = function (text) {
 
 function monoMs() { var t = process.hrtime(); return t[0] * 1000 + t[1] / 1e6; }
 
+/* The order files are scrubbed in, so one out of the time budget is the
+ * least needed: by name, the journal keeper's samples last, newest first
+ * (samples.log, .1, .2 ...), as they are the largest. */
+var SAMPLES = /^samples\.log(?:\.(\d+))?$/;
+function scrubOrder(names) {
+    function rank(n) { var m = SAMPLES.exec(n); return m ? 1 + Number(m[1] || 0) : 0; }
+    return names.slice().sort(function (a, b) { return rank(a) - rank(b) || (a < b ? -1 : a > b ? 1 : 0); });
+}
+
 /* Every file in from, scrubbed, into to (see the top). Streams one file at
  * a time across two passes (pass 1 learns VINs, pass 2 scrubs and writes)
  * so peak memory stays bounded to a single file. */
 function scrubDir(from, to, budgetMs) {
     var t0 = monoMs(), left = [], s = new Scrubber(), names = [];
-    try { names = fs.readdirSync(from).sort(); } catch (e) { /* nothing */ }
+    try { names = scrubOrder(fs.readdirSync(from)); } catch (e) { /* nothing */ }
     var status = {};
     try { s.learn(fs.readFileSync(r(CODING), 'latin1')); } catch (e) { /* no coding image */ }
     function read(n) {
@@ -584,16 +751,19 @@ function scrubDir(from, to, budgetMs) {
 if (require.main === module) {
     var cmd = process.argv[2], dir = process.argv[3];
     if (cmd === 'report' && dir) report(dir);
+    else if (cmd === 'processes' && dir) processesFile(dir);
     else if (cmd === 'snapshot' && dir) snapshot(dir);
     else if (cmd === 'snapshot') snapshotInPlace();
+    else if (cmd === 'kombi-net' && dir) kombiNetFile(dir, PATCHD_SOCK, KOMBI_MS, function () {});
     else if (cmd === 'patchd' && dir) patchdLogs(PATCHD_SOCK, path.join(dir, 'patchd-logs.json'), PATCHD_MS, function (e) { if (e) process.exit(1); });
     else if (cmd === 'incidents' && dir) fs.writeFileSync(path.join(dir, 'incidents.txt'), incidentsText(dir, Date.now()), { mode: 0o640 });
     else if (cmd === 'scrub' && dir && process.argv[4]) scrubDir(dir, process.argv[4], SCRUB_MS);
     else {
-        process.stderr.write('usage: logs_extra.js report <dir> | snapshot [dir] | patchd <dir> | incidents <dir> | scrub <from> <to>\n');
+        process.stderr.write('usage: logs_extra.js report <dir> | processes <dir> | snapshot [dir] | kombi-net <dir> | patchd <dir> | incidents <dir> | scrub <from> <to>\n');
         process.exit(2);
     }
 }
 
 module.exports = { scrub: scrub, readSource: readSource, redact: redact, report: report, snapshot: snapshot, CAP: CAP, ROWS: ROWS, ENTRIES: ENTRIES, SQLITE_MS: SQLITE_MS,
-    Scrubber: Scrubber, scrubDir: scrubDir, incidentsText: incidentsText, patchdLogs: patchdLogs, PATCHD_MS: PATCHD_MS };
+    Scrubber: Scrubber, scrubDir: scrubDir, scrubOrder: scrubOrder, incidentsText: incidentsText, patchdLogs: patchdLogs, PATCHD_MS: PATCHD_MS,
+    kombiNet: kombiNet };

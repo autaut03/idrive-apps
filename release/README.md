@@ -28,7 +28,21 @@ version. It writes the version in, moves the CHANGELOG's `## Unreleased`
 lines under `## <version>` (leaving an empty `## Unreleased`), writes each `"requires"` of `"next"` as the version
 that component has after this release, and commits `release: <id>@<version>,
 ...`. A version stamped but not published yet keeps its number at the next
-run. An app's package tree is `package/`; the build names it
+run. No version goes below the highest of its component ever published:
+the greatest of the published catalog's `version` and `highest` of it, its
+tags `<id>@x.y.z` and the target's releases (drafts too), so a deleted
+release or tag leaves the catalog's `highest` and a lost catalog leaves
+the tags. `stamp` steps from that highest when it is above the tree's
+version; a version at or below it without its tag here gets the patch
+after it ("No changes." where its CHANGELOG has nothing new), unless its
+release is there to complete (one the published catalog does not list).
+It reads the published catalog and releases
+only with `MGU_PUBLISH` set (the Release workflow); without it, the tags.
+`publish` refuses a version not above it, except that version itself
+while its release is there to complete (not a draft) and no tag of it
+is here, or while its
+component is as its tag left it (a new folder or repository: the same
+source gives the same bytes). An app's package tree is `package/`; the build names it
 `<id>@<version>` inside the package.
 
 One version has exactly one artifact. Builds run on `git archive HEAD` with
@@ -38,6 +52,18 @@ when both builds match; it skips a version already published with other
 bytes. A tool kit holds what mgu-store's `deploy/hu artifact` packs, byte
 for byte.
 
+**Gated components.** `waze-on-cluster` publishes a new version to GitHub
+only when the component's source commit has a successful commit status
+`release-check/<id>`. `publish` reads it through the GitHub API and refuses
+the version without it. While the check has no result yet, `publish` waits
+for it, up to an hour. The source commit is the last commit that changed
+what the component ships, its packer or what its build compiles in from
+another folder (`release.js` `sourceCommit`; for `waze-on-cluster`, the
+cluster renderer's folder but its `component.json`, notes and tests); the
+release commit, which only writes the version and resolves `"next"`, leaves
+it as it was. Any later change to what the component ships needs the check
+again. A `dir:` target takes any build.
+
 **Catalog.** The release `catalog` holds `catalog.json` (schema 2); each
 version is the release `<id>@<version>`, its artifact the one asset. An
 entry's `artifact.url` is the asset's release download
@@ -45,7 +71,12 @@ entry's `artifact.url` is the asset's release download
 this repository is public, which a car without a GitHub sign-in downloads
 without GitHub's API and its rate limit, and the asset's API URL while it
 is private. `publish` lists the entries it carries over the same way, and
-publishes the catalog when only that changed. An app's `icon` is
+publishes the catalog when only that changed. Each entry lists as
+`highest` the highest version of its component ever published (Versions),
+never lowered; the Store's updater offers a car with a higher version that
+it did not install from this source (a build another repository published
+under the same id, or a local build) the catalog's version (mgu-store's
+`native/mgu-updater/README.md`, "Versions"). An app's `icon` is
 `<id>.png`, an asset of the release `catalog` beside `catalog.json`, with
 its `iconSha256`: the PNG its staged tree's `rhmiData/application.json`
 names on its first entry point (what the car's app list shows), uploaded
@@ -81,7 +112,8 @@ It runs `stamp`, pushes the release commit to `main`, then `publish
 the catalog does not list yet; it tags each new version `<id>@<version>`. **Dry run**
 stamps and builds without pushing or publishing, and lists what it would
 publish. A merge to `main` during a run makes the push fail; run it again.
-It uses the workflow's `GITHUB_TOKEN` (`contents: write`) and publishes
+It uses the workflow's `GITHUB_TOKEN` (`contents: write`, and `statuses:
+read` for the gated components' `release-check/<id>`) and publishes
 whether this repository is private or public
 (`MGU_PUBLISH_VISIBILITY=any`). `.github/workflows/test.yml` runs every
 test on each push to main and builds every component twice from a clean

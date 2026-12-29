@@ -13,6 +13,7 @@
  *   cr.on('target', (name, state, holder, reason, guideDisabled, disabled) => { ... });
  *   cr.on('budget', (capKb, maxKb, reason) => { ... });
  *   cr.on('fps_cap', (fps, app) => { ... });   // another app holds this one's videos (0: released)
+ *   cr.on('quarantine', (reason) => { ... });   // kept off the display until the next ignition cycle ('': connection gone)
  *   cr.on('ready', () => cr.pixels(badge, null, rgba));   // after every (re)connect
  *   cr.connect();
  *   ...
@@ -33,7 +34,10 @@
  *   cr.edit(gauge, '--rotate ^needle$=0,0,-30\n--uniform ^bar$:u_level=0.5');
  *   cr.host('panel', { target: 'map', x: 600, y: 120, w: 720, h: 480 });   // the map under this app's panel layers
  *   cr.host('panel', { target: 'map', x: 600, y: 120, w: 720, h: 480, shown: false, hide: true });   // hidden, not on its own slot
- *   cr.on('host', (target, ev) => { ... });   // ev.into: where target is drawn now ('' : its own slot)
+ *   cr.on('host', (target, ev) => { ... });   // ev.into: where target is drawn now ('' : its own slot); ev.layout: the host's
+ *   cr.host('panel', { target: 'map', x: 0, y: 0, w: 1632, h: 720, layout: 'my_app/wide' });   // the map made as my_app/wide
+ *   cr.host('panel', { target: 'map', x: 600, y: 120, w: 720, h: 480,
+ *       card_x: 960, card_top: 140, card_bottom: 580, card_w: 360 });   // and the map's turn card inside it
  *   cr.on('hosting', (target, ev) => { ... });   // this app's host: ev.state 'live' or 'waiting', ev.reason
  *   cr.close();
  *
@@ -60,7 +64,7 @@ const MESH_T = 0x4d;    /* 'M' */
 const MAX_DIRTY = 16;
 const BACKOFF_MS = [250, 500, 1000, 2000];
 const SET_KEYS = ['klass', 'z', 'x', 'y', 'w', 'h', 'visible', 'exclusive', 'prewarm', 'preload', 'contend',
-    'guide_hold', 'yield', 'others_fps', 'hosted', 'opacity', 'rotate', 'sx', 'sy', 'px', 'py'];
+    'guide_hold', 'yield', 'remember', 'others_fps', 'hosted', 'opacity', 'rotate', 'sx', 'sy', 'px', 'py'];
 const MESH_KEYS = ['projection', 'fov', 'ortho_h', 'near', 'far', 'cx', 'cy', 'cz', 'crx', 'cry', 'crz'];
 /* An effect layer's or mesh part's render state (PROTOCOL.md "Render
  * state"); a part's also takes PART_LOOK_KEYS. */
@@ -204,8 +208,11 @@ class ClusterRender extends EventEmitter {
         this.targets = '';
         this.fpsCap = 0;        /* another app's others_fps holding this one's videos (fps_cap); 0: none */
         this.fpsCapApp = '';
+        this.quarantine = '';   /* why the service keeps this app off the display (quarantine); '': it does not */
         this.hostLayers = false;
         this.hostHide = false;
+        this.hostLayout = false;
+        this.hostCard = false;
         this.layerHosts = new Map();   /* hosts from this app's layers: hosted target -> { into, msg } */
         this.cutouts = new Map();   /* this app's cut-outs: target and id -> message */
     }
@@ -220,9 +227,16 @@ class ClusterRender extends EventEmitter {
         if (this.timer) clearTimeout(this.timer);
         this.timer = null;
         if (this.sock) this.sock.destroy();
+        this._disconnected();
+    }
+
+    _disconnected() {
         this.sock = null;
         this.ready = false;
+        this.connected = false;
+        this.pendingFrames.clear();
         this._releaseFpsCap();
+        this._releaseQuarantine();
     }
 
     _open() {
@@ -246,11 +260,7 @@ class ClusterRender extends EventEmitter {
         sock.on('close', () => {
             if (this.sock !== sock) return;
             const wasReady = this.ready;
-            this.sock = null;
-            this.ready = false;
-            this.connected = false;
-            this.pendingFrames.clear();
-            this._releaseFpsCap();
+            this._disconnected();
             if (wasReady) this.emit('disconnected');
             if (this.closed) return;
             const ms = BACKOFF_MS[Math.min(this.backoff, BACKOFF_MS.length - 1)];
@@ -332,6 +342,8 @@ class ClusterRender extends EventEmitter {
             this.samplers = ev.samplers === 1;   /* takes mipmapped sampling, mirror, wrap_u/v, anisotropy */
             this.hostLayers = ev.host_layers === 1;   /* takes a host from layers (host('panel', ...)) */
             this.hostHide = ev.host_hide === 1;   /* takes a host's hide */
+            this.hostLayout = ev.host_layout === 1;   /* takes a host's layout, and its host events carry it */
+            this.hostCard = ev.host_card === 1;   /* takes a host's card_*, and its host events carry them */
             this.canvases = ev.canvas === 1;   /* takes canvases and layers drawn in them */
             this.curves = ev.curves === 1;   /* takes interp ease_in, ease_out, ease_in_out, smooth */
             this.nodes = ev.nodes === 1;   /* takes pivot parts and parents */
@@ -357,6 +369,9 @@ class ClusterRender extends EventEmitter {
             this.emit('target', ev.target, ev.state, ev.holder, ev.reason, ev.guide_disabled === 1, ev.disabled === 1);
         } else if (ev.ev === 'budget') {
             this.emit('budget', ev.cap_kb_per_s, ev.max_kb_per_s, ev.reason);
+        } else if (ev.ev === 'quarantine') {
+            this.quarantine = ev.reason || 'quarantined';
+            this.emit('quarantine', this.quarantine);
         } else if (ev.ev === 'fps_cap') {
             this.fpsCap = ev.fps || 0;
             this.fpsCapApp = this.fpsCap ? ev.app || '' : '';
@@ -387,6 +402,13 @@ class ClusterRender extends EventEmitter {
         this.emit('fps_cap', 0, '');
     }
 
+    /* The connection gone: the quarantine it told of goes with it. */
+    _releaseQuarantine() {
+        if (!this.quarantine) return;
+        this.quarantine = '';
+        this.emit('quarantine', '');
+    }
+
     _send(obj) {
         if ((obj.ref !== undefined && obj.op !== 'hello' && this._held(obj.ref)) ||
             (obj.op === 'bind' && this._held(obj.asset))) return;
@@ -394,7 +416,7 @@ class ClusterRender extends EventEmitter {
     }
 
     _write(m) {
-        if (!this.sock || !this.connected) return;
+        if (!this.sock || !this.connected || this.quarantine) return;   /* quarantined: the service drops it */
         if (!this.sock.write(m)) this.blocked = true;
     }
 
@@ -496,14 +518,19 @@ class ClusterRender extends EventEmitter {
         });
     }
 
-    _uniformMsg(ref, name, v) {
-        return { op: 'uniform', ref: ref, name: name, v: v.join(' ') };
+    _register(l) {
+        const ref = this.nextRef++;
+        Object.assign(l, { uniforms: {}, parts: new Map(), binds: {}, links: {}, anims: new Map(), nextAnim: 1,
+            edits: new Map(), hosts: new Map() });
+        if (l.msg) l.msg.ref = ref;
+        this.layers.set(ref, l);
+        if (this.sock) this._send(this._layerMsg(ref, l));
+        return ref;
     }
 
     _add(kind, opts) {
         const o = Object.assign({}, opts);
-        const l = { kind: kind, opts: o, uniforms: {}, parts: new Map(), binds: {}, links: {}, anims: new Map(), nextAnim: 1,
-            dirty: [], dirtyBytes: 0, whole: false, have: false, edits: new Map(), hosts: new Map() };
+        const l = { kind: kind, opts: o, dirty: [], dirtyBytes: 0, whole: false, have: false };
         l.atlas = !!o.atlas;   /* a font's own (font()): held as fonts are */
         delete o.atlas;
         if (kind === 'scene' && !(o.file && [].concat(o.sha256 || []).length === (o.res || []).length + 1)) return 0;
@@ -536,14 +563,11 @@ class ClusterRender extends EventEmitter {
             l.ih = o.h;
         }
         if (l.bpp) l.image = Buffer.alloc(l.bytes || l.iw * l.ih * l.bpp);
-        const ref = this.nextRef++;
-        this.layers.set(ref, l);
-        if (this.sock) this._send(this._layerMsg(ref, l));
-        return ref;
+        return this._register(l);
     }
 
     /* opts: target, klass, z, x, y, w, h, visible, exclusive, prewarm,
-     * preload, contend, guide_hold, yield, others_fps, hosted (a producer's
+     * preload, contend, guide_hold, yield, remember, others_fps, hosted (a producer's
      * layer placed by a host of that target), opacity, rotate, sx, sy, px, py, then per kind (see
      * PROTOCOL.md); an image's iw and ih default to its w and h; an
      * effect's time: true takes u_time from the renderer's clock, and its
@@ -599,16 +623,10 @@ class ClusterRender extends EventEmitter {
         const a = this.layers.get(asset);
         if (!a || !opts || a.kind !== 'asset' || a.opts.format !== 'r8' || a.opts.cube || !(opts.line > 0) ||
             !opts.glyphs) return 0;
-        const ref = this.nextRef;
-        const l = { kind: 'font', opts: { target: a.opts.target, font: asset }, uniforms: {}, parts: new Map(),
-            binds: {}, links: {}, anims: new Map(), nextAnim: 1, edits: new Map(), hosts: new Map() };
-        l.msg = { op: 'font', ref: ref, asset: asset, line: opts.line, glyphs: opts.glyphs };
-        if (opts.sdf) l.msg.sdf = opts.sdf;
-        if (opts.kerning) l.msg.kerning = opts.kerning;
-        this.nextRef++;
-        this.layers.set(ref, l);
-        this._send(l.msg);
-        return ref;
+        const msg = { op: 'font', asset: asset, line: opts.line, glyphs: opts.glyphs };
+        if (opts.sdf) msg.sdf = opts.sdf;
+        if (opts.kerning) msg.kerning = opts.kerning;
+        return this._register({ kind: 'font', opts: { target: a.opts.target, font: asset }, msg: msg });
     }
 
     /* font({ target, w, h, pixels, line, glyphs, kerning, sdf }): a font
@@ -646,11 +664,7 @@ class ClusterRender extends EventEmitter {
         const text = o.text === undefined ? '' : String(o.text);
         if (!stringOk(text)) return 0;
         delete o.text;
-        const ref = this.nextRef++;
-        this.layers.set(ref, { kind: 'text', opts: o, text: text, uniforms: {}, parts: new Map(), binds: {}, links: {},
-            anims: new Map(), nextAnim: 1, edits: new Map(), hosts: new Map() });
-        this._send(this._layerMsg(ref, this.layers.get(ref)));
-        return ref;
+        return this._register({ kind: 'text', opts: o, text: text });
     }
 
     /* The text layer's string; false, nothing sent, for a layer that is not
@@ -694,7 +708,14 @@ class ClusterRender extends EventEmitter {
      * src_y, src_w, src_h (in the hosted target's pixels; sent, all four,
      * when src_w and src_h are set, else all of it), shown; edge_top,
      * edge_bottom, edge_fade, edge_dim, edge_blur (the edge drawn on the
-     * hosted picture; sent, all five, when edge_top or edge_bottom is set).
+     * hosted picture; sent, all five, when edge_top or edge_bottom is set);
+     * layout (<owner>/<name>, the picture the host wants in the rect: the
+     * hosted producer reads it from the host event; a service whose hello
+     * has no host_layout 1 ignores it); card_x, card_top, card_w,
+     * card_bottom (the place for the hosted producer's turn card in the
+     * scene's target: its centre, the upper edge at the top, its largest
+     * width and, optional, the lower edge at the bottom; sent when card_w is
+     * set; a service whose hello has no host_card 1 ignores them).
      * Kept by target and sent again after a reconnect, until the service
      * refuses it or the scene is replaced; false, nothing sent, for a scene
      * without layers or a host of its own target.
@@ -763,6 +784,7 @@ class ClusterRender extends EventEmitter {
         m.shown = flag(opts.shown !== false);
         /* with shown false, hidden while into is on screen, not shown on the target's own slot */
         if (opts.hide) m.hide = 1;
+        if (opts.layout) m.layout = opts.layout;
         /* the part: all four with src_w and src_h, else none (all of it), as the C++ client */
         if (opts.src_w && opts.src_h) {
             m.src_x = opts.src_x || 0;
@@ -772,11 +794,16 @@ class ClusterRender extends EventEmitter {
         }
         if (opts.edge_top || opts.edge_bottom)
             ['edge_top', 'edge_bottom', 'edge_fade', 'edge_dim', 'edge_blur'].forEach((k) => { m[k] = opts[k] || 0; });
+        if (opts.card_w) {
+            ['card_x', 'card_top', 'card_w'].forEach((k) => { m[k] = opts[k] || 0; });
+            if (opts.card_bottom) m.card_bottom = opts.card_bottom;
+        }
         return m;
     }
 
-    /* Another file for a scene, in place (opts as scene()'s, the target
-     * kept): its kept edits go. */
+    /* Another file for a scene (opts as scene()'s, on the same target):
+     * its kept edits go, and the target leaves its slot until the
+     * display has the new one. */
     replace(ref, opts) {
         const l = this.layers.get(ref);
         if (!l || l.kind !== 'scene' || !opts.file ||
@@ -824,7 +851,7 @@ class ClusterRender extends EventEmitter {
         const l = this.layers.get(ref);
         const o = opts || {};
         if (!l || !values.length) return;
-        const m = this._uniformMsg(ref, name, values);
+        const m = { op: 'uniform', ref: ref, name: name, v: values.join(' ') };
         if (o.type) {
             const w = UNIFORM_WIDTH[o.type];
             if ((l.kind !== 'effect' && l.kind !== 'mesh') || !w || values.length > 1024 || values.length % w) return;
@@ -846,15 +873,9 @@ class ClusterRender extends EventEmitter {
         const width = { float: 1, vec2: 2, vec3: 3, vec4: 4 }[opts.type || 'float'];
         const v = [].concat(opts.v === undefined ? new Array(width || 0).fill(0) : opts.v);
         if (!width || v.length !== width || !v.every((x) => typeof x === 'number' && isFinite(x))) return 0;
-        const ref = this.nextRef;
-        const l = { kind: 'value', opts: { target: opts.target, type: opts.type || 'float' }, width: width,
-            uniforms: {}, parts: new Map(), binds: {}, links: {}, anims: new Map(), nextAnim: 1, edits: new Map(),
-            hosts: new Map() };
-        l.msg = { op: 'value', ref: ref, target: opts.target, type: l.opts.type, v: v.join(' ') };
-        this.nextRef++;
-        this.layers.set(ref, l);
-        this._send(l.msg);
-        return ref;
+        const o = { target: opts.target, type: opts.type || 'float' };
+        const msg = { op: 'value', target: o.target, type: o.type, v: v.join(' ') };
+        return this._register({ kind: 'value', opts: o, width: width, msg: msg });
     }
 
     setValue(ref, v) {
@@ -934,7 +955,10 @@ class ClusterRender extends EventEmitter {
             !per(g.colors, 4) || !(g.indices.length >= 1 && g.indices.length <= 196605)) {
             return false;
         }
-        for (let i = 0; i < g.indices.length; i++) if (!(g.indices[i] < v)) return false;
+        for (let i = 0; i < g.indices.length; i++) {
+            const index = g.indices[i];
+            if (!Number.isInteger(index) || index < 0 || index >= v) return false;
+        }
         p.geometry = meshMessage(ref, part, g);
         if (!this._held(ref)) this._write(p.geometry);
         return true;

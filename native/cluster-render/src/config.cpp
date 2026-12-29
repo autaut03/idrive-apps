@@ -66,6 +66,8 @@ bool Config::set(const std::string &key, const std::string &value, bool append, 
         }
         it = values_.emplace(key, std::string()).first;
     }
+    if (on_set)
+        on_set(key);
     if (!append) {
         it->second = value;
         return true;
@@ -146,7 +148,7 @@ bool Config::has(const char *key) const
 
 bool Config::size(const char *key, unsigned *w, unsigned *h) const
 {
-    return std::sscanf(str(key).c_str(), "%u x %u", w, h) == 2 || std::sscanf(str(key).c_str(), "%ux%u", w, h) == 2;
+    return std::sscanf(str(key).c_str(), "%u x %u", w, h) == 2;
 }
 
 }  // namespace cld

@@ -27,7 +27,9 @@ jobs:
   #                            its image)
   #   native/waze-on-cluster/  its jobs
   #   apps/<id>/               the app's tests
-  #   native/<id>/test/        tests only: the tool's artifact leaves out test/
+  #   native/<id>/test/, native/<id>/<folder>/test/
+  #                            tests only: the tool's artifact leaves out every
+  #                            test/ folder
   #   native/<id>/*.md, README.md, CONTRIBUTING.md, AGENTS.md, CLAUDE.md,
   #   LICENSE, LICENSES/
   #                            nothing (a nested
@@ -70,9 +72,9 @@ jobs:
               fi
               case $f in
               README.md|CONTRIBUTING.md|AGENTS.md|CLAUDE.md|LICENSE|LICENSES/*) ;;
-              native/cluster-render/test/*) cr=true woc=true ;;
+              native/cluster-render/test/*|native/cluster-render/*/test/*) cr=true woc=true ;;
               native/cluster-render/*) cr=true woc=true ids="$ids native/cluster-render native/waze-on-cluster" ;;
-              native/waze-on-cluster/test/*) woc=true ;;
+              native/waze-on-cluster/test/*|native/waze-on-cluster/*/test/*) woc=true ;;
               native/waze-on-cluster/*) woc=true ids="$ids native/waze-on-cluster" ;;
               native/*/test/*) ;;
               native/*/*) f=${f#native/} ids="$ids native/${f%%/*}" ;;
@@ -152,6 +154,20 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22.12.0
+      # Only host compilers and Cargo dependencies share a cache.
+      # The two independent release builds never read it.
+      - if: needs.changes.outputs.waze-on-cluster == 'true'
+        run: sudo apt-get update && sudo apt-get install -y ccache
+      - if: needs.changes.outputs.waze-on-cluster == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/ccache
+            ~/.cargo/registry
+            native/waze-on-cluster/build/cargo/host
+          key: woc-host-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/waze-on-cluster/daemon/Cargo.lock', 'native/waze-on-cluster/daemon/rust-toolchain.toml') }}-${{ github.sha }}
+          restore-keys: |
+            woc-host-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('native/waze-on-cluster/daemon/Cargo.lock', 'native/waze-on-cluster/daemon/rust-toolchain.toml') }}-
       # the daemons' toolchain, the one daemon/rust-toolchain.toml pins
       # (rustup is preinstalled on the runner); make target builds them in
       # Docker in the release jobs
@@ -162,6 +178,7 @@ jobs:
         run: make -C native/waze-on-cluster test
       - run: node apps/robertn_waze_cluster/tools/test_control.js
       - run: node apps/robertn_waze_cluster/tools/test_page.js
+      - run: WOC_PAGE_HMI=ID8 node apps/robertn_waze_cluster/tools/test_page.js
       - run: node apps/robertn_waze_cluster/tools/test_profiles.js
       - run: node apps/robertn_waze_cluster/tools/test_i18n.js
 
@@ -195,6 +212,7 @@ jobs:
         uses: ./.github/actions/release-build
         with:
           components: ${{ needs.changes.outputs.components }}
+      - run: node release/test/publish_test.js
       - run: node release/test/release_test.js
       # against the merge commit's base: versions stay as the base has them;
       # a changed component's CHANGELOG says what changed under ## Unreleased

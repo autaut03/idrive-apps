@@ -875,7 +875,7 @@ public:
      * over a scene file"): a camera and passes of its own, which never clear,
      * at render orders from *order up, one a pass; null order: from one past
      * the file's highest. Its flush() flushes this scene, edits included. It
-     * borrows the scene: it goes after this FileScene, never before. Null
+     * borrows the scene, so destroy the Graph before this FileScene. Null
      * with *err where the backend draws nothing over a file. */
     virtual std::unique_ptr<Graph> layers(const int32_t *, std::string *err)
     {

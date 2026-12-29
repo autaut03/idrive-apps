@@ -29,9 +29,20 @@ const inmem = require('../inmem.js');
 const recovery = require('../recovery.js');
 
 const CARPLAY_BIN = process.env.CARPLAY_BIN || '';
+const CINEMO_CP_LIB = process.env.CINEMO_CP_LIB || '';
 const tests = [];
-function test(name, fn, needsBin) { tests.push({ name, fn, needsBin }); }
+function test(name, fn, needsBin, needsCinemo) { tests.push({ name, fn, needsBin, needsCinemo }); }
 const P = inmem.paths('carplay');
+
+/* carplay_patch.js run on args: {status, stdout, stderr}. */
+const fast = require('./fast_cli.js');
+if (process.env.WOC_SCANS) fast.install(true);
+function patcher(args) {
+    const argv = [path.join(__dirname, '..', 'carplay_patch.js')].concat(args);
+    if (!process.env.WOC_SCANS) return cp.spawnSync(process.execPath, argv, { encoding: 'utf8' });
+    const r = fast.run(argv);
+    return { status: r.code, stdout: r.stdout, stderr: r.stderr };
+}
 
 function plan(args) {
     return new Promise((res, rej) => inmem.makePlan('carplay', ['--panel', 'high'].concat(args || []), 60000, (e, r) => e ? rej(e) : res(r)));
@@ -45,20 +56,42 @@ test('a plan of the stock build: the record on trial, the overlay reads patched,
     assert.strictEqual(rec.enabled, true);
     assert.strictEqual(rec.trial, true, 'a first patch is on trial');
     assert.strictEqual(inmem.kind('carplay'), 'unproven');
-    assert.deepStrictEqual(rec.edits, ['variant', 'selfstart', 'res-mm', 'res-px', 'res-safe1', 'res-safe2', 'mapurl-1', 'mapurl-2', 'showui-1', 'showui-2']);
+    assert.deepStrictEqual(rec.edits, ['variant', 'selfstart', 'res-mm', 'res-px', 'res-safe1', 'res-safe2', 'mapurl-1', 'mapurl-2', 'showui-1', 'showui-2', 'fps-1']);
     const text = fs.readFileSync(P.plan, 'utf8');
-    assert(/^wocplan 1\nbuild-id 5de62156575d737391ea42254e778a97dbbb51f8\n/.test(text) && /\nend 11\n$/.test(text));
+    assert(/^wocplan 1\nbuild-id 5de62156575d737391ea42254e778a97dbbb51f8\n/.test(text) && /\nend 12\n$/.test(text));
     assert(text.indexOf('edit variant 2ba4f0 ecf2f7ff bcf2f7ff\n') > 0, 'Edit 1 at its PATCH.md site');
-    const o = cp.execFileSync(process.execPath, [path.join(__dirname, '..', 'carplay_patch.js'), 'overlay', '--target', T, '--plan', P.plan], { encoding: 'utf8' });
-    assert(/^variant:\s+PATCHED -> IC_HIGH/m.test(o) && /^selfstart:\s+SELF-START/m.test(o) && /^showui:\s+PATCHED/m.test(o) && /^overlay:\s+ok$/m.test(o), o);
+    assert(text.indexOf('edit fps-1 207a24 e8776bffff8b00 b81e0000006690\n') > 0, 'Edit 7 at its PATCH.md site');
+    const o = patcher(['overlay', '--target', T, '--plan', P.plan]).stdout;
+    assert(/^variant:\s+PATCHED -> IC_HIGH/m.test(o) && /^selfstart:\s+SELF-START/m.test(o) && /^showui:\s+PATCHED/m.test(o) && /^fps:\s+PATCHED/m.test(o) && /^overlay:\s+ok$/m.test(o), o);
 }, true);
+
+test('with Cinemo\'s CarPlay library located (CINEMO_CP_LIB): the plan carries the cp-view and cp-layouts lines, its record v 5, which this release reads', async () => {
+    fs.copyFileSync(CARPLAY_BIN, T);
+    process.env.WOC_CINEMO_CP = CINEMO_CP_LIB;
+    try {
+        const rec = await plan();
+        assert.strictEqual(rec.v, 5, 'a plan with the line: record v 5');
+        assert.strictEqual(inmem.readRecord('carplay').v, 5);
+        const p = inmem.parsePlan(fs.readFileSync(P.plan, 'utf8'));
+        assert(!p.err && p.view && p.layouts && p.layouts.build === '7eaabb0fd9fdb8450394dea0a9367f46a2de9c59' && p.layouts.catalogue === '/var/opt/waze-on-cluster/layouts' &&
+            p.layouts.run === '/run/waze-on-cluster/layouts' && p.layouts.view === '/run/waze-on-cluster/view.sock', JSON.stringify(p));
+        const o = patcher(['overlay', '--target', T, '--plan', P.plan]).stdout;
+        assert(/^overlay:\s+ok$/m.test(o), o);
+        const r2 = await plan(['--res', '1280x480']);
+        assert.strictEqual(r2.v, 4, 'another size: the cp-view line alone, record v 4');
+        assert(!/\ncp-layouts /.test(fs.readFileSync(P.plan, 'utf8')) && /\ncp-view /.test(fs.readFileSync(P.plan, 'utf8')));
+    } finally {
+        delete process.env.WOC_CINEMO_CP;
+    }
+    await plan();
+}, true, true);
 
 test('the plan of a patched file is refused; a changed file or plan is no longer described', async () => {
     const rec = inmem.readRecord('carplay');
     const buf = fs.readFileSync(T);
     buf[0x2ba4f0] = 0xbc;
     fs.writeFileSync(T + '.patched', buf);
-    const r = cp.spawnSync(process.execPath, [path.join(__dirname, '..', 'carplay_patch.js'), 'plan', '--target', T + '.patched', '--panel', 'high', '--out', path.join(dir, 'x.plan')], { encoding: 'utf8' });
+    const r = patcher(['plan', '--target', T + '.patched', '--panel', 'high', '--out', path.join(dir, 'x.plan')]);
     assert.notStrictEqual(r.status, 0);
     assert(/pristine build/.test(r.stderr), r.stderr);
     const t = new Date(Date.now() - 5000);
@@ -108,11 +141,19 @@ test('arm: the plan, the result file and the env (the unit\'s preload first); ag
     assert.deepStrictEqual(a, { armed: true });
     const env = fs.readFileSync(P.env, 'utf8');
     assert.strictEqual(env, 'LD_PRELOAD=/usr/lib/libschedconfig.so.1 ' + process.env.WOC_PRELOAD_LIB + '\nWOC_PATCH_PLAN=' + P.runPlan + '\nWOC_PATCH_RESULT=' + P.result +
-        '\nWOC_PATCH_ID=' + inmem.patchId(inmem.readRecord('carplay')) + '\n');
+        '\nWOC_PATCH_ID=' + inmem.patchId(inmem.readRecord('carplay')) + '\nWOC_GUIDANCE_SOCKET=/run/waze-on-cluster/guidance.sock' +
+        '\nWOC_GUIDANCE_HOOK=cinemo\n');
     assert(fs.readFileSync(P.runPlan).equals(fs.readFileSync(P.plan)));
     assert.strictEqual(fs.readFileSync(P.result, 'utf8'), '');
     fs.writeFileSync(P.result, '{"v":1,"pid":7,"applied":true}\n');
     assert.strictEqual(inmem.arm('carplay', { preload: '/usr/lib/libschedconfig.so.1', user: 'cia_13002' }).already, true);
+    assert.strictEqual(inmem.result('carplay').pid, 7, 'a run\'s result is kept');
+    /* an env an earlier release wrote, without the guidance hook: armed
+     * again, its run's result kept */
+    fs.writeFileSync(P.env, env.replace(/WOC_GUIDANCE_[^\n]*\n/g, ''));
+    assert.strictEqual(inmem.armed('carplay'), false);
+    assert.deepStrictEqual(inmem.arm('carplay', { preload: '/usr/lib/libschedconfig.so.1', user: 'cia_13002' }), { armed: true });
+    assert.strictEqual(fs.readFileSync(P.env, 'utf8'), env);
     assert.strictEqual(inmem.result('carplay').pid, 7, 'a run\'s result is kept');
     assert(inmem.disarm('carplay') && !fs.existsSync(P.env) && !fs.existsSync(P.runPlan));
     assert.strictEqual(inmem.armed('carplay'), false);
@@ -152,11 +193,8 @@ test('the memory check reads the plan\'s sites at the base of the target\'s mapp
 }, true);
 
 function rec(bootId, extra) {
-    const logs = [];
-    const r = new recovery.Recovery(Object.assign({ target: recovery.TARGETS.carplay, bootId: bootId, log: (l) => logs.push(l),
+    return new recovery.Recovery(Object.assign({ target: recovery.TARGETS.carplay, bootId: bootId, log: () => {},
         arm: () => inmem.arm('carplay', { preload: '', user: 'cia_13002' }), repairModes: (cb) => cb(null, 0) }, extra || {}));
-    r.logs = logs;
-    return r;
 }
 function decide(r) { return new Promise((res) => r._decide(res)); }
 function state() { return JSON.parse(fs.readFileSync(process.env.WOC_RECOVERY_STATE, 'utf8')); }
@@ -328,10 +366,64 @@ test('the boot step leaves a file holding our earlier patch and another change a
     try { fs.unlinkSync(T + '.woc-orig'); fs.unlinkSync(T + '.woc-orig.json'); fs.unlinkSync(T + '.woc-patch.json'); } catch (e) {}
 }, true);
 
+test('late iDrive 8 coding on every boot: the same alternate-display plan is turned off after three failures', async () => {
+    const main = process.env.WOC_MAINAPP21;
+    process.env.WOC_MAINAPP21 = dir;
+    try {
+        hu.coding(9);
+        fs.writeFileSync(T, require('./synthetic_carplay_conf.js').build({ alternate: true }).buf);
+        const first = await plan();
+        assert.deepStrictEqual(first.edits, ['alternate']);
+        fs.writeFileSync(process.env.WOC_RECOVERY_STATE, '{}');
+        assert.strictEqual((await decide(rec('start'))).action, 'armed');
+        for (let n = 1; n <= 3; n++) {
+            const st = state();
+            st.arm.crashes = 1;
+            fs.writeFileSync(process.env.WOC_RECOVERY_STATE, JSON.stringify(st));
+            hu.coding(null);
+            assert(await new Promise(resolve => recovery.codingMoved('carplay', resolve)));
+            assert(!inmem.armed('carplay'));
+            hu.coding(9);
+            assert(await new Promise(resolve => recovery.retryPlan('carplay', resolve)));
+            assert.strictEqual(inmem.current('carplay').planSha256, first.planSha256);
+            const result = await decide(rec('late-' + n));
+            assert.strictEqual(result.fails, n);
+            assert.strictEqual(result.action, n === 3 ? 'restored' : 'armed');
+        }
+        assert.strictEqual(inmem.readRecord('carplay').by, 'recovery');
+        assert(!inmem.armed('carplay'));
+    } finally {
+        if (main === undefined) delete process.env.WOC_MAINAPP21;
+        else process.env.WOC_MAINAPP21 = main;
+        hu.coding(7);
+    }
+});
+
+test('an aa-layouts line: read with its numbers, once; malformed ones refuse the plan; records v 6 and v 7 read', async () => {
+    const head = 'wocplan 1\nbuild-id 01\nedit e 10 00 01\n', nums = Array(inmem.AA_LAYOUTS_NUMS).fill('1f').join(' ');
+    const line = 'aa-layouts /var/opt/l /run/l /run/v.sock 523deb44 ' + nums + '\n';
+    const p = inmem.parsePlan(head + line + 'end 1\n');
+    assert(!p.err && p.aaLayouts && p.aaLayouts.run === '/run/l' && p.aaLayouts.build === '523deb44' && p.aaLayouts.nums.length === 29 && p.aaLayouts.nums[0] === 31, JSON.stringify(p));
+    assert.strictEqual(inmem.parsePlan(head + 'end 1\n').aaLayouts, null);
+    /* releases 0.18.0 to 0.21.0: one stream */
+    assert.strictEqual(inmem.parsePlan(head + line.replace(' 1f 1f 1f\n', '\n') + 'end 1\n').aaLayouts.nums.length, 26);
+    [line.replace(' 1f\n', '\n'), line.replace('/run/l ', 'run/l '), line.replace('523deb44', '523XX'), line + line].forEach((l) => {
+        assert(inmem.parsePlan(head + l + 'end 1\n').err, l);
+    });
+    const r = inmem.paths('aapd').record;
+    fs.mkdirSync(path.dirname(r), { recursive: true });
+    [6, 7].forEach((v) => {
+        fs.writeFileSync(r, JSON.stringify({ v: v, enabled: true }));
+        assert.strictEqual(inmem.readRecord('aapd').v, v);
+    });
+    fs.unlinkSync(r);
+});
+
 (async () => {
     let failed = 0, n = 0;
     for (const t of tests) {
         if (t.needsBin && !CARPLAY_BIN) { console.log('ok   ' + t.name + '\n     (skipped: CARPLAY_BIN not set)'); continue; }
+        if (t.needsCinemo && !fs.existsSync(CINEMO_CP_LIB)) { console.log('ok   ' + t.name + '\n     (skipped: set CINEMO_CP_LIB to carplay 22.28.3\'s libNmeCarPlay.so)'); continue; }
         n++;
         try { await t.fn(); console.log('ok   ' + t.name); } catch (e) { failed++; console.log('FAIL ' + t.name + '\n     ' + (e.stack || e).toString().split('\n').slice(0, 4).join('\n     ')); }
     }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Robert Nisipeanu
 /* Host test (Linux: the control socket's accept4) for the service on a head
- * unit that refuses it (refused.h). */
+ * unit that refuses it (refused.h), and how it tells iDrive 8 from iDrive 7. */
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +11,7 @@
 #include <sstream>
 #include <string>
 #include <cerrno>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -58,6 +59,45 @@ static std::string hear(int fd)
     return in;
 }
 
+static void control_lines()
+{
+    struct Owner : Control::Handler {
+        int commands = 0;
+        void on_command(const std::map<std::string, std::string> &) override { commands++; }
+        void on_owner_connected() override {}
+    };
+    const std::string cmd = R"({"cmd":"hud","hud_width_pct":"50"})";
+    std::string limit = cmd;
+    limit.resize(4096, ' ');
+    for (bool newline : {true, false}) {
+        std::string err;
+        Owner owner;
+        Control control(&owner);
+        if (!control.listen(sock, 0600, "", &err)) {
+            ok("control listens", false, err);
+            return;
+        }
+        const int fd = connect_to();
+        pollfd listener{control.listen_fd(), POLLIN, 0};
+        if (poll(&listener, 1, 1000) > 0)
+            control.on_listen_readable();
+        const auto send_lines = [&](const std::string &bytes) {
+            if (send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL) != (ssize_t)bytes.size())
+                return false;
+            pollfd p{control.owner_fd(), POLLIN, 0};
+            while (control.owner_fd() >= 0 && poll(&p, 1, 0) > 0)
+                control.on_owner_readable();
+            return true;
+        };
+        ok("a 4096-byte command and its neighbour both run",
+           send_lines(limit + "\n" + cmd + "\n") && owner.commands == 2 && control.owner_fd() >= 0);
+        ok("a partial command at the limit waits", send_lines(limit) && owner.commands == 2 && control.owner_fd() >= 0);
+        ok(newline ? "4097 bytes with newline: dropped before dispatch" : "4097 bytes without newline: dropped",
+           send_lines(newline ? " \n" : " ") && owner.commands == 2 && control.owner_fd() < 0);
+        close(fd);
+    }
+}
+
 int main()
 {
     char tmpl[] = "/tmp/woc-refused-XXXXXX";
@@ -75,20 +115,33 @@ int main()
     std::snprintf(raddr.sun_path, sizeof raddr.sun_path, "%s", render.c_str());
     const bool listening = bind(rfd, (struct sockaddr *)&raddr, sizeof raddr) == 0 && listen(rfd, 4) == 0;
     const pid_t pid = fork();
+    if (pid < 0) {
+        std::perror("fork");
+        close(rfd);
+        unlink(render.c_str());
+        rmdir(dir.c_str());
+        return 1;
+    }
     if (pid == 0) {
         cld::Config cfg;
         cfg.define("fifo_path", "");
         cfg.define("log_file", "");
         cfg.define("log_file_kb", "512");
+        cfg.define("render_socket", "");
+        cfg.define("hud", "0");
         std::string err;
-        cfg.set_pair(("fifo_path=" + dir + "/alt.h264").c_str(), &err);
-        cfg.set_pair(("socket_path=" + sock).c_str(), &err);
-        cfg.set_pair("socket_group=", &err);
-        cfg.set_pair(("render_socket=" + render).c_str(), &err);
-        cfg.set_pair("hud=1", &err);
+        if (!cfg.set_pair("fifo_path=" + dir + "/alt.h264", &err) ||
+            !cfg.set_pair("socket_path=" + sock, &err) ||
+            !cfg.set_pair("socket_group=", &err) ||
+            !cfg.set_pair("render_socket=" + render, &err) ||
+            !cfg.set_pair("hud=1", &err)) {
+            std::fprintf(stderr, "config: %s\n", err.c_str());
+            _exit(1);
+        }
         _exit(serve_refused(cfg, why));
     }
 
+    signal(SIGPIPE, SIG_IGN);
     const int owner = connect_to();
     const std::string first = hear(owner);
     std::map<std::string, std::string> st;
@@ -116,10 +169,32 @@ int main()
        listening && accept(rfd, nullptr, nullptr) < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
     close(rfd);
     int code = -1;
-    ok("still up", waitpid(pid, &code, WNOHANG) == 0);
-    kill(pid, SIGTERM);
-    ok("a SIGTERM ends it with 0", waitpid(pid, &code, 0) == pid && WIFEXITED(code) && WEXITSTATUS(code) == 0);
-    if (std::system(("rm -rf '" + dir + "'").c_str()) != 0)
+    pid_t waited;
+    do {
+        waited = waitpid(pid, &code, WNOHANG);
+    } while (waited < 0 && errno == EINTR);
+    ok("still up", waited == 0);
+    if (waited == 0) {
+        ok("a SIGTERM ends it with 0", kill(pid, SIGTERM) == 0 && waitpid(pid, &code, 0) == pid &&
+           WIFEXITED(code) && WEXITSTATUS(code) == 0);
+    }
+
+    ok("the generation: 8 with MainApp-21's folder, 7 without it or with a file there",
+       head_unit_generation(dir) == 8 && head_unit_generation(dir + "/none") == 7 && head_unit_generation(dir + "/status.json") == 7);
+    control_lines();
+    long v = 0;
+    ok("HUD numbers include zero, sizes and signed offsets",
+       parse_flat_json("{\"cmd\":\"hud\",\"hud_width_pct\":50\t,\"hud_x\":\"-800\",\"hud_y\":0\r}", &st) &&
+           parse_control_integer(st["hud_y"], &v) && v == 0 && parse_control_integer(st["hud_x"], &v) && v == -800 &&
+           parse_control_integer(st["hud_width_pct"], &v) && v == 50);
+    ok("bad HUD numbers leave the setting alone",
+       !parse_control_integer("", &v) && !parse_control_integer("oops", &v) && !parse_control_integer("50oops", &v) &&
+           !parse_control_integer("1.5", &v) && !parse_control_integer(" 4", &v) &&
+           !parse_control_integer(std::string("20\0x", 4), &v) && !parse_control_integer(std::string(80, '9'), &v) && v == 50);
+    unlink(render.c_str());
+    unlink(sock.c_str());
+    unlink((dir + "/status.json").c_str());
+    if (rmdir(dir.c_str()) != 0)
         std::printf("     could not remove %s\n", dir.c_str());
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;

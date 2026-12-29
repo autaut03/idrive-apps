@@ -14,7 +14,6 @@
  */
 var fs = require('fs');
 var path = require('path');
-var cp = require('child_process');
 
 var BASE = 0x1000;
 
@@ -22,7 +21,7 @@ var BASE = 0x1000;
 function stop(proc) {
     var pids = [];
     try { pids = fs.readdirSync(proc).filter(function (n) { return /^\d+$/.test(n); }); } catch (e) {}
-    pids.forEach(function (p) { cp.execFileSync('rm', ['-rf', path.join(proc, p)]); });
+    pids.forEach(function (p) { fs.rmSync(path.join(proc, p), { recursive: true, force: true }); });
 }
 
 /* The bytes at the process's addresses: buf's loaded segments at their
