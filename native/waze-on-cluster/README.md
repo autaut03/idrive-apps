@@ -56,22 +56,20 @@ a video pipeline:
    [cluster-render](../cluster-render), as a video layer (`src/map_feed.*`)
    on its `map` target, and on `hud` when the map is shown there.
 
+### CarPlay multitouch
+
+The app's CarPlay section (iDrive 7) has a **Multitouch** setting, on by
+default, that lets CarPlay apps take two fingers, so maps pinch to zoom.
+It works with or without the cluster map, on carplay 22.28.3 only
+(SHA-256 `ddb33e33…3e50`); on another build the setting reads unavailable
+and CarPlay keeps its factory touch. A change takes effect when CarPlay
+next starts: the app restarts CarPlay when the restart guard allows it,
+and otherwise shows the change as pending a head-unit restart. If
+CarPlay crashes with multitouch on, the setting is suspended and CarPlay
+starts again with factory touch; turn it on in the app to try again
+(PATCH.md "CarPlay multitouch").
+
 ### Install and remove
-
-#### CarPlay multitouch
-
-The app's CarPlay section has a **Multitouch** setting. It defaults to on for
-the verified factory CarPlay binary, whose SHA-256 is
-`ddb33e33161387c6479c391684b3d019b0de54ecfcee8d6877eca94aa62f3e50`.
-The preference applies to the head unit. Changing it takes effect when
-CarPlay next starts. The app restarts CarPlay when the restart guard permits
-it and shows the pending change when the vehicle needs a restart.
-
-The CarPlay startup helper verifies the binary and prepares the touch hooks
-independently of cluster map output. If multitouch setup cannot be applied,
-CarPlay uses factory touch. If CarPlay fails while the hooks are active, the
-setting is suspended before CarPlay starts again. Turn it on in the app to
-retry. The CarPlay journal records the descriptor and report outcomes.
 
 #### Store installation
 

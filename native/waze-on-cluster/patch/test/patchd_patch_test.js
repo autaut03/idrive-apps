@@ -29,7 +29,6 @@
 
 var car = require('./head_unit_env.js');   /* a HIGH head unit, coded KI_KOMBI_VARIANT 7, for every patcher and patchd this runs */
 var record = require('../patch_record.js');
-var inmem = require('../inmem.js');
 var carplayProc = require('./carplay_proc.js');
 var earlier = require('./earlier_patcher.js');
 
@@ -62,6 +61,9 @@ var MOUNT_CALLS = path.join(dir, 'mount.calls');
 var RECMGR = path.join(dir, 'recmgr-restartlist.conf');
 var PROC_STAT = path.join(dir, 'stat');
 var STATE = path.join(dir, 'var');
+/* Multitouch off (no file reads as on): its pending start would otherwise
+ * stand in every status and restart check here. testMultitouchSetting
+ * turns it on and off itself. */
 fs.mkdirSync(STATE, { recursive: true });
 fs.writeFileSync(path.join(STATE, 'carplay-touch'), 'off\n');
 var RUN = path.join(dir, 'run');                /* WOC_PRELOAD_DIR: this boot's arming of carplay */
@@ -146,6 +148,11 @@ fs.writeFileSync(control, [
 fs.chmodSync(path.join(BIN, 'systemctl'), 0o755);
 fs.writeFileSync(path.join(BIN, 'journalctl'), '#!/bin/sh\nexit 0\n');
 fs.chmodSync(path.join(BIN, 'journalctl'), 0o755);
+/* woc-recovery touch-supported: this carplay is the build the multitouch
+ * hooks are for. */
+var TOUCH_HELPER = path.join(BIN, 'woc-recovery');
+fs.writeFileSync(TOUCH_HELPER, '#!/bin/sh\nexit 0\n');
+fs.chmodSync(TOUCH_HELPER, 0o755);
 /* A fake reboot that records the call instead of rebooting the test host. */
 var REBOOTS = path.join(dir, 'reboot.calls');
 fs.writeFileSync(REBOOTS, '');
@@ -252,7 +259,7 @@ var patchd = cp.spawn(process.execPath, [PATCHD], {
         WOC_STATE_DIR: STATE,
         WOC_PRELOAD_DIR: RUN,
         WOC_PRELOAD_LIB: LIB,
-        WOC_TOUCH_HELPER: '/bin/true',
+        WOC_TOUCH_HELPER: TOUCH_HELPER,
         WOC_PASSWD: PASSWD,
         WOC_REMOUNT_LOCK: path.join(dir, 'sock', 'remount.lock'),
         WOC_PROC: PROC,
@@ -299,39 +306,33 @@ function rebootCmd(cmd) {
 }
 function rebootCount() { return fs.readFileSync(REBOOTS, 'utf8').split('\n').filter(Boolean).length; }
 
+/* CarPlay multitouch (PATCH.md "CarPlay multitouch"): on by default for the
+ * build the hooks are for (the fake woc-recovery says it is), the
+ * choice saved apart from the Maps patch, a suspension shown and cleared by
+ * ticking it again. Leaves it off. */
+function multitouchCmd(on) { return session({ cmd: 'multitouch', on: on }, null, function (m) { return m.ev === 'multitouch-reply'; }); }
 async function testMultitouchSetting() {
-    var policy = path.join(STATE, 'carplay-touch');
-
+    var policy = path.join(STATE, 'carplay-touch'), failed = path.join(RUN, 'carplay-touch.failed');
     fs.unlinkSync(policy);
-
-    var started = await status();
-
-    ok('supported multitouch defaults on for the next CarPlay start',
-        started.multitouch.enabled && started.multitouch.state === 'pending', JSON.stringify(started.multitouch));
-
+    var r = await status();
+    ok('multitouch: on by default, from the next CarPlay start', r.multitouch.enabled && r.multitouch.state === 'pending', JSON.stringify(r.multitouch));
+    /* Off with the restart refused: saved, CarPlay not started. */
     setUnit('ok', 0, false);
     newCalls();
-    var offReply = await session({ cmd: 'multitouch', on: 0 }, null, function (msg) { return msg.ev === 'multitouch-reply'; });
-    var off = await status();
-
-    ok('multitouch Off is written without changing the Maps arm',
-        offReply.ok && !off.multitouch.enabled && fs.readFileSync(policy, 'utf8') === 'off\n' && armed(), JSON.stringify(off.multitouch));
-    ok('a refused restart does not start CarPlay', !restartCalls(newCalls()).some(function (line) {
-        return line.startsWith('start ');
-    }));
-
+    var rep = await multitouchCmd(0);
+    r = await status();
+    ok('multitouch: Off saved without touching the Maps arm', rep.ok && !r.multitouch.enabled && fs.readFileSync(policy, 'utf8') === 'off\n' && armed(),
+        JSON.stringify([rep, r.multitouch]));
+    ok('multitouch: a refused restart starts nothing', !restartCalls(newCalls()).some(function (l) { return l.startsWith('start '); }));
+    /* Recovery suspended it after a crash with the hooks in. */
     fs.writeFileSync(policy, 'suspended\n');
-    fs.writeFileSync(path.join(RUN, 'carplay-touch.failed'), 'a'.repeat(32));
-    var suspended = await status();
-
-    ok('recovery suspension is visible', !suspended.multitouch.enabled && suspended.multitouch.state === 'suspended');
-
-    var onReply = await session({ cmd: 'multitouch', on: 1 }, null, function (msg) { return msg.ev === 'multitouch-reply'; });
-    var on = await status();
-
-    ok('reenabling multitouch clears the failed invocation and waits for CarPlay',
-        onReply.ok && on.multitouch.enabled && on.multitouch.state === 'pending' && fs.readFileSync(policy, 'utf8') === 'on\n' &&
-        !fs.existsSync(path.join(RUN, 'carplay-touch.failed')));
+    fs.writeFileSync(failed, 'a'.repeat(32));
+    r = await status();
+    ok('multitouch: a suspension shows, unticked', !r.multitouch.enabled && r.multitouch.state === 'suspended', JSON.stringify(r.multitouch));
+    rep = await multitouchCmd(1);
+    r = await status();
+    ok('multitouch: ticking it again clears the crashed run and waits for CarPlay', rep.ok && r.multitouch.enabled && r.multitouch.state === 'pending' &&
+        fs.readFileSync(policy, 'utf8') === 'on\n' && !fs.existsSync(failed), JSON.stringify([rep, r.multitouch]));
     fs.writeFileSync(policy, 'off\n');
     newCalls();
 }

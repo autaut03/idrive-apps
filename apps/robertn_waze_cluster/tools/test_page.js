@@ -229,15 +229,13 @@ function runSource() {
 
 /* ---- scenario ----------------------------------------------------------------- */
 
-/* Multitouch is iDrive 7 only: iDrive 8's page has no row for it. */
+/* id8: iDrive 8's page, which has no multitouch row. */
 function checkBindings(id8 = false) {
     const bound = Object.values(byName).filter((c) => ['button', 'checkBox'].includes(c.desc.type) && c.listenerCount('action') > 0)
         .map((c) => c.desc.name).sort();
-    const expected = ['wocAaCard', 'wocAaDisable', 'wocAaEnable', 'wocCapture', 'wocCpSameView', 'wocDisable', 'wocEnable',
+    assert.deepStrictEqual(bound, ['wocAaCard', 'wocAaDisable', 'wocAaEnable', 'wocCapture', 'wocCpSameView', 'wocDisable', 'wocEnable',
         'wocGuide', 'wocHudCentre', 'wocHudDown', 'wocHudKeep', 'wocHudLeft', 'wocHudRight', 'wocHudUp', 'wocLogs', 'wocLogsSave', 'wocMultitouch',
-        'wocProfile', 'wocRestart', 'wocTurnCardShow'];
-
-    assert.deepStrictEqual(bound, id8 ? expected.filter((name) => name !== 'wocMultitouch') : expected,
+        'wocProfile', 'wocRestart', 'wocTurnCardShow'].filter((name) => !id8 || name !== 'wocMultitouch'),
         'bound buttons and checkboxes');
 }
 
@@ -426,8 +424,10 @@ async function main() {
         assert(!Object.keys(require.cache).some((k) => /\/src\/qr\.js$/.test(k)), 'qr.js not loaded before the Logs page opens');
         console.log('ok   a page opened while the map is up shows it');
 
+        /* CarPlay multitouch: unavailable on another build, the tick from
+         * patchd, a change waiting for CarPlay's next start, a suspension
+         * ticked again, and no row from a patchd without it. */
         const touch = byName.wocMultitouch;
-
         patch.setMultitouch({ enabled: false, state: 'unsupported' });
         await until('unsupported multitouch', () => touch.visible && !touch.enabled && /unavailable/.test(touch.text));
         patch.setMultitouch({ enabled: true, state: 'active' });
@@ -445,7 +445,8 @@ async function main() {
         await until('multitouch reenabled', () => patch.count('multitouch') === 2 &&
             touch.ticks.slice(-1)[0] === true && /after restart/.test(touch.text));
         patch.setMultitouch(undefined);
-        await until('legacy daemon hides multitouch', () => !touch.visible);
+        await until('a patchd without multitouch hides the row', () => !touch.visible);
+        console.log('ok   multitouch: the row follows patchd');
 
         assert.deepStrictEqual(tileCalls, ['init', 'availability ENABLED'],
             'the tile: enabled, its name and icon left to the app manager');

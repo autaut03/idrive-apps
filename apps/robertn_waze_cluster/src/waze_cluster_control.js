@@ -1348,49 +1348,48 @@ class WazeClusterControl extends EventEmitter {
         return aa.state === 'patched' ? t('Patched') : aa.state === 'original' ? (aa.removed === 'user' ? t('Removed') : t('Not patched')) : t('Partly patched');
     }
 
+    /* ---- CarPlay multitouch ---- */
+    /* patchd's multitouch while connected: { enabled, state } (patchd.js
+     * multitouchState); null from a patchd without it. */
     multitouch() {
-        return this.connectedPatch() && this.patchStatus && this.patchStatus.multitouch || null;
+        const ps = this.patchStatus;
+        return this.connectedPatch() && ps && ps.multitouch ? ps.multitouch : null;
     }
 
+    /* Not on another CarPlay build, nor while a change runs or waits for
+     * patchd's answer. */
     canToggleMultitouch() {
         const touch = this.multitouch();
-
         return !!touch && touch.state !== 'unsupported' && !this.busy() && !this._touchAsked;
     }
 
+    /* Flips it; patchd's answer decides the tick. False when it cannot. */
     toggleMultitouch() {
-        if (!this.canToggleMultitouch()) {
-            return;
-        }
-
+        if (!this.canToggleMultitouch()) return false;
         this._touchAsked = true;
         this._touchError = false;
         this.patch.send({ cmd: 'multitouch', on: this.multitouch().enabled ? 0 : 1 });
         this.emit('change');
+        return true;
     }
 
+    /* The row: the change running or refused, else what patchd says of
+     * the running CarPlay. */
     multitouchText() {
         const touch = this.multitouch();
-
         if (this._touchAsked) {
             return t('Changing multitouch…');
         }
-
         if (this._touchError) {
             return t('Multitouch setting could not be saved');
         }
-
-        if (touch) {
-            switch (touch.state) {
-            case 'pending': return t('Multitouch (after restart)');
-            case 'starting': return t('Multitouch starting…');
-            case 'unsupported': return t('Multitouch unavailable on this CarPlay version');
-            case 'suspended': return t('Multitouch suspended. Turn on to retry.');
-            case 'failed': return t('Multitouch could not start');
-            }
+        switch (touch && touch.state) {
+        case 'starting': return t('Multitouch starting…');
+        case 'unsupported': return t('Multitouch unavailable on this CarPlay version');
+        case 'suspended': return t('Multitouch suspended. Turn on to retry.');
+        case 'failed': return t('Multitouch could not start');
+        default: return t('Multitouch') + afterRestart(!!touch && touch.state === 'pending');
         }
-
-        return t('Multitouch');
     }
 
     /* ---- CarPlay's Wi-Fi band ---- */
@@ -1422,12 +1421,11 @@ class WazeClusterControl extends EventEmitter {
 
     /* ---- restart ---- */
     /* True while the daemon reports a written change, CarPlay's or Android
-     * Auto's, that takes effect only at the next head-unit start. On a unit
+     * Auto's, that takes effect only at the next head-unit start, or a
+     * multitouch choice the running CarPlay does not have yet. On a unit
      * where the service restarts at once this never holds. */
     restartNeeded() {
-        const ps = this.patchStatus;
-        const touch = this.multitouch();
-
+        const ps = this.patchStatus, touch = this.multitouch();
         return !!(ps && (ps.carplay === 'deferred' || (ps.aa && (ps.aa.aapd === 'deferred' || ps.aa.pending)) ||
             (touch && touch.state === 'pending')));
     }
@@ -1574,8 +1572,8 @@ class WazeClusterControl extends EventEmitter {
     _forget() {
         this.captureState = { state: 'unavailable' };
         this._restartRequested = false;
-        this._touchAsked = false;
-        this._touchError = false;
+        this._touchAsked = false;   /* a multitouch change sent and not yet answered */
+        this._touchError = false;   /* patchd refused the last one */
         this.ownSettings = null;    /* unknown */
         this._inFlight = 0;         /* map settings sent and not yet answered */
         this.patchStatus = null;     /* the patch daemon's last status while connected */
@@ -1680,9 +1678,13 @@ class WazeClusterControl extends EventEmitter {
             }
             this.emit('change');
         } else if (msg.ev === 'multitouch-status' && this.patchStatus) {
+            /* the hooks or recovery changed it between statuses */
             this.patchStatus = Object.assign({}, this.patchStatus, { multitouch: msg.multitouch });
             this.emit('change');
         } else if (msg.ev === 'multitouch-reply') {
+            if (!msg.ok) {
+                this._log.info(`patchd did not change multitouch: ${msg.reason || 'refused'}`);
+            }
             this._touchAsked = false;
             this._touchError = !msg.ok;
             this.emit('change');

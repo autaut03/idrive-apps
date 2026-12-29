@@ -77,6 +77,13 @@
  * map colours and view" below); what those hooks rely on in Cinemo's
  * CarPlay library comes from the line (the patcher's cinemo_view_locate.js).
  *
+ * In carplay, a start woc-recovery armed for multitouch (WOC_TOUCH_RESULT,
+ * WOC_TOUCH_BUILD_ID) also takes the touch hooks ("CarPlay multitouch"
+ * below): the touchscreen becomes a two-finger digitizer for the phone.
+ * They go in with the plan's edits, all or none, or alone when Maps has no
+ * plan; their result goes to WOC_TOUCH_RESULT, the plan's ("multitouch")
+ * to WOC_PATCH_RESULT.
+ *
  * Built with the unit's toolchain (gcc 7.5, glibc 2.27): libc, libdl and
  * libpthread. Exports the open functions above, setsockopt, CinemoCreateIAP,
  * CinemoCreateCarPlay, CinemoCreateAndroidAuto and
@@ -215,7 +222,7 @@ struct scratch {
     char status_buf[4096];
     char out[2048];
     char line[512];
-    bool multitouch;
+    bool multitouch;        /* the touch hooks went in with the plan's edits */
 };
 
 static void __attribute__((format(printf, 2, 3))) because(struct scratch *s, const char *fmt, ...) {
@@ -642,30 +649,56 @@ static int apply(struct scratch *s) {
     return 0;
 }
 
+/* ---- CarPlay multitouch -------------------------------------------------- *
+ *
+ * PATCH.md "CarPlay multitouch". carplay registers the touchscreen with
+ * the phone as BMW's single-touch digitizer, and reports one finger. With
+ * WOC_TOUCH_RESULT in its env (woc-recovery touch-start writes it, with
+ * LD_PRELOAD, to /run/woc-preload/carplay-touch.env for a start the owner's
+ * setting allows), four call sites of carplay go to multitouch.c instead:
+ *
+ *   - the touch reporter's tail jump to the factory reporter (mt_report);
+ *   - the call that registers the touchscreen's HID descriptor
+ *     (mt_register);
+ *   - the two places that publish the CarPlay info to the SDK, at the
+ *     session's start and at each update: getCinemoCarPlayInfoPtr's call,
+ *     then the SDK's setter (r13) on the connection (r12) with its result
+ *     (mt_publish, which makes both calls itself).
+ *
+ * Only in the build woc-recovery verified (the whole file's SHA-256, then
+ * its GNU build-id in WOC_TOUCH_BUILD_ID, which the running program's must
+ * be), and only for the start systemd names (INVOCATION_ID, 32 hex digits,
+ * not all zeros). The sites, their stock bytes, and the factory code the
+ * hooks rely on are carplay 22.28.3's, read by hand. A test build takes
+ * them from its fixture's profile (WOC_MULTITOUCH_TEST_PROFILE).
+ *
+ * The hooks are four more edits in the plan's transaction: placed and
+ * checked against their stock bytes like the plan's, applied with them,
+ * all or none. A plan edit inside the code the hooks rely on (touch_ranges)
+ * refuses the hooks; the plan's own edits then apply without them. Without
+ * a plan (Maps off), the hooks are the only edits. Each site becomes a
+ * rel32 jump or call to a stub page mapped within reach of it, which jumps
+ * on to multitouch.c (an absolute jump: the library may be anywhere).
+ *
+ * The result goes to WOC_TOUCH_RESULT, the file woc-recovery created for
+ * this start, as {"pid","run","state"}: "applying" before any page is
+ * written (a crash from here on is the hooks', which recovery counts and
+ * suspends multitouch for), "starting" once they are in, "hooks-refused"
+ * when they are not, then multitouch.c's "active" or "descriptor-refused"
+ * at each publication. Factory touch stays in charge whenever they are
+ * refused. */
 static const char *touch_path;
 static const char *touch_run;
 
-/* Record the attempt before writing the hooks so recovery can suspend
- * touch if CarPlay dies during setup. The launcher creates the result file. */
 static bool write_touch_status(const char *state) {
     char line[128];
     int len = snprintf(line, sizeof line, "{\"pid\":%ld,\"run\":\"%s\",\"state\":\"%s\"}\n",
                        (long)getpid(), touch_run, state);
-
-    if (len < 0 || (size_t)len >= sizeof line) {
-        return false;
-    }
-
+    if (len < 0 || (size_t)len >= sizeof line) return false;
     int fd = open(touch_path, O_WRONLY | O_TRUNC | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-
-    if (fd < 0) {
-        return false;
-    }
-
+    if (fd < 0) return false;
     bool written = write(fd, line, (size_t)len) == len;
-
     close(fd);
-
     return written;
 }
 
@@ -673,9 +706,24 @@ static void touch_status(const char *state) {
     (void)write_touch_status(state);
 }
 
+/* Whether this start takes the hooks: the program is the build woc-recovery
+ * verified, and systemd named the start. */
+static bool touch_armed(const unsigned char *id, size_t idlen) {
+    const char *verified = getenv("WOC_TOUCH_BUILD_ID");
+    unsigned char touch_build[ID_MAX];
+    long touch_len = verified ? unhex(verified, strlen(verified), touch_build, sizeof touch_build) : -1;
+    return touch_path && touch_len > 0 && idlen == (size_t)touch_len && !memcmp(id, touch_build, idlen) &&
+           touch_run && strlen(touch_run) == 32 && strspn(touch_run, "0123456789abcdef") == 32 &&
+           strspn(touch_run, "0") != 32;
+}
+
 #ifdef WOC_MULTITOUCH_TEST_PROFILE
 #include WOC_MULTITOUCH_TEST_PROFILE
 #else
+/* carplay 22.28.3 (build-id 5de62156...): file offsets of the four sites and
+ * their stock bytes. The touch reporter's `jmp` to the factory reporter;
+ * the `call` of the HID registration; at each publication, `call
+ * getCinemoCarPlayInfoPtr; mov rsi,rax; mov rdi,r12; call *r13`. */
 static const uintptr_t touch_offset = 0xa003f;
 static const uintptr_t register_offset = 0x20d0c9;
 static const uintptr_t publish_start_offset = 0x87948;
@@ -688,7 +736,10 @@ static const uint8_t publish_start_stock[] = {
 static const uint8_t publish_update_stock[] = {
     0xe8, 0xc6, 0x05, 0x1a, 0x00, 0x48, 0x89, 0xc6, 0x4c, 0x89, 0xe7, 0x41, 0xff, 0xd5,
 };
-/* Audited setup, report and registration routines, plus the descriptor template. */
+/* The code the hooks rely on, read by hand, [start, end) by virtual
+ * address: the routines around the four sites, the factory routines they
+ * reach, and the factory descriptor's template. A plan edit in any of them
+ * refuses the hooks. */
 static const uintptr_t touch_ranges[][2] = {
     {0x85ddf, 0x85e03}, {0x87932, 0x87956}, {0x9ea60, 0x9ee56}, {0x9ee60, 0x9ef6a},
     {0x9f9a0, 0xa0062}, {0x1fe4e0, 0x1fe513}, {0x20cf80, 0x20d1a5},
@@ -696,58 +747,50 @@ static const uintptr_t touch_ranges[][2] = {
 };
 #endif
 
+/* The program's executable segment holding len bytes at file offset. */
 static const ElfW(Phdr) *executable_segment(const struct image *img, uintptr_t offset, size_t len) {
     for (int i = 0; i < img->phnum; ++i) {
         const ElfW(Phdr) *seg = &img->phdr[i];
-
         if (seg->p_type == PT_LOAD && seg->p_flags == (PF_R | PF_X) &&
-            seg->p_filesz >= len && offset >= seg->p_offset && offset - seg->p_offset <= seg->p_filesz - len) {
-            return seg;
-        }
+            seg->p_filesz >= len && offset >= seg->p_offset && offset - seg->p_offset <= seg->p_filesz - len) return seg;
     }
-
     return NULL;
 }
 
+/* A site's edit: a rel32 `jmp` (0xe9) or `call` (0xe8) to destination, the
+ * rest of the site nops. False when destination is out of rel32's reach. */
 static bool branch_to(struct edit *edit, uintptr_t destination, uint8_t opcode) {
     int64_t distance = (int64_t)destination - (int64_t)((uintptr_t)edit->at + 5);
-
-    if (distance < INT32_MIN || distance > INT32_MAX) {
-        return false;
-    }
-
+    if (distance < INT32_MIN || distance > INT32_MAX) return false;
     int32_t displacement = (int32_t)distance;
-
     edit->patched[0] = opcode;
     memcpy(edit->patched + 1, &displacement, sizeof displacement);
     memset(edit->patched + 5, 0x90, edit->len - 5);
-
     return true;
 }
 
+/* `jmp *0(%rip)` and the 8-byte address after it: 14 bytes. */
 static void write_multitouch_stub(uint8_t *out, uintptr_t destination) {
     static const uint8_t indirect_jump[] = {0xff, 0x25, 0, 0, 0, 0};
-
     memcpy(out, indirect_jump, sizeof indirect_jump);
     memcpy(out + sizeof indirect_jump, &destination, sizeof destination);
 }
 
 enum { MT_REPORT, MT_REGISTER, MT_PUBLISH_START, MT_PUBLISH_UPDATE, MT_HOOKS };
 
+/* The stub page, mapped at the first free 16 MB step above the touch
+ * reporter (up to 1 GB, in reach of every site), and each site's edit
+ * branching to its stub: mt_report at 0, mt_register at 14, and at 28 the
+ * publications' stub. Both publication sites call it with the wrapper in
+ * rdi; it adds the connection (r12) in rsi and the SDK's setter (r13) in
+ * rdx and jumps to mt_publish, whose result is the setter's. NULL when no
+ * page fits. */
 static uint8_t *multitouch_stubs(struct edit *hooks, size_t page) {
-    /* The wrapper is already in rdi. Pass the connection (r12) in rsi
-     * and its SDK setter (r13) in rdx before tail-jumping to mt_publish. */
     static const uint8_t publish_args[] = {0x4c, 0x89, 0xe6, 0x4c, 0x89, 0xea};
     uintptr_t base = (uintptr_t)hooks[MT_REPORT].at & ~(uintptr_t)(page - 1);
-
     for (uintptr_t distance = 1u << 24; distance < 1u << 30; distance += 1u << 24) {
-        uint8_t *stubs = mmap((void *)(base + distance), page, PROT_READ | PROT_WRITE,
-                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
-        if (stubs == MAP_FAILED) {
-            continue;
-        }
-
+        uint8_t *stubs = mmap((void *)(base + distance), page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (stubs == MAP_FAILED) continue;
         if (branch_to(&hooks[MT_REPORT], (uintptr_t)stubs, 0xe9) &&
             branch_to(&hooks[MT_REGISTER], (uintptr_t)stubs + 14, 0xe8) &&
             branch_to(&hooks[MT_PUBLISH_START], (uintptr_t)stubs + 28, 0xe8) &&
@@ -756,39 +799,32 @@ static uint8_t *multitouch_stubs(struct edit *hooks, size_t page) {
             write_multitouch_stub(stubs + 14, (uintptr_t)mt_register);
             memcpy(stubs + 28, publish_args, sizeof publish_args);
             write_multitouch_stub(stubs + 28 + sizeof publish_args, (uintptr_t)mt_publish);
-
-            if (!mprotect(stubs, page, PROT_READ | PROT_EXEC)) {
-                return stubs;
-            }
+            if (!mprotect(stubs, page, PROT_READ | PROT_EXEC)) return stubs;
         }
-
         munmap(stubs, page);
     }
-
     return NULL;
 }
 
+/* The factory routine a site's stock rel32 branches to, in memory; 0 when
+ * it is outside the program's code. */
 static uintptr_t factory_branch(const struct image *img, const struct edit *hook) {
     int32_t displacement;
-
     memcpy(&displacement, hook->stock + 1, sizeof displacement);
-
     uintptr_t target = hook->vaddr + 5 + displacement;
-
     for (int i = 0; i < img->phnum; ++i) {
         const ElfW(Phdr) *seg = &img->phdr[i];
-
         if (seg->p_type == PT_LOAD && seg->p_flags == (PF_R | PF_X) &&
-            target >= seg->p_vaddr && target - seg->p_vaddr < seg->p_filesz) {
-            return img->base + target;
-        }
+            target >= seg->p_vaddr && target - seg->p_vaddr < seg->p_filesz) return img->base + target;
     }
-
     return 0;
 }
 
-/* Reuse the Maps edit placement and transaction, holding both builds to
- * their own stock bytes and checking overlap before any page is changed. */
+/* The four hooks as edits after the plan's, placed with them (place: in the
+ * program, outside its relocated data, no overlap) and their stock bytes
+ * read, the factory routines handed to multitouch.c, and the stub page
+ * mapped. NULL, with the plan's edits as they were, when any of that
+ * fails. */
 static uint8_t *prepare_multitouch(struct scratch *s, const struct image *img, size_t page) {
     const struct {
         const char *name;
@@ -802,89 +838,54 @@ static uint8_t *prepare_multitouch(struct scratch *s, const struct image *img, s
         [MT_PUBLISH_UPDATE] = {"multitouch-publish-update", publish_update_offset, publish_update_stock, sizeof publish_update_stock},
     };
     int maps_edits = s->plan.n;
-
-    if (maps_edits > EDITS_MAX - MT_HOOKS || page < 48 || (page & (page - 1))) {
-        return NULL;
-    }
-
+    if (maps_edits > EDITS_MAX - MT_HOOKS || page < 48 || (page & (page - 1))) return NULL;
     for (int i = 0; i < maps_edits; ++i) {
         const struct edit *edit = &s->plan.edits[i];
-
-        for (size_t j = 0; j < sizeof touch_ranges / sizeof touch_ranges[0]; ++j) {
-            if (edit->vaddr < touch_ranges[j][1] && touch_ranges[j][0] < edit->vaddr + edit->len) {
-                return NULL;
-            }
-        }
+        for (size_t j = 0; j < sizeof touch_ranges / sizeof touch_ranges[0]; ++j)
+            if (edit->vaddr < touch_ranges[j][1] && touch_ranges[j][0] < edit->vaddr + edit->len) return NULL;
     }
 
     struct edit *hooks = &s->plan.edits[maps_edits];
     uintptr_t factory[MT_HOOKS];
-
     for (int i = 0; i < MT_HOOKS; ++i) {
         const ElfW(Phdr) *seg = executable_segment(img, sites[i].offset, sites[i].len);
-
-        if (!seg) {
-            return NULL;
-        }
-
+        if (!seg) return NULL;
         struct edit *hook = &hooks[i];
-
         *hook = (struct edit){.vaddr = seg->p_vaddr + sites[i].offset - seg->p_offset, .len = sites[i].len};
         memcpy(hook->name, sites[i].name, strlen(sites[i].name) + 1);
         memcpy(hook->stock, sites[i].stock, sites[i].len);
         factory[i] = factory_branch(img, hook);
-
-        if (!factory[i]) {
-            return NULL;
-        }
+        if (!factory[i]) return NULL;
     }
-
     s->plan.n += MT_HOOKS;
-
-    if (factory[MT_PUBLISH_START] != factory[MT_PUBLISH_UPDATE] || place(s, img) < 0) {
-        return NULL;
-    }
-
-    for (int i = 0; i < MT_HOOKS; ++i) {
-        if (memcmp(hooks[i].at, hooks[i].stock, hooks[i].len)) {
-            return NULL;
-        }
-    }
-
+    /* Both publications call the same getCinemoCarPlayInfoPtr. */
+    if (factory[MT_PUBLISH_START] != factory[MT_PUBLISH_UPDATE] || place(s, img) < 0) return NULL;
+    for (int i = 0; i < MT_HOOKS; ++i)
+        if (memcmp(hooks[i].at, hooks[i].stock, hooks[i].len)) return NULL;
     mt_set_factory((touch_report_fn *)factory[MT_REPORT], (register_hid_fn *)factory[MT_REGISTER],
                    (get_info_fn *)factory[MT_PUBLISH_START], touch_status);
-
     return multitouch_stubs(hooks, page);
 }
 
+/* apply, with the touch hooks when this start takes them: the plan's edits
+ * and the hooks in one transaction. When the hooks cannot be prepared or
+ * applied, "hooks-refused", and the plan's edits alone, as apply would. */
 static int apply_for_start(struct scratch *s, const struct image *img, bool touch) {
-    if (!touch) {
-        return apply(s);
-    }
-
+    if (!touch) return apply(s);
     int maps_edits = s->plan.n;
     long page = sysconf(_SC_PAGESIZE);
     uint8_t *stubs = page > 0 ? prepare_multitouch(s, img, (size_t)page) : NULL;
     int result = stubs && write_touch_status("applying") ? apply(s) : -1;
-
     s->plan.n = maps_edits;
-
     if (result == 0) {
         s->multitouch = true;
         touch_status("starting");
-
         return 0;
     }
-
-    if (stubs) {
-        munmap(stubs, (size_t)page);
-    }
-
+    if (stubs) munmap(stubs, (size_t)page);
     static const char msg[] = "wocpatch: multitouch hooks refused; keeping factory touch\n";
-
     (void)!write(2, msg, sizeof msg - 1);
     touch_status("hooks-refused");
-
     return maps_edits ? apply(s) : -1;
 }
 
@@ -4714,93 +4715,51 @@ int woc_create_cp(void **out) {
 
 __attribute__((constructor)) static void wocpatch_init(void) {
     resolve_all();
-    const char *plan = getenv("WOC_PATCH_PLAN");
-
+    const char *path = getenv("WOC_PATCH_PLAN");
     touch_path = getenv("WOC_TOUCH_RESULT");
     touch_run = getenv("INVOCATION_ID");
-
-    if (!plan && !touch_path) {
-        return;
-    }
-
-    struct image img = {0};
+    if (!path && !touch_path) return;
+    struct image img = { 0 };
+    dl_iterate_phdr(first_object, &img);
+    if (!img.found) return;
     const unsigned char *id;
     size_t idlen;
-
-    dl_iterate_phdr(first_object, &img);
-
-    if (!img.found || build_id(&img, &id, &idlen) != 0) {
-        return;
-    }
-
-    const char *verified = getenv("WOC_TOUCH_BUILD_ID");
-    unsigned char touch_build[ID_MAX];
-    long touch_len = verified ? unhex(verified, strlen(verified), touch_build, sizeof touch_build) : -1;
-    bool touch = touch_path && touch_len > 0 && idlen == (size_t)touch_len && !memcmp(id, touch_build, idlen) &&
-                 touch_run && strlen(touch_run) == 32 && strspn(touch_run, "0123456789abcdef") == 32 &&
-                 strspn(touch_run, "0") != 32;
-
-    if (!plan && !touch) {
-        return;
-    }
-
+    if (build_id(&img, &id, &idlen) != 0) return;
+    const bool touch = touch_armed(id, idlen);
+    if (!path && !touch) return;
     struct scratch *s = mmap(NULL, sizeof *s, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-
     if (s == MAP_FAILED) {
         static const char msg[] = "wocpatch: not applied: cannot map scratch buffer\n";
-
         (void)!write(2, msg, sizeof msg - 1);
-
         return;
     }
-
-    int applied = 0;
     size_t size;
-
+    int applied = 0;
     /* A plan that cannot be read names no program: the line goes to
      * stderr, and the result file, which may be another process's, stays
      * as it is. Not the plan's program: nothing, not even a result. Without
-     * a plan, only the verified build gets the multitouch hooks. */
-    if (plan && read_file(plan, s->text, sizeof s->text, &size) < 0) {
-        int len = snprintf(s->line, sizeof s->line, "wocpatch: not applied: plan %s: %s\n", plan, strerror(errno));
-
-        if (len > 0) {
-            (void)!write(2, s->line, (size_t)(len < (int)sizeof s->line ? len : (int)sizeof s->line - 1));
-        }
-    } else if (plan && parse_plan(s, s->text, size) < 0) {
-        int len = snprintf(s->line, sizeof s->line, "wocpatch: not applied: %s\n", s->why);
-
-        if (len > 0) {
-            (void)!write(2, s->line, (size_t)(len < (int)sizeof s->line ? len : (int)sizeof s->line - 1));
-        }
-    } else if (!plan || (idlen == s->plan.build_id_len && !memcmp(id, s->plan.build_id, idlen))) {
-        int result = place(s, &img);
-
-        if (result == 0) {
-            result = apply_for_start(s, &img, touch);
-        }
-
-        if (result == 0) {
+     * a plan, the touch hooks (CarPlay multitouch above) are the only
+     * edits, and there is no plan result. */
+    if (path && read_file(path, s->text, sizeof s->text, &size) < 0) {
+        int l = snprintf(s->line, sizeof s->line, "wocpatch: not applied: plan %s: %s\n", path, strerror(errno));
+        if (l > 0) (void)!write(2, s->line, (size_t)(l < (int)sizeof s->line ? l : (int)sizeof s->line - 1));
+    } else if (path && parse_plan(s, s->text, size) < 0) {
+        int l = snprintf(s->line, sizeof s->line, "wocpatch: not applied: %s\n", s->why);
+        if (l > 0) (void)!write(2, s->line, (size_t)(l < (int)sizeof s->line ? l : (int)sizeof s->line - 1));
+    } else if (!path || (idlen == s->plan.build_id_len && memcmp(id, s->plan.build_id, idlen) == 0)) {
+        if (place(s, &img) < 0 || apply_for_start(s, &img, touch) < 0) {
+            if (path) report(s, 0);
+        } else {
             memcpy(active, s->plan.redirects, sizeof active);
             __atomic_store_n(&nactive, s->plan.nr, __ATOMIC_RELEASE);
-
-            for (int i = 0; i < s->plan.nr; i++) {
-                if (strcmp(s->plan.redirects[i].from, "/etc/aapd.conf") == 0) {
-                    __atomic_store_n(&rcvbuf_armed, 1, __ATOMIC_RELEASE);
-                }
-            }
-
+            for (int i = 0; i < s->plan.nr; i++)
+                if (strcmp(s->plan.redirects[i].from, "/etc/aapd.conf") == 0) __atomic_store_n(&rcvbuf_armed, 1, __ATOMIC_RELEASE);
             applied = 1;
         }
-
-        if (plan) {
-            report(s, applied);
-        }
-
-        if (plan && applied) {
+        if (path && applied) {
+            report(s, 1);
             /* The variant-only plan leaves BMW in charge of the entire session. */
             const int native_cluster = s->plan.n == 1 && !strcmp(s->plan.edits[0].name, "variant");
-
             if (!native_cluster) guidance_init();
             if (!native_cluster && dlsym(RTLD_NEXT, "CinemoCreateCarPlay")) {
                 cp_resolve();
@@ -4811,11 +4770,9 @@ __attribute__((constructor)) static void wocpatch_init(void) {
             if (s->plan.has_aal) aal_init(&s->plan.aal, img.base);
         }
     }
-
-    if (touch && !applied) {
-        touch_status("hooks-refused");
-    }
-
+    /* Not this start's hooks after all (another build's plan, one that
+     * could not be read or applied): factory touch. */
+    if (touch && !applied) touch_status("hooks-refused");
     munmap(s, sizeof *s);
 #ifdef WOC_TEST_CRASH
     /* Test builds only (make test-preload): an armed start that crashes. */

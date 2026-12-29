@@ -1449,12 +1449,21 @@ Recovery.prototype._onCrash = function (info, cb) {
         return true;
     }
     this._log(t.name + ' (run ' + info.run + ') ended: ' + info.result);
-
     /* The run patchd's pending marker was written under ran the file that
      * change replaced: its crash tells nothing of the file on disk, which
      * the start runs, so nothing is counted or restored. */
     if (this._pendingRun && info.run === this._pendingRun) {
         this._log(t.name + ' ran the file a change replaced: not counted; the start runs ' + t.target + ' as it is now');
+        next();
+        return;
+    }
+    /* A start with the multitouch hooks that touch-stop recorded as failed
+     * (carplay-touch.failed names its run): multitouch is suspended, so the
+     * next start runs factory touch and the patch is not to blame (PATCH.md
+     * "CarPlay multitouch"). */
+    if (t.name === 'carplay' && /^[0-9a-f]{32}$/.test(info.run || '') && !/^0+$/.test(info.run) &&
+        readText(path.join(inmem.RUN_DIR, 'carplay-touch.failed')) === info.run) {
+        this._log('carplay multitouch suspended: restarting with factory touch');
         next();
         return;
     }

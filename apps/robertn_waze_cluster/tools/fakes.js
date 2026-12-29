@@ -293,7 +293,7 @@ class FakePatch extends LineServer {
         this.reboots = 0;     /* reboot commands honoured */
         this.restart = { state: 'idle' };
         this.wifi = null;          /* CarPlay's Wi-Fi band: { band: '5' | '2.4', iface, freq } or null */
-        this.multitouch = undefined;
+        this.multitouch = undefined;   /* CarPlay multitouch: { enabled, state }; undefined: a patchd without it (no field) */
         this.rebootFails = null;   /* 'refused' | 'stayed' | 'error': the restart fails so */
         this.mute = false;         /* commands received and not answered */
         this.holdAa = false;       /* an Android Auto change stays busy until releaseAa(failure) */

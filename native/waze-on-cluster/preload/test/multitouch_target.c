@@ -1,6 +1,22 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/* The program multitouch_test.sh preloads the touch hooks' test build
+ * (libwocpatch-multitouch.so) into: a PIE whose stand-ins for carplay's four
+ * sites (multitouch_targets.S) branch to stand-ins of the factory routines
+ * below, with the layouts multitouch.c reads (the sink, the CarPlay info's
+ * HID devices, the connection's send-report call).
+ *   multitouch-target dump
+ *                 the sites as "<name> <vaddr hex> <file offset hex> <bytes hex>"
+ *   multitouch-target
+ *                 registers, publishes and touches as carplay would, and
+ *                 checks each report the hooks send; "multitouch map=<n>"
+ *                 when the hooks were in, "stock map=<n>" when every frame
+ *                 went to the factory reporter (n: the map site's immediate,
+ *                 7 as built, which a Maps plan edits) */
+#define _GNU_SOURCE
 #include "multitouch.h"
 
 #include <assert.h>
+#include <link.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -11,6 +27,9 @@ extern register_hid_fn fixture_register;
 extern int fixture_publish_start(void *, void *, publish_info_fn *);
 extern int fixture_publish_update(void *, void *, publish_info_fn *);
 extern int fixture_map(void);
+extern const unsigned char fixture_register_call[], fixture_publish_start_call[], fixture_publish_update_call[];
+extern const unsigned char fixture_map_immediate[], fixture_touch_alternate[];
+void fixture_stock_touch(void *sink, const struct touch_event *event);
 
 struct fixture_hid {
     uint8_t reserved[0x10];
@@ -47,16 +66,14 @@ static struct fixture_hid devices[] = {
 };
 static struct fixture_info configuration = {.devices = devices, .count = 2};
 
-void fixture_stock_touch(void *sink, const struct touch_event *event)
-{
+void fixture_stock_touch(void *sink, const struct touch_event *event) {
     assert(sink && event);
     ++stock_touches;
 }
 
 void fixture_stock_register(void *control, const void *name, uint32_t country,
                             const struct descriptor_vector *descriptor, uint32_t vid, uint32_t pid,
-                            const void *device_name, uint32_t index)
-{
+                            const void *device_name, uint32_t index) {
     assert(control == &configuration && name && device_name && country == 42 && vid == 3 && pid == 4);
     assert(index == 1 || index == 2);
     assert(descriptor->end == descriptor->capacity);
@@ -66,37 +83,60 @@ void fixture_stock_register(void *control, const void *name, uint32_t country,
     memcpy(index == 1 ? registered : other_descriptor, descriptor->begin, registered_size);
 }
 
-const void *fixture_get_info(void *wrapper)
-{
+const void *fixture_get_info(void *wrapper) {
     assert(wrapper == &configuration);
-
     return wrapper;
 }
 
-static int fixture_stock_publish(void *connection, const void *info)
-{
+static int fixture_stock_publish(void *connection, const void *info) {
     assert(connection == expected_connection && info == &configuration);
-
     return reject_publication ? -31 : 0;
 }
 
-static int send_report(void *connection, uint32_t device, const uint8_t *report, size_t size)
-{
+static int send_report(void *connection, uint32_t device, const uint8_t *report, size_t size) {
     assert(connection && device == 1 && size == 12);
     assert(report_count < sizeof reports / sizeof reports[0]);
     memcpy(reports[report_count++], report, size);
-
     if (reject_next_report) {
         reject_next_report = false;
-
         return -42;
     }
-
     return 0;
 }
 
-int main(void)
-{
+static int first_object(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    *(struct dl_phdr_info *)data = *info;
+    return 1;
+}
+
+/* A site as its virtual address, file offset and bytes. */
+static void dump(const struct dl_phdr_info *self, const char *name, const void *at, size_t len) {
+    ElfW(Addr) vaddr = (ElfW(Addr))at - self->dlpi_addr;
+    for (int i = 0; i < self->dlpi_phnum; i++) {
+        const ElfW(Phdr) *p = &self->dlpi_phdr[i];
+        if (p->p_type != PT_LOAD || vaddr < p->p_vaddr || vaddr - p->p_vaddr >= p->p_filesz) continue;
+        printf("%s %lx %lx ", name, (unsigned long)vaddr, (unsigned long)(p->p_offset + vaddr - p->p_vaddr));
+        for (size_t j = 0; j < len; j++) printf("%02x", ((const unsigned char *)at)[j]);
+        printf("\n");
+        return;
+    }
+}
+
+int main(int argc, char **argv) {
+    if (argc > 1 && strcmp(argv[1], "dump") == 0) {
+        struct dl_phdr_info self;
+        dl_iterate_phdr(first_object, &self);
+        dump(&self, "touch", (const void *)fixture_touch, 5);
+        dump(&self, "register", fixture_register_call, 5);
+        dump(&self, "publish_start", fixture_publish_start_call, 14);
+        dump(&self, "publish_update", fixture_publish_update_call, 14);
+        dump(&self, "map", fixture_map_immediate, 4);
+        dump(&self, "stock_touch", (const void *)fixture_stock_touch, 5);
+        dump(&self, "touch_alternate", fixture_touch_alternate, 5);
+        return 0;
+    }
+
     uint8_t descriptor[62] = {0x05, 0x0d, 0x09, 0x04, 0xa1, 0x01,
                              [0x26] = 0x26, [0x27] = 0xe8, [0x28] = 0x03,
                              [0x33] = 0x26, [0x34] = 0xf4, [0x35] = 0x01};
@@ -127,10 +167,10 @@ int main(void)
     assert(fixture_publish_start(&configuration, connection_ptr, fixture_stock_publish) == 0);
     fixture_touch(sink, &event);
 
+    /* Without the hooks every frame went to the factory reporter. */
     if (stock_touches) {
         assert(registered_size == sizeof descriptor && report_count == 0);
         printf("stock map=%d\n", fixture_map());
-
         return 0;
     }
 
@@ -274,6 +314,5 @@ int main(void)
     assert(stock_touches == 2 && report_count == 6);
 
     printf("multitouch map=%d\n", fixture_map());
-
     return 0;
 }

@@ -337,20 +337,21 @@ test('a proven patch: the first crash starts carplay again, the second in the sa
     assert(rec.by === 'recovery' && rec.fails === 2 && rec.why === 'boot', JSON.stringify(rec));
 });
 
-test('a CarPlay multitouch crash restarts with Maps and preserves its prior crash count', async (w) => {
+/* A crash with the multitouch hooks in (PATCH.md "CarPlay multitouch"):
+ * woc-recovery touch-stop names the run in carplay-touch.failed, and the
+ * watcher starts CarPlay again with factory touch without counting the
+ * crash against the Maps patch. */
+test('a CarPlay multitouch crash: started again, the Maps patch keeps its crash count', async (w) => {
     const trial = 'a'.repeat(32);
     const probes = () => w.calls().filter((c) => /^show carplay\.service .*InvocationID/.test(c)).length;
-
+    /* the count-th start, its run and pid observed */
     async function restarted(run, pid, count, timeout) {
         await until(() => w.started().length === count, timeout, 'CarPlay to be started');
-
         const before = probes();
-
         w.runs('carplay', run, pid);
         await until(() => probes() > before, 6500, 'the new run to be probed');
         await sleep(200);
     }
-
     w.inmem({ proven: true, trial: false });
     w.runs('carplay', 'run-1', 4001);
     w.start();
@@ -359,19 +360,17 @@ test('a CarPlay multitouch crash restarts with Maps and preserves its prior cras
     w.ends('carplay', 'run-1', 4001, 'crash');
     await restarted(trial, 4002, 1, 9000);
     assert.strictEqual(w.state('carplay').arm.crashes, 1);
-
     fs.writeFileSync(w.p('run', 'carplay-touch.failed'), trial);
     w.ends('carplay', trial, 4002, 'crash');
-    await until(() => w.out.includes('carplay multitouch suspended'), 5000, 'the trial crash');
+    await until(() => w.out.includes('carplay multitouch suspended'), 5000, 'the multitouch crash');
     await restarted('run-3', 4003, 2, 19000);
     assert(w.armed() && w.record().enabled === true, 'the Maps patch stays enabled');
     assert.strictEqual(w.state('carplay').arm.crashes, 1);
-
     w.ends('carplay', 'run-3', 4003, 'crash');
-    await until(() => w.record().enabled === false, 5000, 'the second Maps crash disables the patch');
+    await until(() => w.record().enabled === false, 5000, 'the second Maps crash turns the patch off');
     assert.strictEqual(w.record().fails, 2);
     assert.deepStrictEqual(await w.stop(), { code: 0, signal: null });
-}, { nativeOnly: true });
+});
 
 test('a patch in carplay\'s file crashing: the JavaScript restore writes the original back, / read-only again', async (w) => {
     w.filePatch();
@@ -662,19 +661,12 @@ async function main() {
     const impls = watcher.implementations();
     if (impls.length < 2) console.log('note: WOC_WATCHER unset: recovery.js\'s watcher only');
     const only = process.env.TEST_ONLY;
-    let failed = 0, ran = 0, skipped = 0;
-    const SKIP = Symbol('skip');
+    let failed = 0, ran = 0;
     async function run(c) {
-        const implementations = c.opts && c.opts.nativeOnly ? impls.filter((impl) => impl.name === 'native') : impls;
-
-        if (!implementations.length) {
-            return SKIP;
-        }
-
         try {
             // Each implementation has its own files and fake services. Both
             // must finish cleanup before the case reports, even after a failure.
-            const runs = await Promise.allSettled(implementations.map(async impl => {
+            const runs = await Promise.allSettled(impls.map(async impl => {
                 const w = world(impl, c.opts);
                 try { await c.fn(w); } catch (e) { throw new Error(impl.name + ": " + (e && e.message) + "\n--- its log:\n" + w.out); } finally {
                     if (w.child && w.child.exitCode === null && w.child.signalCode === null) w.child.kill('SIGKILL');
@@ -694,17 +686,12 @@ async function main() {
         } catch (e) { return e; }
     }
     for await (const [c, error] of inTurn(cases.filter((x) => !only || x.name.indexOf(only) >= 0), run)) {
-        if (error === SKIP) {
-            console.log('SKIP ' + c.name + ' (requires WOC_WATCHER)');
-            skipped++;
-            continue;
-        }
-
         ran++;
         if (error) failed++;
         console.log(error ? 'FAIL ' + c.name + '\n     ' + (error && error.stack) : 'ok   ' + c.name);
     }
     const starter = "the boot decision's Node process ends with a watcher killed outright";
+    let skipped = 0;
     if (!only || starter.includes(only)) {
         const native = impls.find((x) => x.name === 'native');
         if (!native || process.platform !== 'linux') {

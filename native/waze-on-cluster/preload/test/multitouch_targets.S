@@ -1,3 +1,14 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+/* Stand-ins for carplay's four touch sites (wocpatch.c "CarPlay
+ * multitouch"), with the bytes and registers the hooks expect there:
+ *   fixture_touch           the reporter's `jmp` to the factory reporter
+ *   fixture_register_call   the `call` of the HID registration
+ *   fixture_publish_<name>_call
+ *                           `call` getCinemoCarPlayInfoPtr, then the SDK's
+ *                           setter (r13) on the connection (r12)
+ * fixture_touch_alternate jumps to the factory reporter from elsewhere: a
+ * copy whose touch site branches there no longer reads as stock.
+ * fixture_map's immediate (7) is what the tests' Maps plans edit. */
 .text
 .globl fixture_touch
 .type fixture_touch,@function

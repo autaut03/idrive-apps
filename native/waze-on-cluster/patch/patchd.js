@@ -271,6 +271,13 @@ var aapdConf = require('./aapd_conf.js');
 /* The density the owner chose for Android Auto, and the head-unit restarts
  * asked for, kept across updates. */
 var STATE_DIR = process.env.WOC_STATE_DIR || '/var/opt/waze-on-cluster';
+/* CarPlay multitouch (PATCH.md "CarPlay multitouch"): the owner's choice
+ * ("on", "off", or "suspended" after a crash with the touch hooks in; no
+ * file reads as on), kept across updates; the hooks' report of this boot's
+ * CarPlay start; the invocation that crashed with them in. woc-recovery
+ * prepares each CarPlay start (touch-start), records the crash
+ * (touch-stop) and answers whether this CarPlay is the build the hooks
+ * are for (touch-supported, kept in touchSupport). */
 var TOUCH_POLICY = path.join(STATE_DIR, 'carplay-touch');
 var TOUCH_RESULT = path.join(inmem.RUN_DIR, 'carplay-touch.result');
 var TOUCH_FAILED = path.join(inmem.RUN_DIR, 'carplay-touch.failed');
@@ -1514,33 +1521,42 @@ var AA = { name: 'aapd', unit: 'aapd.service', target: AAPD, patcher: AA_PATCHER
                       revert: 'Android Auto patch removed; aapd runs as it ships from the next head-unit start' },
            svc: 'aapd', modified: 'aapd was modified by something else', overlayState: aaOverlayState };
 
+/* ---- CarPlay multitouch (PATCH.md "CarPlay multitouch") ---- */
+/* Whether /usr/bin/carplay is the build the touch hooks are written for:
+ * woc-recovery touch-supported, which hashes the whole file, asked again
+ * only when the file or the helper changes. A helper not there yet (an
+ * install in progress) reads as unsupported. */
 function multitouchSupported() {
     var key = statKey([TARGET, TOUCH_HELPER]);
-
     if (!touchSupport || touchSupport.key !== key) {
         var probe = cp.spawnSync(TOUCH_HELPER, ['touch-supported'], { timeout: 3000, stdio: 'ignore' });
-
-        if (probe.error && probe.error.code !== 'ENOENT') {
-            return false;
-        }
-
+        if (probe.error && probe.error.code !== 'ENOENT') return false;
         touchSupport = { key: key, supported: probe.status === 0 };
     }
-
     return touchSupport.supported;
 }
 
+/* multitouch in a status: { enabled, state }. enabled is the tick: the
+ * owner's choice (TOUCH_POLICY, on without the file), off while it cannot
+ * apply. state, from the choice and the hooks' report of the running
+ * CarPlay (TOUCH_RESULT, believed only while its pid is still that
+ * invocation's process):
+ *   unsupported  another CarPlay build: the setting is unavailable
+ *   suspended    CarPlay crashed with the hooks in (woc-recovery touch-stop
+ *                wrote "suspended", or TOUCH_FAILED names the run); the
+ *                next starts use factory touch until the owner ticks it
+ *   active       the hooks are in and the phone took the touch descriptor
+ *   starting     the hooks are going in, or wait for the phone's descriptor
+ *   failed       the hooks or the descriptor were refused: factory touch
+ *   off          off, and the running CarPlay has no hooks in
+ *   pending      the running CarPlay does not match the choice yet: it
+ *                applies from the next CarPlay start */
 function multitouchState() {
-    var policy = readText(TOUCH_POLICY);
-    var enabled = policy === null || policy === 'on\n';
-    var result;
-
+    var policy = readText(TOUCH_POLICY), enabled = policy === null || policy === 'on\n', result;
     try { result = JSON.parse(readText(TOUCH_RESULT)); } catch (e) {}
-
-    var launch = result && Number.isInteger(result.pid) && result.pid > 0 && /^[0-9a-f]{32}$/.test(result.run) &&
+    var environ = result && Number.isInteger(result.pid) && result.pid > 0 && /^[0-9a-f]{32}$/.test(result.run) &&
         readText(path.join(PROC_DIR, String(result.pid), 'environ'));
-    var live = launch && launch.split('\0').indexOf('INVOCATION_ID=' + result.run) >= 0;
-    var current = live ? result.state : null;
+    var current = environ && environ.split('\0').indexOf('INVOCATION_ID=' + result.run) >= 0 ? result.state : null;
     var state = !multitouchSupported() ? 'unsupported'
         : policy === 'suspended\n' || (enabled && fs.existsSync(TOUCH_FAILED)) ? 'suspended'
         : !enabled ? (['applying', 'starting', 'active', 'descriptor-refused'].indexOf(current) >= 0 ? 'pending' : 'off')
@@ -1548,70 +1564,40 @@ function multitouchState() {
         : current === 'applying' || current === 'starting' ? 'starting'
         : current === 'hooks-refused' || current === 'descriptor-refused' ? 'failed'
         : 'pending';
-
     return { enabled: enabled && state !== 'unsupported' && state !== 'suspended', state: state };
 }
 
+/* {"cmd":"multitouch","on":0|1}: the choice saved under the remount lock
+ * (ticking it also clears a suspension), then CarPlay restarted so it
+ * applies, unless a restart is not safe now (restartBlocked, or a patch
+ * waits for the head-unit start): the reply's activation is then
+ * "deferred" and the status says pending. A restart needs CarPlay's
+ * invocation ID, which the touch helper's start ties the hooks' report to. */
 function changeMultitouch(sock, on) {
     function done(err, activation) {
         reply(sock, { ev: 'multitouch-reply', ok: !err, reason: err ? err.message : null, activation: activation });
         status();
     }
-
-    if ((on !== 0 && on !== 1) || !multitouchSupported() || quitting || busy || rebooting) {
-        done(new Error('CarPlay multitouch setting unavailable'));
-
-        return;
-    }
-
+    if ((on !== 0 && on !== 1) || !multitouchSupported() || quitting || busy || rebooting) { done(new Error('CarPlay multitouch setting unavailable')); return; }
     busy = CP.name;
     lock.acquire(OP_LOCK_WAIT_MS, function (got) {
         function finish(err, activation) {
-            if (got) {
-                lock.release();
-            }
-
+            if (got) lock.release();
             busy = null;
             done(err, activation);
             quitWhenIdle();
         }
-
-        if (!got) {
-            finish(new Error('another patch operation is running'));
-
-            return;
-        }
-
+        if (!got) { finish(new Error('another patch operation is running')); return; }
         try {
             saveFile(TOUCH_POLICY, on ? 'on\n' : 'off\n');
-            fsyncDir(STATE_DIR);
-            if (on) {
-                unlinkQuiet(TOUCH_FAILED);
-            }
-        } catch (err) {
-            finish(err);
-
-            return;
-        }
-
-        if (readPending(CP)) {
-            finish(null, 'deferred');
-
-            return;
-        }
-
+            try { record.fsyncPath(STATE_DIR); } catch (e) {}
+            if (on) unlinkQuiet(TOUCH_FAILED);
+        } catch (err) { finish(err); return; }
+        if (readPending(CP)) { finish(null, 'deferred'); return; }
         restartBlocked(CP, function (blocked) {
-            if (blocked) {
-                finish(null, 'deferred');
-
-                return;
-            }
-
+            if (blocked) { finish(null, 'deferred'); return; }
             restartUnit(CP, function (err) {
-                if (err) {
-                    log('multitouch preference saved for the next CarPlay start: ' + err.message);
-                }
-
+                if (err) log('multitouch preference saved for the next CarPlay start: ' + err.message);
                 finish(null, err ? 'deferred' : 'restarted');
             }, true);
         });
@@ -1632,13 +1618,8 @@ function restartUnit(t, cb, requireInvocationId) {
         { timeout: 15000 }, function (err, out) {
         if (err) { cb(new Error(t.name + ' restart: reading MainPID failed: ' + err.message)); return; }
         var run = parseShow((out || '') + ''), pid = run.pid;
-
-        if (requireInvocationId && (!/^[0-9a-f]{32}$/.test(run.run) || /^0+$/.test(run.run))) {
-            cb(new Error('CarPlay does not report a systemd invocation ID'));
-
-            return;
-        }
-
+        /* The multitouch hooks' report names the invocation (changeMultitouch). */
+        if (requireInvocationId && (!/^[0-9a-f]{32}$/.test(run.run) || /^0+$/.test(run.run))) { cb(new Error('CarPlay does not report a systemd invocation ID')); return; }
         if (!(pid > 0)) { cb(new Error(t.name + ' restart: ' + t.unit + ' has no main PID (MainPID=' + pid + '); not restarted')); return; }
         log('restarting ' + t.name + ': SIGKILL main PID ' + pid + ', then systemctl start');
         /* The boot-recovery watcher takes the end of this run for patchd's
@@ -2470,11 +2451,11 @@ function activateWith(io, t, action, noRestart, done, planText, keepPending, run
 /* t's memory once the started process is past the library's constructor:
  * for an apply, until its result names the new main PID (at most
  * RESTART_TRIES polls); a revert's start runs no library. */
-function afterStart(t, action, cb, tries, planText, requireResult) {
+function afterStart(t, action, cb, tries, planText) {
     memOf(t, function (pid, mem) {
         var r = inmem.result(t.name);
-        if (action === 'apply' && (requireResult || mem !== 'patched') && !(r && r.pid === pid) && (tries || 0) < RESTART_TRIES) {
-            setTimeout(function () { afterStart(t, action, cb, (tries || 0) + 1, planText, requireResult); }, RESTART_POLL_MS);
+        if (action === 'apply' && mem !== 'patched' && !(r && r.pid === pid) && (tries || 0) < RESTART_TRIES) {
+            setTimeout(function () { afterStart(t, action, cb, (tries || 0) + 1, planText); }, RESTART_POLL_MS);
             return;
         }
         cb(pid, mem);
@@ -3617,25 +3598,16 @@ function main() {
             problemSeen = k;
             readState(function () { readAaState(function () {}, true, true); }, true, true);
         }, PROBLEM_POLL_MS);
-        var touchKey;
-
-        /* The multitouch state, sent to connected clients when its files change. */
+        /* The multitouch state each second while a client is connected:
+         * the hooks report from inside carplay and recovery suspends them
+         * without patchd, so a change of their files is sent as it shows. */
+        var touchSeen;
         setInterval(function pollMultitouch() {
-            if (!clients.length) {
-                return;
-            }
-
-            var latest = statKey([TOUCH_POLICY, TOUCH_RESULT, TOUCH_FAILED]);
-
-            if (latest === touchKey) {
-                return;
-            }
-
-            if (touchKey !== undefined) {
-                send({ ev: 'multitouch-status', multitouch: multitouchState() });
-            }
-
-            touchKey = latest;
+            if (!clients.length) return;
+            var k = statKey([TOUCH_POLICY, TOUCH_RESULT, TOUCH_FAILED]);
+            if (k === touchSeen) return;
+            if (touchSeen !== undefined) send({ ev: 'multitouch-status', multitouch: multitouchState() });
+            touchSeen = k;
         }, 1000);
         /* The capture's state each second while a client is connected or a
          * capture may be open (for dltRetryNow); broadcast only when the state
